@@ -981,7 +981,7 @@ MIT License — see [LICENSE](LICENSE) for details.
 ## Contact
 
 **Robin Granberg**  
-📧 55180608+RobinALG87@users.noreply.github.com
+📧 robin@veristatesystems.com
 
 ---
 
