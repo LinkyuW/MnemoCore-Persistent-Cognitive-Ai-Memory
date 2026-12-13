@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import tomllib
 from pathlib import Path
 
 import pytest
@@ -33,6 +32,11 @@ from mnemocore import (
 from mnemocore.agent_memory import admission as admission_mod
 from mnemocore.agent_memory import client as client_mod
 from mnemocore.agent_memory import models as models_mod
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 from mnemocore.hybrid import context_packer as packer_mod
 from mnemocore.hybrid import fts_index as fts_mod
 from mnemocore.hybrid import retrieval as retrieval_mod

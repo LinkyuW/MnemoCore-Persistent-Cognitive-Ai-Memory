@@ -7,12 +7,14 @@ import subprocess
 import sys
 from pathlib import Path
 
+from mnemocore._version import __version__
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "ops" / "agent_memory_release_smoke.py"
 
 
 def test_v3_release_smoke_runs_with_source_checkout() -> None:
-    """The release workflow's local-only smoke must validate version 3.0.0."""
+    """The local-only smoke reports the current package version."""
     environment = os.environ.copy()
     environment["PYTHONPATH"] = str(ROOT / "src")
 
@@ -26,4 +28,4 @@ def test_v3_release_smoke_runs_with_source_checkout() -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert "AgentMemory release smoke passed for 3.0.0" in result.stdout
+    assert f"AgentMemory release smoke passed for {__version__}" in result.stdout

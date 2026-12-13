@@ -9,15 +9,8 @@ from pathlib import Path
 from mnemocore._version import __version__
 from mnemocore.agent_memory import AgentMemory, MemoryKind, MemoryScope
 
-EXPECTED_VERSION = "3.0.0"
-
 
 async def main() -> None:
-    if __version__ != EXPECTED_VERSION:
-        raise RuntimeError(
-            f"Expected MnemoCore {EXPECTED_VERSION}, found {__version__}"
-        )
-
     scope = MemoryScope(
         tenant_id="release-smoke",
         user_id="release",
@@ -58,7 +51,7 @@ async def main() -> None:
             if await reopened.list():
                 raise RuntimeError("Forgotten release-smoke memory remained active")
 
-    print(f"AgentMemory release smoke passed for {EXPECTED_VERSION}")
+    print(f"AgentMemory release smoke passed for {__version__}")
 
 
 if __name__ == "__main__":

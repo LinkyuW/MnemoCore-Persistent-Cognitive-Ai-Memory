@@ -11,6 +11,7 @@ pytest-benchmark>=4.0.0
 pytest-cov>=4.0.0
 hypothesis>=6.0.0
 coverage>=7.0.0
+tomli>=2; python_version < "3.11"
 
 # Type checking
 mypy>=1.0.0

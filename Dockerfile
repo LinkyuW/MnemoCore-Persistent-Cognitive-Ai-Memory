@@ -23,7 +23,7 @@ RUN pip install --no-cache-dir --upgrade pip setuptools wheel build
 COPY pyproject.toml README.md LICENSE config.yaml ./
 COPY src/ ./src/
 COPY benchmarks/ ./benchmarks/
-RUN pip wheel --no-cache-dir --wheel-dir /wheels .
+RUN pip wheel --no-cache-dir --wheel-dir /wheels '.[server,cli]'
 
 # Stage 2: Production
 FROM python:3.11-slim-bookworm AS production
@@ -52,7 +52,7 @@ COPY --from=builder /wheels /wheels
 ENV PATH="/opt/venv/bin:$PATH"
 
 # Install MnemoCore and all locked wheel artifacts produced by the builder.
-RUN pip install --no-cache-dir --no-index --find-links=/wheels mnemocore && \
+RUN pip install --no-cache-dir --no-index --find-links=/wheels 'mnemocore[server,cli]' && \
     rm -rf /wheels
 
 # Install runtime dependencies only

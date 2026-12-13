@@ -6,13 +6,16 @@ import importlib.util
 import subprocess
 import sys
 import tempfile
-import tomllib
 import zipfile
 from os import environ
 from pathlib import Path
 
 import pytest
 
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 _WHEEL_BUILD_AVAILABLE = (
     importlib.util.find_spec("hatchling") is not None
@@ -27,12 +30,15 @@ _BENCHMARK_RUNTIME_FILES = {
     "benchmarks/latency.py",
     "benchmarks/memory_footprint.py",
     "benchmarks/regression.py",
+    "benchmarks/retrieval_eval.py",
     "benchmarks/run_benchmarks.py",
     "benchmarks/runner.py",
     "benchmarks/throughput.py",
 }
 
 _BENCHMARK_WHEEL_EXCLUDES = {
+    "benchmarks/.gitignore",
+    "benchmarks/README.md",
     "benchmarks/agent_memory_baseline.py",
     "benchmarks/bench_*.py",
     "benchmarks/pytest_benchmarks.py",
@@ -140,7 +146,9 @@ def test_built_wheel_installs_core_surface_in_clean_venv() -> None:
             capture_output=True,
             text=True,
         )
-        venv_python = venv_dir / ("Scripts/python.exe" if sys.platform == "win32" else "bin/python")
+        venv_python = venv_dir / (
+            "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
+        )
         install_result = subprocess.run(
             [str(venv_python), "-m", "pip", "install", "--no-deps", str(wheel)],
             check=False,

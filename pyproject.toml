@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mnemocore"
 dynamic = ["version"]
-description = "MnemoCore – Infrastructure for Persistent Cognitive Memory. A hierarchical AI memory engine with hot/warm/cold tiers, vector search, and subconscious consolidation."
+description = "Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents."
 readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
@@ -41,7 +41,7 @@ dependencies = []
 
 [project.optional-dependencies]
 mcp = [
-    "mcp>=0.1.0",
+    "mcp>=0.1.0,<2",
 ]
 dev = [
     "pytest>=7.0.0",
@@ -53,6 +53,7 @@ dev = [
     "isort>=2.0.0",
     "black>=23.0.0",
     "coverage>=7.0.0",
+    "tomli>=2; python_version < '3.11'",
 ]
 benchmark = [
     "aiohttp>=3.9.0",
@@ -82,7 +83,7 @@ server = [
     "fastapi>=0.100.0",
     "ijson>=3.0.0",
     "loguru>=0.7.0",
-    "mcp>=0.1.0",
+    "mcp>=0.1.0,<2",
     "msgpack>=1.0.0",
     "numpy>=1.24",
     "prometheus-client>=0.17.0",
@@ -155,7 +156,7 @@ all = [
     "fastparquet>=2024.0.0",
     "ijson>=3.0.0",
     "loguru>=0.7.0",
-    "mcp>=0.1.0",
+    "mcp>=0.1.0,<2",
     "msgpack>=1.0.0",
     "numpy>=1.24",
     "openai>=1.0.0",
@@ -194,6 +195,8 @@ path = "src/mnemocore/_version.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/mnemocore", "benchmarks"]
 exclude = [
+    "benchmarks/.gitignore",
+    "benchmarks/README.md",
     "benchmarks/agent_memory_baseline.py",
     "benchmarks/bench_*.py",
     "benchmarks/pytest_benchmarks.py",

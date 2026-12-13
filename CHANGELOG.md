@@ -7,6 +7,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [5.0.0] — 2026-12-13
+
+### Added
+
+- Local stdio MCP server (`mnemocore-mcp`) and lightweight `mnemocore-v3` CLI.
+- SQLite FTS5 BM25 retrieval with a Python fallback, hybrid ranking with BinaryHDV,
+  low-confidence abstention, and token-budgeted context packing.
+- Opt-in screening for likely secrets, bulky logs and near-duplicates before writes.
+
+### Changed
+
+- The core package runs on the Python standard library. REST, vector backends
+  and legacy HAIM features are available through optional extras.
+- The optional MCP SDK integration requires MCP 1.x. The stdio executable
+  runs without the SDK.
+
 ## [3.0.0] — 2026-07-14
 
 ### Added

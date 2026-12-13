@@ -1,9 +1,13 @@
 from pathlib import Path
-import tomllib
 
 import pytest
 
 import tests.conftest as harness
+
+try:
+    import tomllib
+except ModuleNotFoundError:
+    import tomli as tomllib
 
 
 def test_default_pytest_path_excludes_benchmarks():
@@ -96,9 +100,7 @@ def test_service_probes_run_once_when_integration_is_requested(monkeypatch):
         _Item("integration", "requires_redis", "requires_qdrant"),
     ]
 
-    harness.pytest_collection_modifyitems(
-        _Config(run_integration=True), items
-    )
+    harness.pytest_collection_modifyitems(_Config(run_integration=True), items)
 
     assert calls == {"redis": 1, "qdrant": 1}
 
@@ -114,9 +116,7 @@ def test_single_service_marker_only_probes_that_service(monkeypatch):
         raise AssertionError("Redis-only tests must not probe Qdrant")
 
     monkeypatch.setattr(harness, "_check_redis_available", redis_probe)
-    monkeypatch.setattr(
-        harness, "_check_qdrant_available", unexpected_qdrant_probe
-    )
+    monkeypatch.setattr(harness, "_check_qdrant_available", unexpected_qdrant_probe)
 
     harness.pytest_collection_modifyitems(
         _Config(run_integration=True),
@@ -154,9 +154,7 @@ def test_clean_lane_does_not_require_legacy_hardware_mocks():
     assert not harness._requires_legacy_hardware_mocks(
         [root / "tests" / "integrations" / "test_agent_memory_integrations.py"]
     )
-    assert harness._requires_legacy_hardware_mocks(
-        [root / "tests" / "test_engine.py"]
-    )
+    assert harness._requires_legacy_hardware_mocks([root / "tests" / "test_engine.py"])
 
 
 def test_clean_lane_does_not_require_legacy_config_reset():
@@ -168,6 +166,4 @@ def test_clean_lane_does_not_require_legacy_config_reset():
     assert not harness._requires_legacy_config_reset(
         root / "tests" / "integrations" / "test_agent_memory_integrations.py"
     )
-    assert harness._requires_legacy_config_reset(
-        root / "tests" / "test_engine.py"
-    )
+    assert harness._requires_legacy_config_reset(root / "tests" / "test_engine.py")
