@@ -24,7 +24,11 @@ from .models import (
 
 
 def _timestamp_to_storage(value: datetime) -> str:
-    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 def _timestamp_from_storage(value: str, name: str) -> datetime:
@@ -47,7 +51,9 @@ def _timestamp_from_input(value: Optional[str], name: str) -> Optional[datetime]
             raise ValueError("timestamp is not timezone-aware")
         return parsed.astimezone(timezone.utc)
     except (ValueError, OverflowError) as error:
-        raise ValidationError(f"{name} must be a valid timezone-aware ISO-8601 string") from error
+        raise ValidationError(
+            f"{name} must be a valid timezone-aware ISO-8601 string"
+        ) from error
 
 
 def _scope_from_row(row: sqlite3.Row) -> MemoryScope:
@@ -86,9 +92,22 @@ def _row_to_record(path: Path, row: sqlite3.Row) -> MemoryRecord:
             ),
             created_at=_timestamp_from_storage(row["created_at"], "created_at"),
             updated_at=_timestamp_from_storage(row["updated_at"], "updated_at"),
+            superseded_at=(
+                _timestamp_from_storage(row["superseded_at"], "superseded_at")
+                if "superseded_at" in row.keys() and row["superseded_at"] is not None
+                else None
+            ),
+            previous_valid_to=(
+                _timestamp_from_storage(row["previous_valid_to"], "previous_valid_to")
+                if "previous_valid_to" in row.keys()
+                and row["previous_valid_to"] is not None
+                else None
+            ),
         )
     except Exception as error:
-        raise StorageError(f"Failed to hydrate memory row from {path}: {error}") from error
+        raise StorageError(
+            f"Failed to hydrate memory row from {path}: {error}"
+        ) from error
 
 
 def _row_to_event(path: Path, row: sqlite3.Row) -> MemoryEvent:
@@ -105,7 +124,9 @@ def _row_to_event(path: Path, row: sqlite3.Row) -> MemoryEvent:
             idempotency_key=row["idempotency_key"],
         )
     except Exception as error:
-        raise StorageError(f"Failed to hydrate memory event from {path}: {error}") from error
+        raise StorageError(
+            f"Failed to hydrate memory event from {path}: {error}"
+        ) from error
 
 
 def _row_to_history(path: Path, row: sqlite3.Row) -> MemoryHistoryEntry:
@@ -123,7 +144,9 @@ def _row_to_history(path: Path, row: sqlite3.Row) -> MemoryHistoryEntry:
             created_at=_timestamp_from_storage(row["created_at"], "created_at"),
         )
     except Exception as error:
-        raise StorageError(f"Failed to hydrate memory history from {path}: {error}") from error
+        raise StorageError(
+            f"Failed to hydrate memory history from {path}: {error}"
+        ) from error
 
 
 def _row_to_relation(
@@ -149,7 +172,9 @@ def _row_to_relation(
             created_at=_timestamp_from_storage(row["created_at"], "created_at"),
         )
     except Exception as error:
-        raise StorageError(f"Failed to hydrate memory relation from {path}: {error}") from error
+        raise StorageError(
+            f"Failed to hydrate memory relation from {path}: {error}"
+        ) from error
 
 
 def _row_to_lifecycle_record(path: Path, row: sqlite3.Row) -> MemoryRecord:
@@ -171,4 +196,6 @@ def _row_to_lifecycle_record(path: Path, row: sqlite3.Row) -> MemoryRecord:
     except Exception as error:
         if isinstance(error, StorageError):
             raise
-        raise StorageError(f"Failed to hydrate memory lifecycle from {path}: {error}") from error
+        raise StorageError(
+            f"Failed to hydrate memory lifecycle from {path}: {error}"
+        ) from error

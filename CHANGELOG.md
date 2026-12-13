@@ -11,17 +11,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Local stdio MCP server (`mnemocore-mcp`) and lightweight `mnemocore-v3` CLI.
-- SQLite FTS5 BM25 retrieval with a Python fallback, hybrid ranking with BinaryHDV,
-  low-confidence abstention, and token-budgeted context packing.
-- Opt-in screening for likely secrets, bulky logs and near-duplicates before writes.
+- **`ScopedHDVCache` & channel-specific abstention gates (v3.1)**: Bounded exact-scope LRU cache for precomputed 256-bit `BinaryHDV` vectors keyed by record ID, timestamp, content hash, and encoder version, paired with decoupled HDV-only vs lexical query-coverage abstention gates.
+- **Order-invariant submodular context packing (v3.2)**: Monotone submodular coverage utility with `compute_idf_term_weights()` and `evaluate_packed_utility()`.
+- **Conformal Risk Control (v3.3)**: `calibrate_conformal_threshold()` and `apply_conformal_gate()` with finite-sample upper-bound guarantees and small-sample `abstain_all` safety.
+- **Bitemporal Personalized PageRank (v3.4)**: `bitemporal_ppr()` multi-hop associative discovery with `[valid_from, valid_to)` / `known_at` filtering, retroactive-supersession prior-interval replay (`superseded_at` / `previous_valid_to`), and `supersedes` / `contradicts` exclusion.
+- **Public `erase()` & security hardening**: Async/sync/session `erase()` with `ErasureReceipt` SHA-256 digests and scope-filtered `DELETE`s, thread-safe `SyncAgentMemory`, POSIX `0600` database/lock permissions, NFKC + zero-width stripping + Shannon entropy secret detection in `AdmissionFilter`, trust-tagged stdio MCP (`mnemocore-mcp`), and lightweight CLI (`mnemocore-v3`).
 
 ### Changed
 
-- The core package runs on the Python standard library. REST, vector backends
-  and legacy HAIM features are available through optional extras.
-- The optional MCP SDK integration requires MCP 1.x. The stdio executable
-  runs without the SDK.
+- Pure Python 3.10+ standard-library core (`dependencies = []` in `pyproject.toml`), with optional `[server]` (`create_v3_app`) and `[mcp]` (`mcp>=0.1.0,<2`) extras.
+- Modularized `sqlite_store` into an acyclic 5-module DAG (`sqlite_writes`, `sqlite_rebuild`, `sqlite_explain`, `sqlite_recall`, `sqlite_store`).
+
+### Removed
+
+- Removed legacy v2 HAIM, Qdrant, Redis, Docker, Helm, and Kubernetes stacks, obsolete `requirements*.txt` files, and legacy v2 test suites.
 
 ## [3.0.0] — 2026-07-14
 

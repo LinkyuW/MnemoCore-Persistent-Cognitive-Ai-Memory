@@ -184,7 +184,11 @@ def test_memory_record_has_the_public_fields_and_is_immutable():
         "valid_to",
         "created_at",
         "updated_at",
+        "superseded_at",
+        "previous_valid_to",
     ]
+    assert record.superseded_at is None
+    assert record.previous_valid_to is None
     with pytest.raises(FrozenInstanceError):
         record.content = "changed"
     assert not hasattr(record, "__dict__")

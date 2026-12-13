@@ -145,11 +145,15 @@ def _record_is_active_at(
         return False
     if record.status in (MemoryStatus.FORGOTTEN, MemoryStatus.CONTRADICTED):
         return False
-    if record.status == MemoryStatus.SUPERSEDED and not allow_superseded_history:
-        return False
-    if not _contains_half_open(valid_at, record.valid_from, record.valid_to):
-        return False
-    return record.created_at <= known_at
+    valid_to = record.valid_to
+    if record.status == MemoryStatus.SUPERSEDED:
+        if not allow_superseded_history:
+            return False
+        if record.superseded_at is not None and known_at < record.superseded_at:
+            valid_to = record.previous_valid_to
+    return record.created_at <= known_at and _contains_half_open(
+        valid_at, record.valid_from, valid_to
+    )
 
 
 def _edge_is_active_at(
@@ -256,6 +260,9 @@ def bitemporal_ppr(
         Knowledge-time cutoff (defaults to current UTC time). When explicitly
         supplied, historical ``SUPERSEDED`` records whose validity interval
         contains *valid_at* remain eligible for time-travel queries.
+        For retroactive corrections, pass the superseded source from get()
+        or list(status=MemoryStatus.SUPERSEDED) alongside the replacement.
+        Without superseded_at only the supplied validity interval is used.
     damping:
         Transition propagation factor in ``(0.0, 1.0)`` (default ``0.85``).
     max_iter:

@@ -23,7 +23,9 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
-def _normalize_identifier(value: Optional[str], name: str, *, required: bool) -> Optional[str]:
+def _normalize_identifier(
+    value: Optional[str], name: str, *, required: bool
+) -> Optional[str]:
     if value is None:
         if required:
             raise ScopeError(f"{name} is required")
@@ -43,7 +45,9 @@ def _normalize_identifier(value: Optional[str], name: str, *, required: bool) ->
     return normalized
 
 
-def _normalize_datetime(value: Any, name: str, *, required: bool = True) -> Optional[datetime]:
+def _normalize_datetime(
+    value: Any, name: str, *, required: bool = True
+) -> Optional[datetime]:
     if value is None:
         if required:
             raise ValidationError(f"{name} is required")
@@ -59,7 +63,9 @@ def _normalize_datetime(value: Any, name: str, *, required: bool = True) -> Opti
     try:
         return value.astimezone(timezone.utc)
     except (TypeError, ValueError, OverflowError) as error:
-        raise ValidationError(f"{name} must be a valid timezone-aware datetime") from error
+        raise ValidationError(
+            f"{name} must be a valid timezone-aware datetime"
+        ) from error
 
 
 def _freeze_json_value(value: Any, name: str) -> Any:
@@ -168,23 +174,33 @@ class MemoryRecord:
     valid_to: Optional[datetime] = None
     created_at: datetime = field(default_factory=utc_now)
     updated_at: datetime = field(default_factory=utc_now)
+    # A missing supersession timestamp means the prior interval is unknown.
+    # With a timestamp, previous_valid_to=None means it was open-ended.
+    superseded_at: Optional[datetime] = None
+    previous_valid_to: Optional[datetime] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not self.content.strip():
             raise ValidationError("content must not be blank")
         if len(self.content) > MAX_CONTENT_LENGTH:
-            raise ValidationError(f"content must be at most {MAX_CONTENT_LENGTH} characters")
+            raise ValidationError(
+                f"content must be at most {MAX_CONTENT_LENGTH} characters"
+            )
         if not _is_probability(self.confidence):
             raise ValidationError("confidence must be between 0 and 1")
         if not isinstance(self.metadata, Mapping):
             raise ValidationError("metadata must be a mapping")
-        object.__setattr__(self, "metadata", _freeze_json_value(self.metadata, "metadata"))
+        object.__setattr__(
+            self, "metadata", _freeze_json_value(self.metadata, "metadata")
+        )
         for name, required in (
             ("observed_at", True),
             ("valid_from", False),
             ("valid_to", False),
             ("created_at", True),
             ("updated_at", True),
+            ("superseded_at", False),
+            ("previous_valid_to", False),
         ):
             value = _normalize_datetime(getattr(self, name), name, required=required)
             object.__setattr__(self, name, value)
@@ -230,7 +246,9 @@ class MemoryHistoryEntry:
         if not isinstance(self.details, Mapping):
             raise ValidationError("details must be a mapping")
         object.__setattr__(self, "details", _freeze_json_value(self.details, "details"))
-        object.__setattr__(self, "created_at", _normalize_datetime(self.created_at, "created_at"))
+        object.__setattr__(
+            self, "created_at", _normalize_datetime(self.created_at, "created_at")
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -293,8 +311,12 @@ class RecallResult:
         try:
             evidence_ids = tuple(self.evidence_ids)
         except TypeError as error:
-            raise ValidationError("evidence_ids must be a sequence of strings") from error
-        if any(not isinstance(event_id, str) or not event_id for event_id in evidence_ids):
+            raise ValidationError(
+                "evidence_ids must be a sequence of strings"
+            ) from error
+        if any(
+            not isinstance(event_id, str) or not event_id for event_id in evidence_ids
+        ):
             raise ValidationError("evidence_ids must contain non-empty strings")
         object.__setattr__(self, "evidence_ids", evidence_ids)
 
@@ -383,10 +405,13 @@ class MemoryReceipt:
                     raise ValidationError(f"{name} must be a sequence of strings")
                 try:
                     normalized = tuple(
-                        _normalize_identifier(item, name, required=True) for item in value
+                        _normalize_identifier(item, name, required=True)
+                        for item in value
                     )
                 except (TypeError, ScopeError) as error:
-                    raise ValidationError(f"{name} must contain nonblank strings") from error
+                    raise ValidationError(
+                        f"{name} must contain nonblank strings"
+                    ) from error
                 object.__setattr__(self, name, normalized)
             for name, expected_type in (
                 ("relations", MemoryRelation),
@@ -417,7 +442,9 @@ class MemoryReceipt:
         )
         if not isinstance(self.reason, str) or not self.reason.strip():
             raise ValidationError("reason must not be blank")
-        object.__setattr__(self, "evidence_ids", _normalize_evidence_ids(self.evidence_ids))
+        object.__setattr__(
+            self, "evidence_ids", _normalize_evidence_ids(self.evidence_ids)
+        )
         _validate_non_negative_integer(self.estimated_tokens, "estimated_tokens")
         if self.estimated_tokens < 1:
             raise ValidationError("estimated_tokens must be a positive integer")
@@ -461,7 +488,5 @@ class ContextPack:
             raise ValidationError("estimated_tokens must not exceed token_budget")
         seen_memory_ids: set[str] = set()
         for name in ("core", "working", "episodic", "semantic", "procedural"):
-            items = _normalize_context_items(
-                getattr(self, name), name, seen_memory_ids
-            )
+            items = _normalize_context_items(getattr(self, name), name, seen_memory_ids)
             object.__setattr__(self, name, items)

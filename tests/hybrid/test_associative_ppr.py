@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import math
 from datetime import datetime, timezone
+from pathlib import Path
 
 import pytest
 
@@ -11,6 +12,7 @@ from mnemocore.agent_memory import (
     MemoryRelation,
     MemoryScope,
     MemoryStatus,
+    SyncAgentMemory,
 )
 from mnemocore.hybrid.associative import (
     AssociativeHit,
@@ -36,6 +38,8 @@ def _record(
     valid_from: datetime | None = None,
     valid_to: datetime | None = None,
     created_at: datetime | None = None,
+    superseded_at: datetime | None = None,
+    previous_valid_to: datetime | None = None,
 ) -> MemoryRecord:
     ts = _utc(2026, 1, 1) if created_at is None else created_at
     vf = ts if valid_from is None else valid_from
@@ -46,7 +50,9 @@ def _record(
         kind=MemoryKind.FACT,
         status=status,
         created_at=ts,
-        updated_at=ts,
+        updated_at=superseded_at or ts,
+        superseded_at=superseded_at,
+        previous_valid_to=previous_valid_to,
         valid_from=vf,
         valid_to=valid_to,
     )
@@ -137,6 +143,8 @@ def test_bitemporal_ppr_retroactive_ownership_correction_time_travel() -> None:
             status=MemoryStatus.SUPERSEDED,
             valid_from=jan1,
             valid_to=feb1,
+            superseded_at=mar1,
+            previous_valid_to=mar1,
             created_at=jan1,
         ),
         _record(
@@ -189,7 +197,7 @@ def test_bitemporal_ppr_retroactive_ownership_correction_time_travel() -> None:
         known_at=feb20,
         include_seeds=False,
     )
-    assert [h.memory_id for h in feb_known_feb] == ["svc"]
+    assert [h.memory_id for h in feb_known_feb] == ["svc", "owner_alice_old"]
 
     # At valid_at=Feb 15, known_at=Mar 5: Bob is now known and owns svc on Feb 15
     feb_known_mar = bitemporal_ppr(
@@ -230,6 +238,42 @@ def test_bitemporal_ppr_retroactive_ownership_correction_time_travel() -> None:
     )
     assert [h.memory_id for h in at_start] == ["svc"]
     assert at_end == []
+
+
+@pytest.mark.parametrize("end", [None, "2024-03-01T00:00:00Z"])
+def test_ppr_sqlite_prior_validity(tmp_path: Path, end: str | None) -> None:
+    scope = _scope()
+    with SyncAgentMemory.open(tmp_path / "history.db", scope=scope) as memory:
+        alice = memory.remember(
+            "Alice owns billing",
+            kind=MemoryKind.FACT,
+            valid_from="2024-01-01T00:00:00Z",
+            valid_to=end,
+        )
+        bob = memory.supersede(
+            alice.id, "Bob owns billing", effective_at="2024-02-01T00:00:00Z"
+        )
+        old = memory.get(alice.id)
+        listed = memory.list(status=MemoryStatus.SUPERSEDED)
+
+    def owners(record: MemoryRecord, valid: datetime, known: datetime) -> list[str]:
+        hits = bitemporal_ppr(
+            {alice.id: 1.0, bob.id: 1.0},
+            [record, bob],
+            [],
+            scope=scope,
+            valid_at=valid,
+            known_at=known,
+        )
+        return [hit.memory_id for hit in hits]
+
+    for record in (old, listed[0]):
+        assert owners(record, _utc(2024, 2, 1), alice.created_at) == [alice.id]
+        assert owners(record, _utc(2024, 2, 1), bob.created_at) == [bob.id]
+        assert owners(record, _utc(2024, 3, 1), alice.created_at) == (
+            [] if end else [alice.id]
+        )
+        assert owners(record, _utc(2023, 12, 31), alice.created_at) == []
 
 
 def test_bitemporal_ppr_missing_second_link_and_negative_relations_excluded() -> None:

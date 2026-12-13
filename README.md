@@ -3,10 +3,11 @@
 **Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents.**
 
 <p align="left">
+  <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Core%20Dependencies-Zero%20(stdlib)-2ea44f?style=flat-square" alt="Zero Core Dependencies" />
   <img src="https://img.shields.io/badge/Persistence-SQLite%20Bitemporal-003B57?style=flat-square" alt="SQLite Bitemporal" />
-  <img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-blue?style=flat-square" alt="MIT License" /></a>
 </p>
 
 MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—no Docker, no Redis, no Qdrant, and zero runtime pip dependencies for the core engine.
@@ -22,7 +23,7 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
   - **Recommended `convex` fusion & abstention**: Combine lexical/FTS5 BM25 and BinaryHDV Hamming similarity with `HybridRetriever(fusion_mode="convex")` (recommended default) or `"rrf"`, plus score-shape abstention.
   - **True order-invariant submodular packing (v3.2)**: `pack_context()` with `compute_idf_term_weights()` and `evaluate_packed_utility()` selects diverse memories within strict token budgets.
   - **Conformal Risk Control (v3.3)**: `calibrate_conformal_threshold()` and `apply_conformal_gate()` provide distribution-free finite-sample abstention thresholds with explicit `abstain_all` small-sample safety.
-  - **Bitemporal Personalized PageRank (v3.4)**: `bitemporal_ppr()` discovers multi-hop associative evidence paths over time-bounded `[valid_from, valid_to)` / `known_at` relation graphs while excluding `supersedes` / `contradicts` edges.
+  - **Bitemporal Personalized PageRank (v3.4)**: `bitemporal_ppr()` discovers multi-hop associative evidence paths over time-bounded `[valid_from, valid_to)` / `known_at` relation graphs—including accurate pre-supersession interval replay across retroactive supersessions—while excluding `supersedes` / `contradicts` edges.
 - **Pre-write admission guard**: Opt-in `AdmissionFilter` screens out accidental secrets/API keys, high-entropy tokens, stack traces, bulk code dumps, trivial chitchat, and BinaryHDV near-duplicates before persistence.
 - **Zero-daemon stdio MCP**: Plug straight into Claude Code, Cursor, Codex, or Windsurf over stdio—read-only by default, with explicit `--allow-write` opt-in.
 

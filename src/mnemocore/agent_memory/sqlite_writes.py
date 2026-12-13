@@ -474,6 +474,18 @@ def _remember_many(
         raise StorageError(f"Failed to remember memories in {path}: {error}") from error
 
 
+# A supersession closes exactly one active lifecycle at the same instant
+# that the source row is updated. Keep the original end, including SQL NULL.
+_SELECT_WITH_PRIOR_INTERVAL = """
+    SELECT m.*, prior.known_to AS superseded_at, prior.valid_to AS previous_valid_to
+    FROM memories AS m
+    LEFT JOIN memory_lifecycle AS prior
+      ON m.status = 'superseded'
+     AND prior.memory_id = m.id AND prior.scope_key = m.scope_key
+     AND prior.status = 'active' AND prior.known_to = m.updated_at
+"""
+
+
 def _get(
     path: Path,
     scope: MemoryScope,
@@ -481,10 +493,10 @@ def _get(
     *,
     include_forgotten: bool,
 ) -> MemoryRecord:
-    sql = "SELECT * FROM memories WHERE scope_key = ? AND id = ?"
+    sql = _SELECT_WITH_PRIOR_INTERVAL + " WHERE m.scope_key = ? AND m.id = ?"
     parameters: list[Any] = [scope.scope_key, memory_id]
     if not include_forgotten:
-        sql += " AND status != ?"
+        sql += " AND m.status != ?"
         parameters.append(MemoryStatus.FORGOTTEN.value)
     try:
         with closing(_connect(path)) as connection:
@@ -1069,12 +1081,17 @@ def _list(
         raise ValidationError("limit must be between 1 and 1000")
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValidationError("offset must be a non-negative integer")
-    sql = "SELECT * FROM memories WHERE scope_key = ? AND status = ?"
+    sql = (
+        _SELECT_WITH_PRIOR_INTERVAL
+        if status == MemoryStatus.SUPERSEDED
+        else "SELECT m.* FROM memories AS m"
+    )
+    sql += " WHERE m.scope_key = ? AND m.status = ?"
     parameters: list[Any] = [scope.scope_key, status.value]
     if kind is not None:
-        sql += " AND kind = ?"
+        sql += " AND m.kind = ?"
         parameters.append(kind.value)
-    sql += " ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?"
+    sql += " ORDER BY m.created_at DESC, m.id DESC LIMIT ? OFFSET ?"
     parameters.extend((limit, offset))
     try:
         with closing(_connect(path)) as connection:
