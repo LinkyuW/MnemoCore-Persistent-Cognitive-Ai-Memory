@@ -19,6 +19,7 @@ across six labeled query categories:
 from __future__ import annotations
 
 import argparse
+import hashlib
 import inspect
 import json
 import math
@@ -26,7 +27,7 @@ import statistics
 import tempfile
 import time
 import tracemalloc
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -110,6 +111,21 @@ class ModeMetrics:
     scope_queries: int
     unanswerable_queries: int
     total_queries: int
+    cache_build_ms: float | None = None
+    cache_hit_rate: float | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class PackingRetentionMetrics:
+    """Evidence survival metrics before and after ``pack_context`` at a token budget."""
+
+    token_budget: int
+    query_count: int
+    pre_pack_all_evidence_recall: float
+    post_pack_all_evidence_recall: float
+    conditional_retention: float
+    avg_packed_tokens: float
+    avg_packed_items: float
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,10 +150,12 @@ class EvalReport:
     query_count: int
     fts5_available: bool
     hybrid_fts_available: bool
+    hdv_cache_available: bool
     runtime_abstention_field: bool
     breakdown_mode: str
     mode_metrics: tuple[ModeMetrics, ...]
     category_breakdown: tuple[CategoryMetrics, ...]
+    packing_retention: tuple[PackingRetentionMetrics, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -147,10 +165,12 @@ class EvalReport:
             "query_count": self.query_count,
             "fts5_available": self.fts5_available,
             "hybrid_fts_available": self.hybrid_fts_available,
+            "hdv_cache_available": self.hdv_cache_available,
             "runtime_abstention_field": self.runtime_abstention_field,
             "breakdown_mode": self.breakdown_mode,
             "mode_metrics": [asdict(item) for item in self.mode_metrics],
             "category_breakdown": [asdict(item) for item in self.category_breakdown],
+            "packing_retention": [asdict(item) for item in self.packing_retention],
         }
 
 
@@ -158,6 +178,25 @@ def _hybrid_fts_supported() -> bool:
     return hasattr(hybrid_pkg, "HybridRetriever") and hasattr(
         hybrid_pkg, "ScopedFTSIndex"
     )
+
+
+def _get_scoped_hdv_cache_cls() -> Any | None:
+    try:
+        from mnemocore.hybrid.vector_cache import ScopedHDVCache
+    except ImportError:
+        return None
+    return ScopedHDVCache
+
+
+def _stable_record_tiebreak(record: MemoryRecord) -> tuple[str, str]:
+    """Deterministic tie-breaker independent of random UUID record IDs."""
+    eval_key = ""
+    if record.metadata:
+        raw_key = record.metadata.get("eval_key")
+        if raw_key is not None:
+            eval_key = str(raw_key)
+    content_sha = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
+    return (eval_key, content_sha)
 
 
 def default_modes() -> tuple[str, ...]:
@@ -683,6 +722,23 @@ def _load_active_scope_records(memory: SyncAgentMemory) -> tuple[MemoryRecord, .
     return tuple(records)
 
 
+def _stabilize_hits(
+    hits: Sequence[HybridRecallResult],
+    limit: int,
+) -> tuple[HybridRecallResult, ...]:
+    """Break exact score ties deterministically without relying on random UUIDs."""
+    ordered = sorted(
+        hits,
+        key=lambda r: (
+            -r.score,
+            -r.lexical_score,
+            -r.hdv_score,
+            _stable_record_tiebreak(r.memory),
+        ),
+    )
+    return tuple(ordered[:limit])
+
+
 def _run_lexical_only(
     request: RetrievalRequest,
     records: Sequence[MemoryRecord],
@@ -701,8 +757,7 @@ def _run_lexical_only(
                     score=lex,
                 )
             )
-    ranked.sort(key=lambda r: (-r.score, r.memory.id))
-    hits = tuple(ranked[: request.limit])
+    hits = _stabilize_hits(ranked, request.limit)
     return hits, len(hits) == 0
 
 
@@ -737,8 +792,7 @@ def _run_hdv_only(
                     score=hdv,
                 )
             )
-    ranked.sort(key=lambda r: (-r.score, r.memory.id))
-    hits = tuple(ranked[: request.limit])
+    hits = _stabilize_hits(ranked, request.limit)
     return hits, len(hits) == 0
 
 
@@ -747,8 +801,11 @@ def _run_hybrid_runtime(
     scope: MemoryScope,
     query: str,
     limit: int,
+    *,
+    fetch_limit: int = 20,
 ) -> tuple[tuple[HybridRecallResult, ...], bool]:
-    hits = runtime.recall(scope, query, limit=limit)
+    raw_hits = runtime.recall(scope, query, limit=max(limit, fetch_limit))
+    hits = _stabilize_hits(raw_hits, limit)
     obs = runtime.last_retrieval_observability
     abstained_flag = getattr(obs, "abstained", None)
     if isinstance(abstained_flag, bool):
@@ -763,12 +820,21 @@ def _run_hybrid_fts(
     records: Sequence[MemoryRecord],
     query: str,
     limit: int,
+    *,
+    vector_cache: Any = None,
+    fetch_limit: int = 20,
 ) -> tuple[tuple[HybridRecallResult, ...], bool]:
-    request = RetrievalRequest(scope=scope, query=query, limit=limit)
-    response = retriever.retrieve_with_abstention(request, records, fts_index=fts_index)
-    return tuple(response.results), bool(
-        response.abstained or len(response.results) == 0
-    )
+    request = RetrievalRequest(scope=scope, query=query, limit=max(limit, fetch_limit))
+    kwargs: dict[str, Any] = {"fts_index": fts_index}
+    if (
+        vector_cache is not None
+        and "vector_cache"
+        in inspect.signature(retriever.retrieve_with_abstention).parameters
+    ):
+        kwargs["vector_cache"] = vector_cache
+    response = retriever.retrieve_with_abstention(request, records, **kwargs)
+    hits = _stabilize_hits(response.results, limit)
+    return hits, bool(response.abstained or len(hits) == 0)
 
 
 def _percentile(values: Sequence[float], pct: float) -> float:
@@ -802,6 +868,91 @@ def _measure_peak_mb(fn: Any) -> float:
     finally:
         tracemalloc.stop()
     return peak_bytes / (1024.0 * 1024.0)
+
+
+def _evaluate_packing_retention(
+    queries: Sequence[EvalQuerySpec],
+    key_to_id: Mapping[str, str],
+    *,
+    fetch_hits_fn: Any,
+    budgets: tuple[int, ...] = (256, 512),
+) -> tuple[PackingRetentionMetrics, ...]:
+    """Measure all-required-evidence survival before and after ``pack_context``."""
+    try:
+        from mnemocore.hybrid import context_packer as cp
+    except ImportError:
+        return ()
+
+    pack_fn = getattr(cp, "pack_context", None)
+    if not callable(pack_fn):
+        return ()
+    idf_fn = getattr(cp, "compute_idf_term_weights", None)
+
+    positive_specs = [spec for spec in queries if spec.expected_keys]
+    if not positive_specs:
+        return ()
+
+    retrieved_per_query: list[tuple[EvalQuerySpec, tuple[HybridRecallResult, ...]]] = []
+    for spec in positive_specs:
+        hits = tuple(fetch_hits_fn(spec.query, 15))
+        retrieved_per_query.append((spec, hits))
+
+    metrics: list[PackingRetentionMetrics] = []
+    for budget in budgets:
+        pre_complete = 0
+        post_complete = 0
+        cond_denom = 0
+        cond_num = 0
+        token_totals: list[int] = []
+        item_counts: list[int] = []
+
+        for spec, hits in retrieved_per_query:
+            expected_ids = {key_to_id[k] for k in spec.expected_keys}
+            pre_ids = {item.memory.id for item in hits}
+            has_all_pre = expected_ids.issubset(pre_ids)
+            if has_all_pre:
+                pre_complete += 1
+                cond_denom += 1
+
+            if hits:
+                pack_kwargs: dict[str, Any] = {"token_budget": budget}
+                if (
+                    callable(idf_fn)
+                    and "term_weights" in inspect.signature(pack_fn).parameters
+                ):
+                    pack_kwargs["term_weights"] = idf_fn(hits, query=spec.query)
+                packed = pack_fn(hits, **pack_kwargs)
+                packed_ids = {item.item_id for item in packed.items}
+                token_totals.append(int(packed.total_tokens))
+                item_counts.append(len(packed.items))
+            else:
+                packed_ids = set()
+                token_totals.append(0)
+                item_counts.append(0)
+
+            has_all_post = expected_ids.issubset(packed_ids)
+            if has_all_post:
+                post_complete += 1
+                if has_all_pre:
+                    cond_num += 1
+
+        total = len(retrieved_per_query)
+        metrics.append(
+            PackingRetentionMetrics(
+                token_budget=budget,
+                query_count=total,
+                pre_pack_all_evidence_recall=100.0 * pre_complete / total,
+                post_pack_all_evidence_recall=100.0 * post_complete / total,
+                conditional_retention=(
+                    100.0 * cond_num / cond_denom if cond_denom > 0 else 0.0
+                ),
+                avg_packed_tokens=statistics.mean(token_totals)
+                if token_totals
+                else 0.0,
+                avg_packed_items=statistics.mean(item_counts) if item_counts else 0.0,
+            )
+        )
+    return tuple(metrics)
 
 
 def evaluate_retrieval(
@@ -860,7 +1011,9 @@ def evaluate_retrieval(
             "hybrid_fts5" if "hybrid_fts5" in selected_modes else selected_modes[-1]
         )
         category_breakdown: list[CategoryMetrics] = []
+        packing_retention: tuple[PackingRetentionMetrics, ...] = ()
         runtime_abstention_field = False
+        hdv_cache_available = False
 
         with (
             SyncAgentMemory.open(resolved_db, scope=target_scope) as target_mem,
@@ -881,23 +1034,36 @@ def evaluate_retrieval(
                 )
 
             active_records = _load_active_scope_records(target_mem)
-            record_vectors = (
-                _encode_record_vectors(active_records)
-                if "hdv" in selected_modes
-                else {}
-            )
+            hdv_cache_cls = _get_scoped_hdv_cache_cls()
+            hdv_cache_available = hdv_cache_cls is not None
+
+            record_vectors: dict[str, int] = {}
+            hdv_only_build_ms: float | None = None
+            if "hdv" in selected_modes:
+                t_build = time.perf_counter_ns()
+                record_vectors = _encode_record_vectors(active_records)
+                hdv_only_build_ms = (time.perf_counter_ns() - t_build) / 1_000_000.0
+
             runtime_abstention_field = hasattr(
                 hybrid_runtime.last_retrieval_observability, "abstained"
             )
 
             fts_retriever = None
             fts_index = None
+            scoped_vector_cache = None
+            fts_cache_build_ms: float | None = None
             if "hybrid_fts5" in selected_modes:
                 fts_cls = getattr(hybrid_pkg, "HybridRetriever")
                 index_cls = getattr(hybrid_pkg, "ScopedFTSIndex")
                 fts_retriever = fts_cls()
+                t_build = time.perf_counter_ns()
                 fts_index = index_cls(target_scope)
                 fts_index.rebuild(active_records)
+                if hdv_cache_cls is not None:
+                    scoped_vector_cache = hdv_cache_cls(target_scope)
+                    for rec in active_records:
+                        scoped_vector_cache.get_or_encode(rec, encode=BinaryHDV.encode)
+                fts_cache_build_ms = (time.perf_counter_ns() - t_build) / 1_000_000.0
 
             try:
                 for mode in selected_modes:
@@ -917,17 +1083,31 @@ def evaluate_retrieval(
                         cat: [] for cat in CATEGORIES
                     }
 
+                    cache_hits_before = (
+                        scoped_vector_cache.stats().hits
+                        if mode == "hybrid_fts5" and scoped_vector_cache is not None
+                        else 0
+                    )
+                    cache_misses_before = (
+                        scoped_vector_cache.stats().misses
+                        if mode == "hybrid_fts5" and scoped_vector_cache is not None
+                        else 0
+                    )
+
                     def _exec_query(
-                        query_text: str, *, active_mode: str = mode
+                        query_text: str,
+                        *,
+                        active_mode: str = mode,
+                        query_limit: int = limit,
                     ) -> tuple[tuple[HybridRecallResult, ...], bool]:
                         if active_mode == "lexical":
                             req = RetrievalRequest(
-                                scope=target_scope, query=query_text, limit=limit
+                                scope=target_scope, query=query_text, limit=query_limit
                             )
                             return _run_lexical_only(req, active_records)
                         if active_mode == "hdv":
                             req = RetrievalRequest(
-                                scope=target_scope, query=query_text, limit=limit
+                                scope=target_scope, query=query_text, limit=query_limit
                             )
                             return _run_hdv_only(req, active_records, record_vectors)
                         if active_mode == "hybrid_fts5":
@@ -937,10 +1117,11 @@ def evaluate_retrieval(
                                 target_scope,
                                 active_records,
                                 query_text,
-                                limit,
+                                query_limit,
+                                vector_cache=scoped_vector_cache,
                             )
                         return _run_hybrid_runtime(
-                            hybrid_runtime, target_scope, query_text, limit
+                            hybrid_runtime, target_scope, query_text, query_limit
                         )
 
                     for _ in range(repeat):
@@ -995,6 +1176,23 @@ def evaluate_retrieval(
                                 abstention_passes.append(abstained_ok)
                                 per_cat_pass[spec.category].append(abstained_ok)
 
+                    mode_cache_build_ms: float | None = None
+                    mode_cache_hit_rate: float | None = None
+                    if mode == "hdv":
+                        mode_cache_build_ms = hdv_only_build_ms
+                        mode_cache_hit_rate = 100.0
+                    elif mode == "hybrid_fts5" and scoped_vector_cache is not None:
+                        mode_cache_build_ms = fts_cache_build_ms
+                        after_stats = scoped_vector_cache.stats()
+                        delta_hits = after_stats.hits - cache_hits_before
+                        delta_misses = after_stats.misses - cache_misses_before
+                        total_lookups = delta_hits + delta_misses
+                        mode_cache_hit_rate = (
+                            100.0 * delta_hits / total_lookups
+                            if total_lookups > 0
+                            else 0.0
+                        )
+
                     peak_mb = _measure_peak_mb(lambda: _exec_query(queries[0].query))
 
                     mode_results.append(
@@ -1024,6 +1222,8 @@ def evaluate_retrieval(
                             scope_queries=len(scope_passes),
                             unanswerable_queries=len(abstention_passes),
                             total_queries=len(latencies_ms),
+                            cache_build_ms=mode_cache_build_ms,
+                            cache_hit_rate=mode_cache_hit_rate,
                         )
                     )
 
@@ -1057,6 +1257,15 @@ def evaluate_retrieval(
                             )
                             for cat in CATEGORIES
                         ]
+
+                        packing_retention = _evaluate_packing_retention(
+                            queries,
+                            key_to_id,
+                            fetch_hits_fn=lambda q, lim: _exec_query(
+                                q, active_mode=breakdown_mode, query_limit=lim
+                            )[0],
+                            budgets=(256, 512),
+                        )
             finally:
                 if fts_index is not None:
                     fts_index.close()
@@ -1068,10 +1277,12 @@ def evaluate_retrieval(
             query_count=len(queries),
             fts5_available=fts5_ok,
             hybrid_fts_available=fts_supported,
+            hdv_cache_available=hdv_cache_available,
             runtime_abstention_field=runtime_abstention_field,
             breakdown_mode=breakdown_mode,
             mode_metrics=tuple(mode_results),
             category_breakdown=tuple(category_breakdown),
+            packing_retention=packing_retention,
         )
     finally:
         if temp_dir is not None:
@@ -1092,17 +1303,22 @@ def format_markdown_report(report: EvalReport) -> str:
         (
             f"- **Runtime Capabilities**: `fts5_available={report.fts5_available}`, "
             f"`hybrid_fts_available={report.hybrid_fts_available}`, "
+            f"`hdv_cache_available={report.hdv_cache_available}`, "
             f"`runtime_abstention_field={report.runtime_abstention_field}`"
         ),
         "",
-        "| Mode | Recall@1 | Recall@5 | MRR | Scope Isolation | Abstention Acc | p50 (ms) | p95 (ms) | Peak RAM (MB) |",
-        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| Mode | Recall@1 | Recall@5 | MRR | Scope Isolation | Abstention Acc | Cold Build (ms) | Warm p50 (ms) | Warm p95 (ms) | Cache Hit | Peak RAM (MB) |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for item in report.mode_metrics:
+        cold = f"{item.cache_build_ms:.2f}" if item.cache_build_ms is not None else "-"
+        hit_rate = (
+            f"{item.cache_hit_rate:.1f}%" if item.cache_hit_rate is not None else "-"
+        )
         lines.append(
             f"| `{item.mode}` | {item.recall_at_1:.1f}% | {item.recall_at_5:.1f}% | "
             f"{item.mrr:.3f} | {item.scope_isolation:.1f}% | {item.abstention_accuracy:.1f}% | "
-            f"{item.p50_ms:.2f} | {item.p95_ms:.2f} | {item.peak_tracemalloc_mb:.3f} |"
+            f"{cold} | {item.p50_ms:.2f} | {item.p95_ms:.2f} | {hit_rate} | {item.peak_tracemalloc_mb:.3f} |"
         )
 
     if report.category_breakdown:
@@ -1126,6 +1342,25 @@ def format_markdown_report(report: EvalReport) -> str:
                 mrr = f"{cat.mrr:.3f}"
             lines.append(
                 f"| `{cat.category}` | {cat.query_count} | {r1} | {r5} | {mrr} | {cat.pass_rate:.1f}% |"
+            )
+
+    if report.packing_retention:
+        lines.extend(
+            [
+                "",
+                f"#### Packing Retention (`{report.breakdown_mode}` + `pack_context`)",
+                "",
+                "| Token Budget | Positive Queries | Pre-Pack All-Evidence | Post-Pack All-Evidence | Conditional Retention | Avg Packed Tokens | Avg Packed Items |",
+                "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
+            ]
+        )
+        for pack in report.packing_retention:
+            lines.append(
+                f"| {pack.token_budget} | {pack.query_count} | "
+                f"{pack.pre_pack_all_evidence_recall:.1f}% | "
+                f"{pack.post_pack_all_evidence_recall:.1f}% | "
+                f"{pack.conditional_retention:.1f}% | "
+                f"{pack.avg_packed_tokens:.1f} | {pack.avg_packed_items:.1f} |"
             )
 
     return "\n".join(lines)

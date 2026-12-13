@@ -20,6 +20,7 @@ No LLM required for this demo.
 """
 
 import asyncio
+import sys
 import tempfile
 from pathlib import Path
 
@@ -29,7 +30,9 @@ from mnemocore.agent_memory import AgentMemory, MemoryKind, MemoryScope
 async def simulate_day1(memory: AgentMemory) -> None:
     """Simulate first session: agent attempts fix, fails, learns."""
     print("\n=== DAY 1: Code agent wakes up, attacks bug ===")
-    sess = await memory.start_session(goal="Fix failing retrieval fusion in agent_memory")
+    sess = await memory.start_session(
+        goal="Fix failing retrieval fusion in agent_memory"
+    )
 
     # Agent "recalls" (empty first time) then starts working
     print("[codex] No prior memories for this exact session. Proceeding...")
@@ -87,11 +90,13 @@ async def simulate_day2(memory: AgentMemory) -> None:
         kinds=(MemoryKind.OBSERVATION, MemoryKind.PREFERENCE),
         limit=5,
     )
-    print(f"[codex] Recalled {len(warnings)} relevant memories (session + ancestor/project scopes).")
+    print(
+        f"[codex] Recalled {len(warnings)} relevant memories (session + ancestor/project scopes)."
+    )
 
     for i, r in enumerate(warnings):
         m = r.memory
-        print(f"  [{i+1}] {m.kind.value}: {m.content[:70]}...")
+        print(f"  [{i + 1}] {m.kind.value}: {m.content[:70]}...")
         print(f"       why: {r.reason}")
         print(f"       score_components: {dict(r.score_components)}")
         # The magic: explicit explanation of influence
@@ -102,7 +107,13 @@ async def simulate_day2(memory: AgentMemory) -> None:
     decision = await memory.remember(
         "Decision: implement candidate union (FTS first) + optional HDV rerank. Follows documented preference.",
         kind=MemoryKind.OBSERVATION,
-        metadata={"based_on": [w.memory.id for w in warnings if w.memory.kind in (MemoryKind.PREFERENCE, MemoryKind.OBSERVATION)]},
+        metadata={
+            "based_on": [
+                w.memory.id
+                for w in warnings
+                if w.memory.kind in (MemoryKind.PREFERENCE, MemoryKind.OBSERVATION)
+            ]
+        },
         idempotency_key="day2-good-decision",
     )
     print(f"\n[codex] Made informed decision: {decision.id[:8]}")
@@ -115,11 +126,27 @@ async def simulate_day2(memory: AgentMemory) -> None:
         idempotency_key="day2-success",
     )
 
-    await sess.finish(outcome="success", reward=1.0, notes="Avoided documented failure. Used preference.")
+    await sess.finish(
+        outcome="success",
+        reward=1.0,
+        notes="Avoided documented failure. Used preference.",
+    )
     print("[codex] Session finished successfully. Agent measurably smarter.")
 
 
+def _configure_stdio_utf8() -> None:
+    """Safely configure UTF-8 stdout/stderr on Windows cp1252 consoles."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if callable(reconfigure):
+            try:
+                reconfigure(encoding="utf-8", errors="replace")
+            except (OSError, ValueError):
+                pass
+
+
 async def main() -> None:
+    _configure_stdio_utf8()
     print("MnemoCore Agent Memory OS - First Wow Demo")
     print("Core loop: Recall → Observe → Evaluate → Learn (cross-session)")
     print("=" * 60)
@@ -144,14 +171,18 @@ async def main() -> None:
 
             # Bonus: show cross-session retrieval at project level (no session_id)
             print("\n=== BONUS: Project-level recall (no active session) ===")
-            project_ctx = await memory.recall("retrieval rule OR preference OR union", limit=3)
+            project_ctx = await memory.recall(
+                "retrieval rule OR preference OR union", limit=3
+            )
             print(f"Project-level found {len(project_ctx)} items (from any session).")
             for r in project_ctx[:1]:
                 print(f"  - {r.memory.content[:60]}... (reason: {r.reason})")
 
     print("\n" + "=" * 60)
     print("DEMO COMPLETE.")
-    print("Agent woke smarter: recognized context, avoided failure, followed preference,")
+    print(
+        "Agent woke smarter: recognized context, avoided failure, followed preference,"
+    )
     print("and every recalled item explains *why* it was chosen + its source.")
 
 

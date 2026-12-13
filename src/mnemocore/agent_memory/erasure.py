@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime
 from pathlib import Path
 from typing import Iterator, Sequence
 from uuid import uuid4
@@ -16,6 +18,7 @@ from .errors import (
     StorageError,
     ValidationError,
 )
+from .models import utc_now
 
 
 @dataclass(frozen=True, slots=True)
@@ -24,6 +27,34 @@ class ErasureReceipt:
 
     scope_key: str
     memory_ids: tuple[str, ...]
+    erased_count: int = 0
+    retained_count: int = 0
+    erased_at: datetime | None = None
+    source_sha256: str | None = None
+    replacement_sha256: str | None = None
+
+
+def _restrict_file_permissions(path: Path) -> None:
+    """Apply owner-only 0600 permissions on POSIX filesystems (skipped on Windows)."""
+    if os.name == "nt":
+        return
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        # Best-effort on filesystems or mounts that reject chmod.
+        pass
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(65_536)
+            if not chunk:
+                break
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 @contextmanager
@@ -35,36 +66,65 @@ def database_operation_lock(path: Path) -> Iterator[None]:
     """
 
     lock_path = Path(f"{path}.lock")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    handle = lock_path.open("a+b")
     try:
-        handle.seek(0, os.SEEK_END)
-        if handle.tell() == 0:
-            handle.write(b"\0")
-            handle.flush()
-        handle.seek(0)
-        if os.name == "nt":
-            import msvcrt
-
-            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        handle = lock_path.open("a+b")
+    except OSError as error:
+        raise StorageError(
+            f"Failed to open database lock for {path}: {error}"
+        ) from error
+    _restrict_file_permissions(lock_path)
+    locked = False
+    try:
         try:
-            yield
-        finally:
+            handle.seek(0, os.SEEK_END)
+            if handle.tell() == 0:
+                handle.write(b"\0")
+                handle.flush()
             handle.seek(0)
             if os.name == "nt":
                 import msvcrt
 
-                msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
+                msvcrt.locking(  # type: ignore[attr-defined]
+                    handle.fileno(),
+                    msvcrt.LK_LOCK,  # type: ignore[attr-defined]
+                    1,
+                )
             else:
                 import fcntl
 
-                fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
+            locked = True
+        except OSError as error:
+            raise StorageError(
+                f"Failed to acquire database lock for {path}: {error}"
+            ) from error
+        yield
     finally:
-        handle.close()
+        try:
+            if locked:
+                handle.seek(0)
+                if os.name == "nt":
+                    import msvcrt
+
+                    msvcrt.locking(  # type: ignore[attr-defined]
+                        handle.fileno(),
+                        msvcrt.LK_UNLCK,  # type: ignore[attr-defined]
+                        1,
+                    )
+                else:
+                    import fcntl
+
+                    fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
+        except OSError as error:
+            raise StorageError(
+                f"Failed to release database lock for {path}: {error}"
+            ) from error
+        finally:
+            try:
+                handle.close()
+            except OSError:
+                pass
 
 
 def _component(
@@ -108,6 +168,7 @@ def physically_erase(
         raise ValidationError("memory_ids must contain at least one non-empty id")
     temporary = path.with_name(f".{path.name}.erase-{uuid4().hex}.tmp")
     try:
+        source_sha256 = _sha256_file(path)
         with closing(sqlite3.connect(path, timeout=10)) as source:
             source.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             placeholders = ",".join("?" for _ in requested)
@@ -130,6 +191,7 @@ def physically_erase(
             erased = connected if cascade else owned
             target = sqlite3.connect(temporary)
             try:
+                _restrict_file_permissions(temporary)
                 source.backup(target)
             finally:
                 target.close()
@@ -157,52 +219,70 @@ def physically_erase(
             event_ids = tuple(
                 row[0]
                 for row in rewritten.execute(
-                    f"SELECT id FROM memory_events WHERE memory_id IN ({marks})", params
+                    f"SELECT id FROM memory_events WHERE scope_key = ? AND memory_id IN ({marks})",
+                    (scope_key, *params),
                 )
             )
             rewritten.execute(
-                f"DELETE FROM memory_fts WHERE memory_id IN ({marks})", params
+                f"DELETE FROM memory_fts WHERE memory_id IN ({marks}) "
+                "AND memory_id IN (SELECT id FROM memories WHERE scope_key = ?)",
+                (*params, scope_key),
             )
             rewritten.execute(
-                f"DELETE FROM memory_evidence WHERE memory_id IN ({marks}) OR source_memory_id IN ({marks})",
-                (*params, *params),
+                f"DELETE FROM memory_evidence WHERE scope_key = ? "
+                f"AND (memory_id IN ({marks}) OR source_memory_id IN ({marks}))",
+                (scope_key, *params, *params),
             )
             rewritten.execute(
-                f"DELETE FROM memory_relations WHERE source_id IN ({marks}) OR target_id IN ({marks})",
-                (*params, *params),
+                f"DELETE FROM memory_relations WHERE scope_key = ? "
+                f"AND (source_id IN ({marks}) OR target_id IN ({marks}))",
+                (scope_key, *params, *params),
             )
             rewritten.execute(
-                f"DELETE FROM memory_history WHERE memory_id IN ({marks})", params
+                f"DELETE FROM memory_history WHERE memory_id IN ({marks}) "
+                "AND memory_id IN (SELECT id FROM memories WHERE scope_key = ?)",
+                (*params, scope_key),
             )
             rewritten.execute(
-                f"DELETE FROM memory_lifecycle WHERE memory_id IN ({marks})", params
+                f"DELETE FROM memory_lifecycle WHERE scope_key = ? AND memory_id IN ({marks})",
+                (scope_key, *params),
             )
-            rewritten.execute(f"DELETE FROM memories WHERE id IN ({marks})", params)
+            rewritten.execute(
+                f"DELETE FROM memories WHERE scope_key = ? AND id IN ({marks})",
+                (scope_key, *params),
+            )
             if event_ids:
                 event_marks = ",".join("?" for _ in event_ids)
                 event_params = tuple(event_ids)
                 rewritten.execute(
-                    f"DELETE FROM memory_evidence WHERE event_id IN ({event_marks})",
-                    event_params,
+                    f"DELETE FROM memory_evidence WHERE scope_key = ? AND event_id IN ({event_marks})",
+                    (scope_key, *event_params),
                 )
                 rewritten.execute(
-                    f"DELETE FROM memory_relations WHERE event_id IN ({event_marks})",
-                    event_params,
+                    f"DELETE FROM memory_relations WHERE scope_key = ? AND event_id IN ({event_marks})",
+                    (scope_key, *event_params),
                 )
                 rewritten.execute(
-                    f"DELETE FROM memory_history WHERE event_id IN ({event_marks})",
-                    event_params,
+                    f"DELETE FROM memory_history WHERE event_id IN ({event_marks}) "
+                    "AND event_id IN (SELECT id FROM memory_events WHERE scope_key = ?)",
+                    (*event_params, scope_key),
                 )
                 rewritten.execute(
-                    f"DELETE FROM memory_lifecycle WHERE event_id IN ({event_marks})",
-                    event_params,
+                    f"DELETE FROM memory_lifecycle WHERE scope_key = ? AND event_id IN ({event_marks})",
+                    (scope_key, *event_params),
                 )
                 rewritten.execute(
-                    f"DELETE FROM memory_events WHERE id IN ({event_marks})", event_ids
+                    f"DELETE FROM memory_events WHERE scope_key = ? AND id IN ({event_marks})",
+                    (scope_key, *event_params),
                 )
             for trigger_sql in immutable_triggers:
                 rewritten.execute(trigger_sql)
             rewritten.commit()
+            retained_row = rewritten.execute(
+                "SELECT count(*) FROM memories WHERE scope_key = ?",
+                (scope_key,),
+            ).fetchone()
+            retained_count = int(retained_row[0]) if retained_row is not None else 0
             rewritten.execute("VACUUM")
             rewritten.execute("PRAGMA journal_mode=DELETE")
             foreign_key_errors = rewritten.execute(
@@ -217,9 +297,12 @@ def physically_erase(
         # backs os.fsync there.
         with temporary.open("r+b") as file_handle:
             os.fsync(file_handle.fileno())
+        _restrict_file_permissions(temporary)
+        replacement_sha256 = _sha256_file(temporary)
         for suffix in ("-wal", "-shm"):
             Path(f"{path}{suffix}").unlink(missing_ok=True)
         os.replace(temporary, path)
+        _restrict_file_permissions(path)
         if os.name != "nt":
             try:
                 directory_fd = os.open(path.parent, os.O_RDONLY)
@@ -231,7 +314,16 @@ def physically_erase(
                 # Replacement has committed; durability probing cannot safely
                 # roll it back or turn success into a false failure.
                 pass
-        return ErasureReceipt(scope_key=scope_key, memory_ids=tuple(sorted(erased)))
+        erased_ids = tuple(sorted(erased))
+        return ErasureReceipt(
+            scope_key=scope_key,
+            memory_ids=erased_ids,
+            erased_count=len(erased_ids),
+            retained_count=retained_count,
+            erased_at=utc_now(),
+            source_sha256=source_sha256,
+            replacement_sha256=replacement_sha256,
+        )
     except (MemoryConflictError, MemoryNotFoundError, ValidationError):
         raise
     except (OSError, sqlite3.Error) as error:

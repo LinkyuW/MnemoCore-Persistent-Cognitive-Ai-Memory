@@ -125,14 +125,11 @@ def test_v3_is_disabled_without_a_scope_authorizer(tmp_path):
     assert response.json()["detail"] == "v3 scope authorization is not configured"
 
 
-def test_v3_only_app_lifespan_does_not_initialize_legacy_haim(tmp_path, monkeypatch):
+def test_v3_only_app_lifespan_does_not_initialize_legacy_haim(tmp_path):
+    import importlib.util
+    import sys
+
     from mnemocore.api.v3_app import create_v3_app
-
-    def fail_if_called(*args, **kwargs):
-        raise AssertionError("legacy HAIM container must not be initialized")
-
-    monkeypatch.setattr("mnemocore.core.container.build_container", fail_if_called)
-    monkeypatch.setattr("mnemocore.core.engine.HAIMEngine.initialize", fail_if_called)
 
     with TestClient(
         create_v3_app(tmp_path / "v3.sqlite", scope_authorizer=_HeaderScopeAuthorizer())
@@ -144,3 +141,5 @@ def test_v3_only_app_lifespan_does_not_initialize_legacy_haim(tmp_path, monkeypa
         )
 
     assert response.status_code == 201
+    assert importlib.util.find_spec("mnemocore.core") is None
+    assert "mnemocore.core" not in sys.modules

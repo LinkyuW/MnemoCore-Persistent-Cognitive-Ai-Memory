@@ -10,6 +10,8 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
+from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -30,34 +32,80 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         ),
     ),
     (
+        "uri_credential",
+        re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@/]*:[^\s@/]+@[^\s/]+"),
+    ),
+    (
         "aws_access_key",
-        re.compile(r"\b(?:AKIA|ASIA)[0-9A-Z]{16}\b"),
+        re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
     ),
     (
         "anthropic_api_key",
-        re.compile(r"\bsk-ant-[A-Za-z0-9_-]{20,}\b"),
+        re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"),
+    ),
+    (
+        "stripe_api_key",
+        re.compile(r"(?:sk|rk)_(?:live|test)_[A-Za-z0-9]{16,}"),
     ),
     (
         "openai_api_key",
-        re.compile(r"\bsk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}\b"),
+        re.compile(r"sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{20,}"),
     ),
     (
         "github_token",
-        re.compile(r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b"),
+        re.compile(r"(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})"),
+    ),
+    (
+        "slack_token",
+        re.compile(r"xox[a-zA-Z]-[A-Za-z0-9-]{10,}"),
+    ),
+    (
+        "google_api_key",
+        re.compile(r"AIza[0-9A-Za-z_-]{20,}"),
+    ),
+    (
+        "huggingface_token",
+        re.compile(r"hf_[A-Za-z0-9]{16,}"),
+    ),
+    (
+        "pypi_token",
+        re.compile(r"pypi-[A-Za-z0-9_-]{16,}"),
+    ),
+    (
+        "npm_token",
+        re.compile(r"npm_[A-Za-z0-9]{16,}"),
     ),
     (
         "bearer_token",
         re.compile(r"(?i)\bBearer\s+[A-Za-z0-9._\-~+/]{20,}=*"),
     ),
     (
+        "authorization_header",
+        re.compile(
+            r"(?i)\bAuthorization\s*:\s*(?:(?:Basic|Token|Digest|ApiKey|Bearer)"
+            r"\s+[A-Za-z0-9._\-~+/=]{8,}|[A-Za-z0-9._\-~+/=]{12,})"
+        ),
+    ),
+    (
+        "jwt_token",
+        re.compile(r"eyJ[A-Za-z0-9_-]{6,}\.eyJ[A-Za-z0-9_-]{6,}(?:\.[A-Za-z0-9_-]*)?"),
+    ),
+    (
         "generic_credential",
         re.compile(
             r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
             r"refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd)"
-            r"\s*[:=]\s*['\"]?[A-Za-z0-9._\-/+!@#$%^&*]{12,}['\"]?"
+            r"\s*[:=]\s*['\"]?[A-Za-z0-9._\-/+!@#$%^&*]{8,}['\"]?"
         ),
     ),
 )
+
+_URL_TOKEN_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
+_UUID_TOKEN_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+_HIGH_ENTROPY_THRESHOLD = 3.5
+_HIGH_ENTROPY_MIN_LENGTH = 20
 
 _PYTHON_TRACEBACK_RE = re.compile(r"Traceback \(most recent call last\):")
 _PYTHON_FRAME_RE = re.compile(r'^\s*File "[^"]+", line \d+', re.MULTILINE)
@@ -237,9 +285,68 @@ def _normalize_text(text: str) -> str:
     return _WHITESPACE_RE.sub(" ", text.strip()).casefold()
 
 
+def _sanitize_for_secret_scan(text: str) -> str:
+    """Normalize NFKC and strip Unicode Cc/Cf evasion characters (preserving newlines/tabs)."""
+    normalized = unicodedata.normalize("NFKC", text)
+    chars: list[str] = []
+    for ch in normalized:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            continue
+        if cat == "Cc" and ch not in ("\n", "\r", "\t"):
+            continue
+        chars.append(ch)
+    return "".join(chars)
+
+
+def _shannon_entropy(token: str) -> float:
+    length = len(token)
+    if length == 0:
+        return 0.0
+    counts = Counter(token)
+    return -sum(
+        (count / length) * math.log2(count / length) for count in counts.values()
+    )
+
+
+def _is_high_entropy_candidate(token: str) -> bool:
+    if len(token) < _HIGH_ENTROPY_MIN_LENGTH:
+        return False
+    if _URL_TOKEN_RE.match(token) or _UUID_TOKEN_RE.match(token):
+        return False
+    has_lower = any("a" <= ch <= "z" for ch in token)
+    has_upper = any("A" <= ch <= "Z" for ch in token)
+    digits = sum(1 for ch in token if "0" <= ch <= "9")
+    has_digit = digits > 0
+    if int(has_lower) + int(has_upper) + int(has_digit) < 2:
+        return False
+    # Allow lowercase snake_case / kebab-case identifiers with minor version tags (e.g. *_v3_*).
+    if not has_upper and digits <= 2 and ("_" in token or "-" in token):
+        segments = [seg for seg in re.split(r"[_-]+", token) if seg]
+        if len(segments) >= 3:
+            return False
+    return _shannon_entropy(token) > _HIGH_ENTROPY_THRESHOLD
+
+
+def _has_high_entropy_token(text: str) -> bool:
+    strip_chars = ".,;!?'\"()[]{}`<>"
+    for raw_word in text.split():
+        candidate = raw_word.strip(strip_chars)
+        if not candidate or _URL_TOKEN_RE.match(candidate):
+            continue
+        if _is_high_entropy_candidate(candidate):
+            return True
+        if "=" in candidate:
+            rhs = candidate.split("=", 1)[1].strip(strip_chars)
+            if rhs and not _URL_TOKEN_RE.match(rhs) and _is_high_entropy_candidate(rhs):
+                return True
+    return False
+
+
 def _detect_secret(text: str) -> str | None:
+    sanitized = _sanitize_for_secret_scan(text)
     for label, pattern in _SECRET_PATTERNS:
-        if pattern.search(text):
+        if pattern.search(sanitized):
             return label
     return None
 
@@ -375,12 +482,13 @@ class AdmissionFilter:
             raise TypeError("text must be a str")
 
         stripped = text.strip()
-        if not stripped:
+        sanitized = _sanitize_for_secret_scan(stripped).strip()
+        if not sanitized:
             return AdmissionDecision(admitted=False, reason="empty_or_too_short")
 
         # Check secrets before length/chitchat so leaked tokens are always flagged accurately.
         if self._config.reject_secrets:
-            secret_kind = _detect_secret(stripped)
+            secret_kind = _detect_secret(sanitized)
             if secret_kind is not None:
                 return AdmissionDecision(
                     admitted=False, reason=f"contains_secret:{secret_kind}"
@@ -400,6 +508,9 @@ class AdmissionFilter:
 
         if self._config.reject_code_dumps and _is_code_dump(stripped, self._config):
             return AdmissionDecision(admitted=False, reason="code_dump")
+
+        if self._config.reject_secrets and _has_high_entropy_token(sanitized):
+            return AdmissionDecision(admitted=False, reason="high_entropy_token")
 
         return AdmissionDecision(admitted=True, reason="admitted")
 

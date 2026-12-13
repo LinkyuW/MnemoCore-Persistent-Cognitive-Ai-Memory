@@ -1,14 +1,5 @@
-"""Optional legacy v2 Click CLI; it is not the scoped v3 runtime."""
+"""MnemoCore v3 CLI package."""
 
-from typing import Any
+from .v3_cli import main
 
-__all__ = ["cli"]
-
-
-def __getattr__(name: str) -> Any:
-    if name == "cli":
-        from .main import cli
-
-        globals()[name] = cli
-        return cli
-    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+__all__ = ["main"]

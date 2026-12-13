@@ -7,6 +7,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Optional, Protocol, runtime_checkable
 
+from .erasure import ErasureReceipt
 from .models import (
     MemoryHistoryEntry,
     MemoryKind,
@@ -140,5 +141,13 @@ class MemoryStore(Protocol):
     ) -> MemoryRecord: ...
 
     async def rebuild(self, scope: MemoryScope) -> int: ...
+
+    async def erase(
+        self,
+        scope: MemoryScope,
+        memory_ids: Sequence[str],
+        *,
+        cascade: bool = False,
+    ) -> ErasureReceipt: ...
 
     async def close(self) -> None: ...

@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
 from typing import Any, Optional, TypeVar
 from uuid import uuid4
 
 from .context import CONTEXT_LEVELS, compile_context_pack
+from .erasure import ErasureReceipt
 from .errors import AgentMemoryError, ClosedStoreError, StorageError
 from .models import (
     ContextPack,
@@ -118,7 +120,10 @@ class AgentMemory:
             raise StorageError(
                 "memory store does not support atomic active-source batch writes"
             )
-        return await operation(self._scope, writes, source_memory_ids=source_memory_ids)
+        result: builtins.list[MemoryRecord] = await operation(
+            self._scope, writes, source_memory_ids=source_memory_ids
+        )
+        return result
 
     async def recall(
         self,
@@ -257,6 +262,24 @@ class AgentMemory:
         self._ensure_open()
         return await self._store.rebuild(self._scope)
 
+    async def erase(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        cascade: bool = False,
+    ) -> ErasureReceipt:
+        """Physically erase selected memories in this exact scope."""
+        self._ensure_open()
+        operation = getattr(self._store, "erase", None)
+        if not callable(operation):
+            raise StorageError("memory store does not support physical erasure")
+        result: ErasureReceipt = await operation(
+            self._scope,
+            memory_ids,
+            cascade=cascade,
+        )
+        return result
+
     async def start_session(
         self,
         goal: Optional[str] = None,
@@ -299,6 +322,7 @@ class SyncAgentMemory:
     def __init__(self, client: AgentMemory, loop: asyncio.AbstractEventLoop) -> None:
         self._client = client
         self._loop = loop
+        self._lock = threading.Lock()
         self._closed = False
 
     @staticmethod
@@ -323,9 +347,10 @@ class SyncAgentMemory:
 
     def _run(self, operation: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
         self._reject_running_loop()
-        if self._closed:
-            raise ClosedStoreError("Agent memory store is closed")
-        return self._loop.run_until_complete(operation())
+        with self._lock:
+            if self._closed:
+                raise ClosedStoreError("Agent memory store is closed")
+            return self._loop.run_until_complete(operation())
 
     def remember(
         self,
@@ -492,6 +517,15 @@ class SyncAgentMemory:
     def rebuild(self) -> int:
         return self._run(self._client.rebuild)
 
+    def erase(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        cascade: bool = False,
+    ) -> ErasureReceipt:
+        """Synchronously physically erase selected memories in this exact scope."""
+        return self._run(lambda: self._client.erase(memory_ids, cascade=cascade))
+
     def start_session(
         self,
         goal: Optional[str] = None,
@@ -503,22 +537,24 @@ class SyncAgentMemory:
             return await self._client.start_session(goal=goal, session_id=session_id)
 
         async_sess = self._run(_start)
-        return SyncMemorySession(async_sess, self._loop)
+        return SyncMemorySession(async_sess, self._loop, self._lock)
 
     def close(self) -> None:
         self._reject_running_loop()
-        if self._closed:
-            return
-        try:
-            self._loop.run_until_complete(self._client.close())
-        finally:
-            self._closed = True
-            self._loop.close()
+        with self._lock:
+            if self._closed:
+                return
+            try:
+                self._loop.run_until_complete(self._client.close())
+            finally:
+                self._closed = True
+                self._loop.close()
 
     def __enter__(self) -> SyncAgentMemory:
         self._reject_running_loop()
-        if self._closed:
-            raise ClosedStoreError("Agent memory store is closed")
+        with self._lock:
+            if self._closed:
+                raise ClosedStoreError("Agent memory store is closed")
         return self
 
     def __exit__(self, exc_type: Any, exc: Any, traceback: Any) -> None:
@@ -657,6 +693,22 @@ class MemorySession:
     ) -> MemoryRecord:
         return await self._store.forget(self._scope, memory_id, reason=reason)
 
+    async def erase(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        cascade: bool = False,
+    ) -> ErasureReceipt:
+        operation = getattr(self._store, "erase", None)
+        if not callable(operation):
+            raise StorageError("memory store does not support physical erasure")
+        result: ErasureReceipt = await operation(
+            self._scope,
+            memory_ids,
+            cascade=cascade,
+        )
+        return result
+
     async def observe(
         self,
         content: str,
@@ -701,15 +753,24 @@ class MemorySession:
 class SyncMemorySession:
     """Explicit synchronous wrapper around a MemorySession (reuses parent's loop)."""
 
-    def __init__(self, session: MemorySession, loop: asyncio.AbstractEventLoop) -> None:
+    def __init__(
+        self,
+        session: MemorySession,
+        loop: asyncio.AbstractEventLoop,
+        lock: Optional[threading.Lock] = None,
+    ) -> None:
         self._session = session
         self._loop = loop
+        self._lock = lock if lock is not None else threading.Lock()
         self.goal = session.goal
         self.session_id = session.session_id
 
     def _run(self, operation: Callable[[], Coroutine[Any, Any, _T]]) -> _T:
         SyncAgentMemory._reject_running_loop()
-        return self._loop.run_until_complete(operation())
+        with self._lock:
+            if self._loop.is_closed():
+                raise ClosedStoreError("Agent memory store is closed")
+            return self._loop.run_until_complete(operation())
 
     def remember(
         self,
@@ -815,6 +876,14 @@ class SyncMemorySession:
         reason: Optional[str] = None,
     ) -> MemoryRecord:
         return self._run(lambda: self._session.forget(memory_id, reason=reason))
+
+    def erase(
+        self,
+        memory_ids: Sequence[str],
+        *,
+        cascade: bool = False,
+    ) -> ErasureReceipt:
+        return self._run(lambda: self._session.erase(memory_ids, cascade=cascade))
 
     def observe(
         self,

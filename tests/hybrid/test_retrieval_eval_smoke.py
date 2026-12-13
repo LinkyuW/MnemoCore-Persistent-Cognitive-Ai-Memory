@@ -1,4 +1,4 @@
-"""Smoke tests for the reproducible public retrieval & abstention benchmark."""
+"""Smoke and determinism tests for the public retrieval & abstention benchmark."""
 
 from __future__ import annotations
 
@@ -64,13 +64,68 @@ def test_evaluate_retrieval_smoke_end_to_end(tmp_path: Path) -> None:
     # Hybrid modes must achieve 100% scope isolation and strong recall on synthetic facts
     assert by_mode["hybrid"].recall_at_5 >= 80.0
     if "hybrid_fts5" in by_mode:
-        assert by_mode["hybrid_fts5"].recall_at_5 >= 80.0
-        assert by_mode["hybrid_fts5"].abstention_accuracy >= 75.0
+        fts_metrics = by_mode["hybrid_fts5"]
+        assert fts_metrics.recall_at_5 >= 80.0
+        assert fts_metrics.abstention_accuracy >= 75.0
+        if report.hdv_cache_available:
+            assert fts_metrics.cache_build_ms is not None
+            assert fts_metrics.cache_build_ms >= 0.0
+            assert fts_metrics.cache_hit_rate == 100.0
+
+    assert [p.token_budget for p in report.packing_retention] == [256, 512]
+    for pack in report.packing_retention:
+        assert pack.query_count == 16
+        assert 0.0 <= pack.pre_pack_all_evidence_recall <= 100.0
+        assert 0.0 <= pack.post_pack_all_evidence_recall <= 100.0
+        assert 0.0 <= pack.conditional_retention <= 100.0
+        assert pack.avg_packed_tokens <= pack.token_budget
 
     markdown = format_markdown_report(report)
     assert "| Mode | Recall@1 | Recall@5 | MRR |" in markdown
     assert "`hybrid`" in markdown
     assert "Per-Category Breakdown" in markdown
+    assert "Packing Retention" in markdown
+
+
+def test_evaluate_retrieval_is_deterministic_across_three_runs() -> None:
+    def _accuracy_signature(modes_report):
+        return (
+            tuple(
+                (
+                    m.mode,
+                    m.recall_at_1,
+                    m.recall_at_5,
+                    m.mrr,
+                    m.scope_isolation,
+                    m.abstention_accuracy,
+                    m.positive_queries,
+                    m.scope_queries,
+                    m.unanswerable_queries,
+                )
+                for m in modes_report.mode_metrics
+            ),
+            tuple(
+                (c.category, c.recall_at_1, c.recall_at_5, c.mrr, c.pass_rate)
+                for c in modes_report.category_breakdown
+            ),
+            tuple(
+                (
+                    p.token_budget,
+                    p.pre_pack_all_evidence_recall,
+                    p.post_pack_all_evidence_recall,
+                    p.conditional_retention,
+                )
+                for p in modes_report.packing_retention
+            ),
+        )
+
+    runs = [
+        _accuracy_signature(
+            evaluate_retrieval(modes=default_modes(), limit=5, repeat=1)
+        )
+        for _ in range(3)
+    ]
+    assert runs[0] == runs[1] == runs[2]
 
 
 def test_cli_json_and_validation(

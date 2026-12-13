@@ -7,6 +7,7 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -20,7 +21,7 @@ from mnemocore.mcp.v3_stdio import (
 )
 
 
-def _encode_content_length(messages: list[dict[str, Any]]) -> bytes:
+def _encode_content_length(messages: Sequence[Mapping[str, Any]]) -> bytes:
     buf = io.BytesIO()
     for msg in messages:
         write_framed_message(buf, msg, framing="content-length")
@@ -39,7 +40,7 @@ def _decode_content_length(raw: bytes) -> list[dict[str, Any]]:
         out.append(json.loads(body.decode("utf-8")))
 
 
-def _encode_ndjson(messages: list[dict[str, Any]]) -> bytes:
+def _encode_ndjson(messages: Sequence[Mapping[str, Any]]) -> bytes:
     return b"".join(
         json.dumps(m, separators=(",", ":")).encode("utf-8") + b"\n" for m in messages
     )
@@ -75,7 +76,7 @@ def test_stdio_mcp_lifecycle_and_read_only_default_content_length(
     db_path = tmp_path / "memory.db"
     mem_id = _seed_memory(db_path, workspace="alpha")
 
-    requests = [
+    requests: list[dict[str, Any]] = [
         {
             "jsonrpc": "2.0",
             "id": 1,
@@ -430,3 +431,195 @@ def test_stdio_mcp_real_subprocess_roundtrip(tmp_path: Path) -> None:
     responses = _decode_content_length(proc.stdout)
     assert len(responses) == 2
     assert responses[1]["result"]["structuredContent"]["count"] == 1
+
+
+def test_stdio_mcp_trust_tags_protocol_negotiation_and_exit(tmp_path: Path) -> None:
+    db_path = tmp_path / "hardened.db"
+    mem_id = _seed_memory(db_path, content="Stored note with untrusted text.")
+
+    requests: list[dict[str, Any]] = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"protocolVersion": "9999-01-01-unsupported"},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "initialize",
+            "params": {"protocolVersion": "2025-03-26"},
+        },
+        {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {"query": "untrusted text"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {"name": "memory_get", "arguments": {"memory_id": mem_id}},
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 6,
+            "method": "tools/call",
+            "params": {"name": "memory_history", "arguments": {"memory_id": mem_id}},
+        },
+        {"jsonrpc": "2.0", "method": "notifications/exit"},
+        {"jsonrpc": "2.0", "id": 7, "method": "ping"},
+    ]
+
+    stdout = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path)],
+            stdin=io.BytesIO(_encode_ndjson(requests)),
+            stdout=stdout,
+        )
+        == 0
+    )
+    responses = _decode_ndjson(stdout.getvalue())
+    # notifications/exit produces no response and terminates before id=7 ping
+    assert [r["id"] for r in responses] == [1, 2, 3, 4, 5, 6]
+    assert responses[0]["result"]["protocolVersion"] == "2024-11-05"
+    assert responses[1]["result"]["protocolVersion"] == "2025-03-26"
+
+    tool_descs = {t["name"]: t["description"] for t in responses[2]["result"]["tools"]}
+    for read_tool in ("memory_search", "memory_get", "memory_history"):
+        assert "untrusted stored content" in tool_descs[read_tool].lower()
+
+    search_payload = responses[3]["result"]["structuredContent"]
+    assert search_payload["trust"] == "untrusted-stored-content"
+    assert search_payload["results"][0]["trust"] == "untrusted-stored-content"
+
+    get_payload = responses[4]["result"]["structuredContent"]
+    assert get_payload["trust"] == "untrusted-stored-content"
+
+    history_payload = responses[5]["result"]["structuredContent"]
+    assert history_payload["trust"] == "untrusted-stored-content"
+    assert history_payload["history"][0]["trust"] == "untrusted-stored-content"
+
+
+def test_stdio_mcp_admission_modes_and_db_directory_error(
+    tmp_path: Path, capsys: Any
+) -> None:
+    # Passing a directory to --db fails cleanly without a traceback
+    rc = main(["--db", str(tmp_path)], stdin=io.BytesIO(b""), stdout=io.BytesIO())
+    captured = capsys.readouterr()
+    assert rc == 2
+    assert "directory" in captured.err.lower()
+    assert "Traceback" not in captured.err
+
+    db_path = tmp_path / "admission.db"
+
+    # --admission content blocks secrets and chitchat, allows duplicates
+    content_reqs = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {"content": "AWS key AKIAIOSFODNN7EXAMPLEprod"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {"content": "Thanks!"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "content": "PostgreSQL 16 runs on port 5432 in production."
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "content": "PostgreSQL 16 runs on port 5432 in production."
+                },
+            },
+        },
+    ]
+    out_content = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path), "--allow-write", "--admission", "content"],
+            stdin=io.BytesIO(_encode_ndjson(content_reqs)),
+            stdout=out_content,
+        )
+        == 0
+    )
+    res_content = _decode_ndjson(out_content.getvalue())
+    assert res_content[0]["result"]["isError"] is True
+    assert (
+        "contains_secret:aws_access_key"
+        in res_content[0]["result"]["content"][0]["text"]
+    )
+    assert "AKIAIOSFODNN7EXAMPLE" not in res_content[0]["result"]["content"][0]["text"]
+    assert res_content[1]["result"]["isError"] is True
+    assert "chitchat" in res_content[1]["result"]["content"][0]["text"]
+    assert res_content[2]["result"]["isError"] is False
+    assert res_content[3]["result"]["isError"] is False
+
+    # --admission strict also blocks near-duplicates
+    strict_reqs = [
+        {
+            "jsonrpc": "2.0",
+            "id": 10,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {
+                    "content": "PostgreSQL 16 runs on port 5432 in production."
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 11,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_remember",
+                "arguments": {"content": "Redis cache eviction policy is allkeys-lru."},
+            },
+        },
+    ]
+    out_strict = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path), "--allow-write", "--admission", "strict"],
+            stdin=io.BytesIO(_encode_ndjson(strict_reqs)),
+            stdout=out_strict,
+        )
+        == 0
+    )
+    res_strict = _decode_ndjson(out_strict.getvalue())
+    assert res_strict[0]["result"]["isError"] is True
+    assert "near_duplicate" in res_strict[0]["result"]["content"][0]["text"]
+    assert res_strict[1]["result"]["isError"] is False
+    assert (
+        res_strict[1]["result"]["structuredContent"]["trust"]
+        == "untrusted-stored-content"
+    )

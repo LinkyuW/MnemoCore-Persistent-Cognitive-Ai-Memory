@@ -26,11 +26,8 @@ jobs:
 
       - name: Install release tooling and runtime dependencies
         run: |
-          python -m pip install --upgrade pip
-          python -m pip install build twine
-          # The release gate runs the AgentMemory test suite, so it needs the
-          # project's test dependencies in addition to the runtime package set.
-          python -m pip install -r requirements-dev.txt
+          python -m pip install --upgrade pip build twine
+          python -m pip install -e ".[dev]"
 
       - name: Verify tag matches package version
         id: version
@@ -45,11 +42,14 @@ jobs:
           PYTHONPATH: src
         run: python scripts/ops/agent_memory_release_smoke.py
 
-      - name: Run AgentMemory release test suite
+      - name: Run AgentMemory and Hybrid v3 release test suite
         run: |
           python -m pytest tests/agent_memory tests/integrations \
-            benchmarks/test_agent_memory_baseline.py \
-            benchmarks/test_benchmark_smoke.py -q
+            tests/hybrid tests/api \
+            tests/test_version_contract.py \
+            tests/test_binary_hdv_properties.py \
+            tests/deployment/test_agent_memory_release_smoke.py \
+            benchmarks/test_agent_memory_baseline.py -q
 
       - name: Build and validate distributions
         run: |

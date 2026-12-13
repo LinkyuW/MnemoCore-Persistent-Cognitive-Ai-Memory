@@ -6,11 +6,11 @@ on:
   pull_request:
     branches: [main, develop]
 
+permissions:
+  contents: read
+
 env:
   PYTHONUNBUFFERED: "1"
-  HAIM_API_KEY: "ci-test-key-not-for-production"
-  HAIM_DIMENSIONALITY: "1024"
-  HAIM_ENCODING_MODE: "binary"
 
 jobs:
   # ===========================================================================
@@ -19,6 +19,7 @@ jobs:
   lint:
     name: Lint & Format Check
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -34,7 +35,7 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install black isort flake8 mypy
+          pip install black isort flake8 ruff mypy
 
       - name: Resolve changed Python files
         id: changed-python
@@ -65,27 +66,27 @@ jobs:
 
       - name: Run isort (changed Python files)
         if: steps.changed-python.outputs.present == 'true'
-        run: xargs isort --check-only --diff < changed-python-files.txt
+        run: xargs isort --profile black --check-only --diff < changed-python-files.txt
 
       - name: Run flake8 (changed Python files)
         if: steps.changed-python.outputs.present == 'true'
-        # Complexity is tracked separately while the persistence monolith is split.
-        # Black formats Protocol stubs with ``...`` onto the definition line; flake8
-        # calls that E704 even though it is the canonical Black output.
         run: xargs flake8 --max-line-length=120 --extend-ignore=E203,W503,C901,E704 < changed-python-files.txt
 
-      - name: Run mypy (static type checker)
-        run: mypy src/ --ignore-missing-imports --no-strict-optional
-        continue-on-error: true  # Non-blocking until type coverage improves
+      - name: Run Ruff (changed Python files)
+        if: steps.changed-python.outputs.present == 'true'
+        run: xargs ruff check < changed-python-files.txt
+
+      - name: Run mypy (v3 package)
+        run: mypy src/mnemocore --ignore-missing-imports --no-strict-optional
 
   # ===========================================================================
-  # TEST LANE 1 - AgentMemory Core (SQLite/local-only)
+  # TEST LANE - MnemoCore v3 Suite (Zero-Dep Core + Hybrid + API + Adapters)
   # ===========================================================================
-  test-agent-memory:
-    name: AgentMemory Core (Python ${{ matrix.python-version }})
+  test-v3:
+    name: v3 Suite (Python ${{ matrix.python-version }})
     runs-on: ubuntu-latest
     needs: lint
-    timeout-minutes: 10
+    timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
@@ -101,24 +102,24 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: 'pip'
 
-      - name: Install dependencies
+      - name: Install package and dev test dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
+          pip install -e ".[dev]"
 
-      - name: Create required directories
-        run: mkdir -p data
-
-      - name: Run AgentMemory tests
-        env:
-          HAIM_API_KEY: ${{ env.HAIM_API_KEY }}
-          HAIM_DIMENSIONALITY: ${{ env.HAIM_DIMENSIONALITY }}
-          HAIM_ENCODING_MODE: ${{ env.HAIM_ENCODING_MODE }}
+      - name: Run v3 test suite
         run: |
           pytest tests/agent_memory \
-            --cov=src/mnemocore/agent_memory \
-            --cov-report=xml:coverage-agent-memory.xml \
+            tests/hybrid \
+            tests/integrations \
+            tests/api \
+            tests/deployment/test_agent_memory_release_smoke.py \
+            tests/deployment/test_release_automation_contracts.py \
+            tests/test_version_contract.py \
+            tests/test_binary_hdv_properties.py \
+            benchmarks/test_agent_memory_baseline.py \
+            --cov=src/mnemocore \
+            --cov-report=xml:coverage-v3.xml \
             --tb=short \
             -q
 
@@ -126,195 +127,49 @@ jobs:
         if: matrix.python-version == '3.11'
         uses: actions/upload-artifact@v4
         with:
-          name: coverage-agent-memory
-          path: coverage-agent-memory.xml
+          name: coverage-v3
+          path: coverage-v3.xml
 
   # ===========================================================================
-  # TEST LANE 2 - Legacy Unit Tests
+  # MINIMAL INSTALL - Clean Zero-Dependency Wheel Smoke Test
   # ===========================================================================
-  test-legacy-unit:
-    name: Legacy Unit (Python ${{ matrix.python-version }})
-    if: github.event_name == 'pull_request'
+  test-minimal-install:
+    name: Minimal Zero-Dep Wheel Install
     runs-on: ubuntu-latest
     needs: lint
-    # HAIM/legacy remains an experimental compatibility lane. Keep its debt
-    # visible without blocking the stable AgentMemory prototype release track.
-    continue-on-error: true
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
-    services:
-      redis:
-        image: redis:7-alpine
-        ports:
-          - 6379:6379
-        options: >-
-          --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
-
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
-          pip install hypothesis fakeredis
-
-      - name: Create required directories
-        run: mkdir -p data
-
-      - name: Run legacy unit tests
-        env:
-          REDIS_URL: redis://localhost:6379
-          HAIM_API_KEY: ${{ env.HAIM_API_KEY }}
-          HAIM_DIMENSIONALITY: ${{ env.HAIM_DIMENSIONALITY }}
-          HAIM_ENCODING_MODE: ${{ env.HAIM_ENCODING_MODE }}
-        run: |
-          pytest tests \
-            --ignore=tests/agent_memory \
-            --ignore=tests/integrations \
-            --ignore=tests/test_integration_store_query_cycle.py \
-            -m "not integration and not slow" \
-            --cov=src \
-            --cov-report=xml:coverage-legacy.xml \
-            --cov-report=term-missing \
-            --cov-fail-under=60 \
-            --tb=short \
-            -q
-
-      - name: Upload coverage
-        if: matrix.python-version == '3.11'
-        uses: actions/upload-artifact@v4
-        with:
-          name: coverage-legacy
-          path: coverage-legacy.xml
-
-  # ===========================================================================
-  # TEST LANE 3 - Offline Adapters (no Redis or Qdrant probes)
-  # ===========================================================================
-  test-adapters:
-    name: Offline Adapters (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-latest
-    needs: lint
-    timeout-minutes: 10
-    strategy:
-      fail-fast: false
-      matrix:
-        python-version: ["3.10", "3.11", "3.12"]
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python ${{ matrix.python-version }}
-        uses: actions/setup-python@v5
-        with:
-          python-version: ${{ matrix.python-version }}
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
-
-      - name: Create required directories
-        run: mkdir -p data
-
-      - name: Run adapter tests
-        env:
-          HAIM_API_KEY: ${{ env.HAIM_API_KEY }}
-          HAIM_DIMENSIONALITY: ${{ env.HAIM_DIMENSIONALITY }}
-          HAIM_ENCODING_MODE: ${{ env.HAIM_ENCODING_MODE }}
-        run: |
-          pytest tests/integrations \
-            --tb=short \
-            -q
-
-  # ===========================================================================
-  # TEST LANE 4 - Benchmark Harness Contracts & Smoke
-  # ===========================================================================
-  test-benchmark-smoke:
-    name: Benchmark Smoke
-    runs-on: ubuntu-latest
-    needs: lint
-    timeout-minutes: 10
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install -r requirements-dev.txt
-
-      - name: Create required directories
-        run: mkdir -p data
-
-      - name: Run benchmark contract and smoke tests
-        env:
-          HAIM_API_KEY: ${{ env.HAIM_API_KEY }}
-          HAIM_DIMENSIONALITY: ${{ env.HAIM_DIMENSIONALITY }}
-          HAIM_ENCODING_MODE: ${{ env.HAIM_ENCODING_MODE }}
-        run: |
-          pytest benchmarks/test_agent_memory_baseline.py \
-            benchmarks/test_benchmark_smoke.py \
-            --tb=short \
-            -q
-
-  packaging:
-    name: Wheel Build & Install Smoke
-    runs-on: ubuntu-latest
-    needs: lint
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
           cache: pip
+
       - name: Build wheel
         run: |
           python -m pip install --upgrade pip build
           python -m build --wheel
-      - name: Verify clean wheel installation
+
+      - name: Verify clean zero-dependency wheel installation
         run: |
           python -m venv /tmp/mnemocore-wheel
           /tmp/mnemocore-wheel/bin/pip install dist/*.whl
-          /tmp/mnemocore-wheel/bin/python -c "import mnemocore; import mnemocore.agent_memory"
+          /tmp/mnemocore-wheel/bin/python -c "import mnemocore; import mnemocore.agent_memory; import mnemocore.hybrid"
           /tmp/mnemocore-wheel/bin/mnemocore-v3 --help
           /tmp/mnemocore-wheel/bin/mnemocore-mcp --help
+          /tmp/mnemocore-wheel/bin/mnemocore-cli --help
 
   # ===========================================================================
-  # SECURITY JOB - Dependency & Code Security Scanning
+  # SECURITY JOB - Static Code Security Scanning
   # ===========================================================================
   security:
     name: Security Scan
     runs-on: ubuntu-latest
     needs: lint
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -328,106 +183,11 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install pip-audit bandit
+          pip install bandit
 
-      - name: Run pip-audit (dependency vulnerability scan)
-        run: pip-audit -r requirements.txt
-
-      - name: Run Bandit (advisory until legacy baseline is triaged)
-        run: bandit -r src/ -ll --skip B101,B601
-        continue-on-error: true
-
-  # ===========================================================================
-  # PROPERTY-BASED TESTS - Hypothesis
-  # ===========================================================================
-  property-tests:
-    name: Property-Based Tests (Hypothesis)
-    runs-on: ubuntu-latest
-    needs: lint
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Set up Python
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: 'pip'
-
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
-          pip install hypothesis pytest pytest-asyncio
-
-      - name: Run property-based tests
-        env:
-          HAIM_API_KEY: ${{ env.HAIM_API_KEY }}
-          HAIM_DIMENSIONALITY: ${{ env.HAIM_DIMENSIONALITY }}
-        run: |
-          pytest tests/test_binary_hdv_properties.py \
-            -v \
-            --tb=short
-
-  # ===========================================================================
-  # DOCKER BUILD - Validate image builds correctly
-  # ===========================================================================
-  docker:
-    name: Docker Build & Runtime Smoke
-    runs-on: ubuntu-latest
-    needs: [lint]
-    env:
-      CONTAINER_NAME: mnemocore-ci-${{ github.run_id }}-${{ github.run_attempt }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Build Docker image
-        run: docker build -t mnemocore:ci-${{ github.sha }} .
-
-      - name: Verify Python imports work in image
-        run: |
-          docker run --rm \
-            -e HAIM_API_KEY=ci-test-key \
-            mnemocore:ci-${{ github.sha }} \
-            python -c "from mnemocore.core.engine import HAIMEngine; print('Import OK')"
-
-      - name: Start prototype container
-        run: |
-          docker run --detach \
-            --name "$CONTAINER_NAME" \
-            --publish 127.0.0.1:8100:8100 \
-            --env HAIM_API_KEY=ci-test-key \
-            mnemocore:ci-${{ github.sha }}
-
-      - name: Verify runtime endpoints
-        run: |
-          wait_for_endpoint() {
-            endpoint="$1"
-            for attempt in $(seq 1 30); do
-              if curl --fail --silent --show-error "http://127.0.0.1:8100${endpoint}" >/dev/null; then
-                return 0
-              fi
-              sleep 2
-            done
-            echo "Endpoint did not become available: ${endpoint}"
-            return 1
-          }
-
-          wait_for_endpoint /health
-          wait_for_endpoint /ready
-          wait_for_endpoint /metrics/
-
-          metrics="$(curl --fail --silent --show-error http://127.0.0.1:8100/metrics/)"
-          printf '%s\n' "$metrics" | grep -Eq '^# (HELP|TYPE) '
-
-      - name: Dump prototype container logs
-        if: always()
-        run: docker logs "$CONTAINER_NAME" || true
-
-      - name: Stop prototype container
-        if: always()
-        run: docker rm --force "$CONTAINER_NAME" || true
+      - name: Run Bandit
+        # B608 flags parameterized SQLite IN ({placeholders}) f-strings with ? placeholders.
+        run: bandit -r src/mnemocore -ll --skip B101,B601,B608
 
   # ===========================================================================
   # BUILD STATUS - Summary Job
@@ -435,21 +195,21 @@ jobs:
   build-status:
     name: Build Status
     runs-on: ubuntu-latest
-    needs: [lint, test-agent-memory, test-legacy-unit, test-adapters, test-benchmark-smoke, packaging, security, property-tests, docker]
+    needs: [lint, test-v3, test-minimal-install, security]
     if: always()
+    timeout-minutes: 15
     steps:
-      - name: Merge coverage reports
-        if: needs.test-agent-memory.result == 'success' && needs.test-legacy-unit.result == 'success'
+      - name: Download coverage artifact
+        if: needs.test-v3.result == 'success'
         uses: actions/download-artifact@v4
         with:
-          pattern: coverage-*
-          merge-multiple: true
+          name: coverage-v3
 
-      - name: Upload combined coverage to Codecov
-        if: needs.test-agent-memory.result == 'success' && needs.test-legacy-unit.result == 'success'
+      - name: Upload coverage to Codecov
+        if: needs.test-v3.result == 'success'
         uses: codecov/codecov-action@v4
         with:
-          files: coverage-agent-memory.xml,coverage-legacy.xml
+          files: coverage-v3.xml
           fail_ci_if_error: false
           verbose: true
         env:
@@ -459,14 +219,10 @@ jobs:
         run: |
           failed=false
           for job in \
-            "${{ needs.test-agent-memory.result }}" \
-            "${{ needs.test-adapters.result }}" \
-            "${{ needs.test-benchmark-smoke.result }}" \
-            "${{ needs.packaging.result }}" \
             "${{ needs.lint.result }}" \
-            "${{ needs.security.result }}" \
-            "${{ needs.property-tests.result }}" \
-            "${{ needs.docker.result }}"; do
+            "${{ needs.test-v3.result }}" \
+            "${{ needs.test-minimal-install.result }}" \
+            "${{ needs.security.result }}"; do
             if [ "$job" != "success" ]; then
               failed=true
             fi

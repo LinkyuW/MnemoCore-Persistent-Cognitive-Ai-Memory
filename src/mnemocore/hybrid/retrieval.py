@@ -11,12 +11,14 @@ from typing import Literal
 
 from mnemocore.agent_memory import MemoryRecord
 
-from .contracts import HybridRecallResult, RetrievalRequest
-from .fts_index import ScopedFTSIndex
+from .contracts import ExactScopeError, HybridRecallResult, RetrievalRequest
+from .fts_index import DEFAULT_STOPWORDS, ScopedFTSIndex, _tokenize
+from .vector_cache import ScopedHDVCache
 
 _TOKEN_PATTERN = re.compile(r"[^\W_]+", re.UNICODE)
 _HDV_BITS = 256
 _HDV_MINIMUM_SIMILARITY = 0.60
+_MORPH_PREFIX_LEN = 4
 
 
 def _tokens(text: str) -> tuple[str, ...]:
@@ -48,6 +50,40 @@ def lexical_similarity(query: str, content: str) -> float:
     if not query_tokens:
         return 0.0
     return len(query_tokens.intersection(_tokens(content))) / len(query_tokens)
+
+
+def informative_query_coverage(
+    query: str,
+    content: str,
+    *,
+    stopwords: frozenset[str] = DEFAULT_STOPWORDS,
+) -> tuple[int, int, float]:
+    """Measure how many informative (non-stopword) query terms are covered.
+
+    Counts a query term as covered when it appears verbatim in *content* or
+    shares a 4+ character prefix with a content token (capturing common
+    inflections such as ``compressing``/``compressed`` or ``snapshot``/``snapshots``
+    without conflating unrelated attribute words).
+
+    Returns ``(matched_count, total_query_terms, coverage_ratio)``.
+    """
+    q_terms = tuple(dict.fromkeys(_tokenize(query, stopwords)))
+    if not q_terms:
+        return (0, 0, 0.0)
+    c_terms = frozenset(_tokenize(content, stopwords))
+    if not c_terms:
+        return (0, len(q_terms), 0.0)
+
+    c_prefixes = frozenset(
+        tok[:_MORPH_PREFIX_LEN] for tok in c_terms if len(tok) >= _MORPH_PREFIX_LEN
+    )
+    matched = 0
+    for qt in q_terms:
+        if qt in c_terms or (
+            len(qt) >= _MORPH_PREFIX_LEN and qt[:_MORPH_PREFIX_LEN] in c_prefixes
+        ):
+            matched += 1
+    return (matched, len(q_terms), matched / len(q_terms))
 
 
 class BinaryHDV:
@@ -90,16 +126,25 @@ class DeterministicHybridRetriever:
         self,
         request: RetrievalRequest,
         records: Iterable[MemoryRecord],
+        *,
+        vector_cache: ScopedHDVCache | None = None,
     ) -> tuple[HybridRecallResult, ...]:
+        if vector_cache is not None and vector_cache.scope != request.scope:
+            raise ExactScopeError(
+                "vector_cache scope does not match the retrieval request scope"
+            )
         query_hdv = BinaryHDV.encode(request.query)
         candidates: dict[str, HybridRecallResult] = {}
         for memory in records:
             if memory.scope != request.scope:
                 continue
             lexical_score = lexical_similarity(request.query, memory.content)
-            hdv_score = BinaryHDV.similarity_from_vectors(
-                query_hdv, BinaryHDV.encode(memory.content)
+            record_hdv = (
+                vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
+                if vector_cache is not None
+                else BinaryHDV.encode(memory.content)
             )
+            hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
             hybrid_score = (lexical_score + hdv_score) / 2.0
             result = HybridRecallResult(
                 memory=memory,
@@ -126,16 +171,23 @@ class DeterministicHybridRetriever:
 
 @dataclass(frozen=True, slots=True)
 class AbstentionConfig:
-    """Deterministic score-distribution-shape abstention thresholds.
+    """Deterministic channel-specific score-shape abstention thresholds.
 
-    Controls when :class:`HybridRetriever` abstains (returns no hits) for
-    queries whose score distribution looks like unanswerable noise rather than
-    a genuine memory match.
+    Separates ranking from confidence:
+    - HDV-only matches (zero lexical/FTS evidence) are gated directly on raw
+      ``hdv_score >= min_hdv_only_score`` and distribution flatness, never by
+      the weighted convex ``min_top_score`` floor (which otherwise contradicts
+      ``min_hdv_only_score`` when ``hdv_weight < 1``).
+    - Lexical/FTS-backed matches are gated on ``min_top_score`` and informative
+      query-term coverage so single-entity topical collisions (e.g. matching an
+      entity name while missing the requested attribute) abstain cleanly.
     """
 
     enabled: bool = True
     min_top_score: float = 0.25
     min_hdv_only_score: float = 0.68
+    min_query_term_coverage: float = 0.30
+    require_multi_term_match: bool = True
     min_flat_candidates: int = 3
     min_spread: float = 0.03
 
@@ -144,6 +196,8 @@ class AbstentionConfig:
             raise ValueError("min_top_score must be between 0 and 1")
         if not 0.0 <= self.min_hdv_only_score <= 1.0:
             raise ValueError("min_hdv_only_score must be between 0 and 1")
+        if not 0.0 <= self.min_query_term_coverage <= 1.0:
+            raise ValueError("min_query_term_coverage must be between 0 and 1")
         if self.min_flat_candidates < 2:
             raise ValueError("min_flat_candidates must be >= 2")
         if self.min_spread < 0.0:
@@ -152,7 +206,7 @@ class AbstentionConfig:
 
 @dataclass(frozen=True, slots=True)
 class AbstentionDecision:
-    """Inspectable outcome of score-distribution-shape abstention."""
+    """Inspectable outcome of channel-specific score-shape abstention."""
 
     abstained: bool
     reason: str
@@ -165,16 +219,19 @@ def evaluate_abstention(
     config: AbstentionConfig | None = None,
     *,
     has_lexical_evidence: bool | None = None,
+    query: str | None = None,
 ) -> AbstentionDecision:
     """Decide whether a ranked retrieval list should abstain (unanswerable/noise).
 
-    Pure-stdlib, LLM-free decision based on:
-    1. Absolute top-1 score floor (``min_top_score``).
-    2. Higher HDV-only floor when the top hit has zero lexical/FTS overlap
-       (``min_hdv_only_score``), preventing chance Hamming collisions on
-       unrelated queries.
-    3. Flat-distribution check when multiple HDV-only candidates sit in an
-       undifferentiated noise band (``top1 - median < min_spread``).
+    Pure-stdlib, LLM-free channel-specific gate:
+    1. **HDV-only channel** (no lexical/FTS evidence): gated directly on raw
+       ``top.hdv_score >= min_hdv_only_score`` and flatness
+       (``top.hdv_score - median(hdv_scores) >= min_spread``), so legitimate
+       morphological matches like ``"apple"`` vs ``"apples"`` are not suppressed
+       by the convex weight scaling.
+    2. **Lexical/FTS channel**: gated on ``top.score >= min_top_score`` plus
+       informative query-term coverage when *query* is provided, rejecting
+       deceptive single-entity partial overlaps on multi-term questions.
     """
     cfg = AbstentionConfig() if config is None else config
     if not results:
@@ -197,6 +254,41 @@ def evaluate_abstention(
             margin=margin,
         )
 
+    lexical_present = (
+        has_lexical_evidence
+        if has_lexical_evidence is not None
+        else top.lexical_score > 0.0
+    )
+    if not lexical_present:
+        if top.hdv_score < cfg.min_hdv_only_score:
+            reason = (
+                "below_score_floor"
+                if top.score < cfg.min_top_score
+                else "weak_hdv_only_match"
+            )
+            return AbstentionDecision(
+                abstained=True,
+                reason=reason,
+                top_score=top.score,
+                margin=margin,
+            )
+        if len(results) >= cfg.min_flat_candidates:
+            med_hdv = statistics.median(r.hdv_score for r in results)
+            spread = top.hdv_score - med_hdv
+            if spread < cfg.min_spread:
+                return AbstentionDecision(
+                    abstained=True,
+                    reason="flat_score_distribution",
+                    top_score=top.score,
+                    margin=round(max(0.0, spread), 6),
+                )
+        return AbstentionDecision(
+            abstained=False,
+            reason="confident",
+            top_score=top.score,
+            margin=margin,
+        )
+
     if top.score < cfg.min_top_score:
         return AbstentionDecision(
             abstained=True,
@@ -205,29 +297,22 @@ def evaluate_abstention(
             margin=margin,
         )
 
-    lexical_present = (
-        has_lexical_evidence
-        if has_lexical_evidence is not None
-        else top.lexical_score > 0.0
-    )
-    if not lexical_present:
-        if top.hdv_score < cfg.min_hdv_only_score:
+    if query is not None:
+        matched, total, coverage = informative_query_coverage(query, top.memory.content)
+        if total >= 2 and cfg.require_multi_term_match and matched < 2:
             return AbstentionDecision(
                 abstained=True,
-                reason="weak_hdv_only_match",
+                reason="insufficient_query_coverage",
                 top_score=top.score,
                 margin=margin,
             )
-        if len(results) >= cfg.min_flat_candidates:
-            med = statistics.median(r.score for r in results)
-            spread = top.score - med
-            if spread < cfg.min_spread:
-                return AbstentionDecision(
-                    abstained=True,
-                    reason="flat_score_distribution",
-                    top_score=top.score,
-                    margin=round(max(0.0, spread), 6),
-                )
+        if total >= 1 and coverage < cfg.min_query_term_coverage:
+            return AbstentionDecision(
+                abstained=True,
+                reason="insufficient_query_coverage",
+                top_score=top.score,
+                margin=margin,
+            )
 
     return AbstentionDecision(
         abstained=False,
@@ -255,9 +340,10 @@ class HybridRetriever:
     """Exact-scope FTS5 BM25 + BinaryHDV retriever with fusion and abstention.
 
     Combines an optional rebuildable :class:`ScopedFTSIndex` (SQLite FTS5 BM25
-    with pure-Python Okapi BM25 fallback) and :class:`BinaryHDV` via calibrated
+    with pure-Python Okapi BM25 fallback) and :class:`BinaryHDV` (optionally
+    backed by a bounded per-scope :class:`ScopedHDVCache`) via calibrated
     convex combination or Reciprocal Rank Fusion (RRF), then applies
-    score-distribution-shape abstention.
+    channel-specific score-shape abstention.
     """
 
     def __init__(
@@ -299,8 +385,13 @@ class HybridRetriever:
         records: Iterable[MemoryRecord],
         *,
         fts_index: ScopedFTSIndex | None = None,
+        vector_cache: ScopedHDVCache | None = None,
     ) -> HybridRetrievalResponse:
         """Retrieve scoped records with FTS5/BM25 + HDV fusion and abstention."""
+        if vector_cache is not None and vector_cache.scope != request.scope:
+            raise ExactScopeError(
+                "vector_cache scope does not match the retrieval request scope"
+            )
         scoped_records = [memory for memory in records if memory.scope == request.scope]
         if not scoped_records:
             decision = evaluate_abstention((), self._abstention)
@@ -350,9 +441,12 @@ class HybridRetriever:
 
         for memory in scoped_records:
             lex_score = lexical_similarity(request.query, memory.content)
-            hdv_score = BinaryHDV.similarity_from_vectors(
-                query_hdv, BinaryHDV.encode(memory.content)
+            record_hdv = (
+                vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
+                if vector_cache is not None
+                else BinaryHDV.encode(memory.content)
             )
+            hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
             lex_scores[memory.id] = lex_score
             hdv_scores[memory.id] = hdv_score
             if lex_score > 0.0 or hdv_score >= self._hdv_min_similarity:
@@ -431,6 +525,7 @@ class HybridRetriever:
             fused_results,
             self._abstention,
             has_lexical_evidence=top_lexical_evidence,
+            query=request.query,
         )
         if decision.abstained:
             return HybridRetrievalResponse(
@@ -455,8 +550,9 @@ class HybridRetriever:
         records: Iterable[MemoryRecord],
         *,
         fts_index: ScopedFTSIndex | None = None,
+        vector_cache: ScopedHDVCache | None = None,
     ) -> tuple[HybridRecallResult, ...]:
         """Return ranked hits, or ``()`` when abstention triggers."""
         return self.retrieve_with_abstention(
-            request, records, fts_index=fts_index
+            request, records, fts_index=fts_index, vector_cache=vector_cache
         ).results

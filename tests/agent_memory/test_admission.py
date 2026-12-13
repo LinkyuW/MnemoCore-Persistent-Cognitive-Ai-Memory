@@ -96,6 +96,74 @@ class TestSecretDetection:
                 "generic_credential",
                 "SuperSecretPassword99",
             ),
+            (
+                "Connect via postgres://admin:Sup3rS3cret!@db.internal:5432/prod",
+                "uri_credential",
+                "Sup3rS3cret!",
+            ),
+            (
+                "Authorization: Basic dXNlcjpzZWNyZXRwYXNz",
+                "authorization_header",
+                "dXNlcjpzZWNyZXRwYXNz",
+            ),
+            (
+                "Session eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+                "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+                "jwt_token",
+                "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+            ),
+            (
+                "Concatenated key="
+                + "AKIA"
+                + "IOSFODNN7EXAMPLEprod and temp="
+                + "ASIA"
+                + "IOSFODNN7EXAMPLE",
+                "aws_access_key",
+                "AKIA" + "IOSFODNN7EXAMPLE",
+            ),
+            (
+                "Slack bot "
+                + "xoxb"
+                + "-123456789012-1234567890123-AbCdEfGhIjKlMnOpQrStUvWx",
+                "slack_token",
+                "AbCdEfGhIjKlMnOpQrStUvWx",
+            ),
+            (
+                "Stripe key " + "sk_live" + "_1234567890abcdef123456 for checkout",
+                "stripe_api_key",
+                "1234567890abcdef123456",
+            ),
+            (
+                "Stripe restricted key " + "rk_live" + "_1234567890abcdef123456",
+                "stripe_api_key",
+                "1234567890abcdef123456",
+            ),
+            (
+                "Google Maps " + "AIza" + "SyDummyKeyForTesting1234567890abcd",
+                "google_api_key",
+                "DummyKeyForTesting1234567890abcd",
+            ),
+            (
+                "HuggingFace " + "hf" + "_AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+                "huggingface_token",
+                "AbCdEfGhIjKlMnOpQrStUvWxYz1234",
+            ),
+            (
+                "PyPI upload " + "pypi" + "-AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTA",
+                "pypi_token",
+                "AgEIcHlwaS5vcmcCJDEyMzQ1Njc4OTA",
+            ),
+            (
+                "npm registry token " + "npm" + "_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890",
+                "npm_token",
+                "AbCdEfGhIjKlMnOpQrStUvWxYz1234567890",
+            ),
+            (
+                "Staging service password=Pass1234 configured",
+                "generic_credential",
+                "Pass1234",
+            ),
         ],
     )
     def test_rejects_secrets_without_leaking_value(
@@ -110,6 +178,45 @@ class TestSecretDetection:
         assert decision.duplicate_of is None
         assert leaked_fragment not in decision.reason
         assert leaked_fragment not in repr(decision)
+
+    def test_rejects_unicode_nfkc_and_zero_width_evasion(self) -> None:
+        zero_width = "AWS \u200bAKIA\u200cIOSF\u200dODNN7\ufeffEXAMPLE\x00key"
+        decision_zw = evaluate(zero_width)
+        assert not decision_zw.admitted
+        assert decision_zw.reason == "contains_secret:aws_access_key"
+        assert "AKIA" not in decision_zw.reason
+
+        fullwidth = (
+            "Staging \uff50\uff41\uff53\uff53\uff57\uff4f\uff52\uff44\uff1dPass1234"
+        )
+        decision_fw = evaluate(fullwidth)
+        assert not decision_fw.admitted
+        assert decision_fw.reason == "contains_secret:generic_credential"
+
+    def test_high_entropy_token_detection_and_url_uuid_exclusions(self) -> None:
+        high_entropy = evaluate("Provisioned token aB9kL2mP8qR4tV6xZ1wY3nC5 for worker")
+        assert not high_entropy.admitted
+        assert high_entropy.reason == "high_entropy_token"
+        assert "aB9kL2mP8qR4tV6xZ1wY3nC5" not in high_entropy.reason
+
+        hex_entropy = evaluate("Hex secret 9f86d081884c7d659a2feaa0c55ad015 rotated")
+        assert not hex_entropy.admitted
+        assert hex_entropy.reason == "high_entropy_token"
+
+        url_ok = evaluate(
+            "Docs moved to https://api.example.com/v1/resource/aB9kL2mP8qR4tV6xZ1wY3nC5 yesterday."
+        )
+        assert url_ok.admitted is True
+
+        uuid_ok = evaluate(
+            "Correlation id 550e8400-e29b-41d4-a716-446655440000 recorded for incident."
+        )
+        assert uuid_ok.admitted is True
+
+        snake_ok = evaluate(
+            "Enable mnemocore_v3_deterministic_retrieval across local evaluations."
+        )
+        assert snake_ok.admitted is True
 
     def test_allows_security_guidance_without_literal_secret(self) -> None:
         decision = evaluate(

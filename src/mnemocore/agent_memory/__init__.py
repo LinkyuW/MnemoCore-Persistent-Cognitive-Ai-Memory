@@ -26,7 +26,7 @@ from .models import (
     RecallResult,
     utc_now,
 )
-from .store import MemoryWrite
+from .store import MemoryStore, MemoryWrite
 
 __all__ = [
     "AgentMemory",
@@ -46,6 +46,7 @@ __all__ = [
     "MemoryRelation",
     "MemoryScope",
     "MemoryStatus",
+    "MemoryStore",
     "MemoryWrite",
     "RecallResult",
     "MemorySession",

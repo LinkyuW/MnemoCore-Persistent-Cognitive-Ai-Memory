@@ -1,166 +1,69 @@
 # MnemoCore Roadmap
 
-**Open Source Infrastructure for Persistent Cognitive Memory**
+**Local-First, Zero-Dependency, Bitemporal SQLite Memory Engine for AI Agents**
 
-Version: 2.0.0 | Updated: 2026-03-01
+Version: 5.0.0 | License: MIT
 
 ---
 
 ## Vision
 
-MnemoCore provides the foundational memory layer for cognitive AI systems —
-a production-ready, self-hosted alternative to cloud-dependent memory solutions.
+MnemoCore provides durable, exact-scope, auditable memory for AI agents in a single local SQLite database — zero runtime pip dependencies, zero external servers required for the core engine, and mathematically grounded hybrid retrieval, abstention, and graph reasoning.
 
 ---
 
-## Current Status (v2.0.0)
+## Current Status (`v5.0.0`)
 
 | Component | Status |
-|-----------|--------|
-| Binary HDV Engine (16384-dim VSA) | ✅ Stable |
-| Tiered Storage (HOT/WARM/COLD) | ✅ Production |
-| HNSW Index | ✅ Working |
-| Store/Query/Feedback API | ✅ Operational |
-| Qdrant Integration | ✅ Available |
-| MCP Server | ✅ Functional |
-| Cognitive Services (Phase 5) | ✅ Complete |
-| Research Services (Phase 6) | ✅ Complete |
-| Private GitHub Distribution | ✅ Active |
-| Test Suite | ✅ 1291+ tests |
+| --- | --- |
+| Zero-Dep Bitemporal `AgentMemory` / `SyncAgentMemory` | ✅ Stable |
+| Exact-Scope `MemoryScope` Isolation & Physical `erase()` | ✅ Stable |
+| Hybrid FTS5/BM25 + 256-bit `BinaryHDV` (`convex` / `rrf`) | ✅ Stable |
+| `ScopedHDVCache` Bounded Per-Scope LRU Cache (v3.1) | ✅ Stable |
+| Order-Invariant Submodular `pack_context` + IDF Weights (v3.2) | ✅ Stable |
+| Conformal Risk Control `calibrate_conformal_threshold` (v3.3) | ✅ Stable |
+| Bitemporal Personalized PageRank `bitemporal_ppr` (v3.4) | ✅ Stable |
+| Zero-Daemon Stdio MCP (`mnemocore-mcp`) & CLI (`mnemocore-v3`) | ✅ Stable |
+| Hardened `AdmissionFilter` (NFKC + Entropy + Secret Patterns) | ✅ Stable |
+| Optional FastAPI v3 REST API (`create_v3_app`) | ✅ Stable |
+| Public MIT Distribution (GitHub & PyPI) | ✅ Active |
 
 ---
 
-## Completed Phases
+## Completed Architecture Milestones
 
-### Phase 3: Core Architecture ✅
-- Binary HDV core (XOR bind / bundle / permute / Hamming)
-- Three-tier HOT/WARM/COLD memory lifecycle with LTP-driven eviction
-- Synaptic connections with Hebbian learning
+### v3.0 Core Engine ✅
+- Pure-stdlib bitemporal SQLite store (`[valid_from, valid_to)` and `known_at`)
+- Append-only supersession history (`supersede()`, `history()`, `explain()`, `rebuild()`)
+- Fail-closed `MemoryScope` isolation and `physically_erase()` with verification receipts
 
-### Phase 4.0–4.5: Cognitive Enhancements ✅
-- XOR attention masking for project isolation
-- Bayesian reliability feedback loop
-- Semantic consolidation (dream-phase synthesis)
-- Auto-associative cleanup (vector immunology)
-- Knowledge gap detection and filling
-- Episodic chaining + chrono-weighted temporal recall
-- Subconscious daemon with LLM-powered dream synthesis
-- Dependency-injection container pattern
-- HNSW index, batch operations, meta-cognition layer
+### v3.1–v3.4 Mathematical & Retrieval Upgrades ✅
+- **v3.1 (`ScopedHDVCache` & Channel-Specific Abstention)**: Bounded per-scope LRU HDV vector cache with `sync_with()` stale-entry pruning and decoupled HDV vs lexical coverage abstention gates
+- **v3.2 (True Submodular Context Packing)**: Order-invariant monotone submodular coverage utility (`F(S) = sum r_i + lambda * sum w_t * sqrt(c_t(S))`), IDF + query-boosted term weights, and greedy `cost**alpha` packing with best-singleton fallback
+- **v3.3 (Conformal Risk Control)**: Distribution-free threshold calibration (`calibrate_conformal_threshold`) with finite-sample upper bound guarantees and automatic `abstain_all` small-sample safety
+- **v3.4 (Bitemporal Personalized PageRank)**: Multi-hop associative discovery (`bitemporal_ppr`) over time-sliced `[valid_from, valid_to)` / `known_at` relation graphs while excluding `supersedes` and `contradicts` edges
 
-### Phase 5.0–5.4: Cognitive Memory Architecture ✅
-- **Working Memory** — Active slot buffer (7±2 items, TTL-based pruning)
-- **Episodic Store** — Temporal chain verification/repair, LTP calculation, agent-scoped history
-- **Semantic Store** — Qdrant persistence, CLS-style consolidation (hippocampus→neocortex)
-- **Procedural Store** — JSON persistence, word-overlap matching, outcome tracking
-- **Meta Memory** — Anomaly detection, LLM-driven proposals
-- **Self-Improvement Worker** — Phase 0 dry-run with 5 validation gates
-- **Pulse Loop** — 7 cognitive phases fully implemented
-- **65 tests** for cognitive services
-
-### Phase 5 Hardening ✅
-- 136 additional tests (self-improvement, pulse phases, store integration)
-- Config maintainability review (§1–§9 section organization)
-- Subconscious exports verification
-
-### Phase 6: Research-Backed Cognitive Services ✅
-- **StrategyBank** — 5-phase closed loop (Evaluate→Select→Apply→Distill→Store), Bayesian confidence, 60/40 balance
-- **KnowledgeGraph** — Bidirectional edges, spreading activation, community detection, decay
-- **MemoryScheduler** — Priority queue, memory interrupts, load shedding, health scoring (STM→MTM→LTM)
-- **SAMEP** — Multi-agent memory exchange, HMAC integrity, access control, tier-based visibility
-- **Pulse Extended** — 4 new research phases (strategy, graph, scheduler, exchange)
-- **85 tests** for Phase 6 services
+### v5.0.0 Contract, Security & Packaging Hardening ✅
+- Public async/sync/session `erase()` returning `ErasureReceipt` v2 SHA-256 digests and counts
+- Thread-safe `SyncAgentMemory`, POSIX `0600` database/lock file permissions, and typed `StorageError` / `MemoryConflictError` / `ValidationError` contracts
+- NFKC + zero-width stripping + Shannon entropy secret detection in `AdmissionFilter`
+- Trust-tagged MCP outputs (`untrusted-stored-content`), opt-in `--admission`, protocol version negotiation, and zero-dependency `pyproject.toml` wheel builds
 
 ---
 
-## Phase 7: Production Hardening (Planned)
+## Planned Directions
 
-**Goal:** Enterprise-ready deployment and operational excellence
-
-### 7.1 Reliability & Scale
-- [ ] Distributed/clustered HOT-tier coordination
-- [ ] CUDA kernels for batch HDV operations
-- [ ] Extended observability (`mnemocore_*` metric prefix everywhere)
-- [ ] Helm chart production hardening (autoscaling, PDB)
-- [ ] Chaos engineering tests (network failures, disk full)
-
-### 7.2 Self-Improvement Phase 1
-- [ ] Enable writes after dry-run observation period
-- [ ] Staged rollout with rollback capability
-- [ ] Human-in-the-loop approval for high-impact proposals
-
-### 7.3 Developer Experience
-- [ ] Complete OpenAPI spec documentation
-- [ ] Jupyter notebook tutorials
-- [ ] Quickstart guide for common patterns
-
-**ETA:** 4–6 weeks
+- **Adapter Ecosystem**: Additional lightweight framework adapters built strictly on top of `AgentMemory` and `HybridMemoryRuntime`
+- **Multi-Agent Conformal Calibration**: Online calibration drift diagnostics and benchmark suites across larger multilingual corpora
+- **Optional HTTP Deployment Tooling**: Expanded `ScopeAuthorizer` reference implementations for production REST deployments
 
 ---
 
-## Phase 8: Feature Expansion (Planned)
+## Contributing & Distribution
 
-### 8.1 Advanced Retrieval
-- [ ] Multi-hop associative recall
-- [ ] Contextual ranking (personalized relevance)
-- [ ] Negation queries ("NOT about project X")
+MnemoCore is open source under the **MIT License**.
 
-### 8.2 Multi-Modal Support
-- [ ] Image embedding storage (CLIP encoder)
-- [ ] Audio transcript indexing (Whisper)
-- [ ] Cross-modal VSA binding
-
-### 8.3 Emotional/Affective Layer
-- [ ] Valence/arousal tagging
-- [ ] Emotion-weighted LTP decay
-- [ ] Flashbulb memory formation
-
-**ETA:** 8–12 weeks
-
----
-
-## Phase 9: Ecosystem (Planned)
-
-### 9.1 Integrations
-- [ ] LangChain memory adapter
-- [ ] LlamaIndex vector store
-- [ ] CrewAI shared memory backend
-- [ ] AutoGen conversation memory
-
-### 9.2 SDKs
-- [ ] TypeScript/JavaScript SDK
-- [ ] Go SDK
-
-### 9.3 Community
-- [ ] Contributing guide
-- [ ] Feature request process
-- [ ] Regular release cadence
-
-**ETA:** 12–16 weeks
-
----
-
-## Release History
-
-| Version | Date | Focus |
-|---------|------|-------|
-| v3.x | 2025 | Core architecture (Binary HDV, 3-tier, LTP) |
-| v4.0 | 2026-01 | Cognitive enhancements (XOR attention, Bayesian LTP, gaps) |
-| v4.3 | 2026-02 | Temporal recall (episodic chaining, chrono-weighting) |
-| v4.5 | 2026-02 | Subconscious daemon, container DI, HNSW, batch ops |
-| **v5.0** | **2026-03** | **Cognitive architecture (Phase 5+6), 1291 tests** |
-
----
-
-## Contributing
-
-MnemoCore is open source under MIT license.
-
-- **GitHub:** https://github.com/RobinALG87/MnemoCore-Infrastructure-for-Persistent-Cognitive-Memory
-- **Install (private repo):** `pip install git+https://github.com/RobinALG87/MnemoCore-Infrastructure-for-Persistent-Cognitive-Memory.git@main`
-- **Issues:** Use GitHub Issues for bugs and feature requests
-- **PRs:** Welcome — performance, algorithms, integrations, tests
-
----
-
-*Roadmap maintained by Robin Granberg & Omega*
+- **GitHub:** https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory
+- **Install from PyPI:** `pip install "mnemocore>=5.0.0"`
+- **Install from Source:** `pip install -e .`
+- **Issues & PRs:** Welcome via GitHub Issues and Pull Requests

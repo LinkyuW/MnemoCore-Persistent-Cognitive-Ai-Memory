@@ -1,15 +1,24 @@
 """Pure-stdlib greedy submodular context packer (Lin & Bilmes 2010).
 
 Selects a non-redundant subset of retrieved memory snippets within a strict
-token budget by maximizing a monotone submodular objective combining retrieval
-relevance and concave token coverage (diminishing returns), scaled by
-``cost**alpha`` with a best-singleton fallback guarantee.
+token budget by maximizing a fixed, order-invariant monotone submodular set
+function:
+
+    F(S) = sum_{i in S} r_i + lambda * sum_t w_t * sqrt(c_t(S))
+
+with exact marginal gain:
+
+    Delta_i(S) = r_i + lambda * sum_{t in i} w_t * (sqrt(c_t(S) + 1) - sqrt(c_t(S)))
+
+scaled by ``cost**alpha`` during greedy selection, with a best-singleton
+fallback guarantee.
 """
 
 from __future__ import annotations
 
 import math
 import re
+from collections import Counter
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
@@ -68,7 +77,7 @@ class PackableItem:
         if (
             not isinstance(self.score, (int, float))
             or isinstance(self.score, bool)
-            or math.isnan(self.score)
+            or not math.isfinite(self.score)
             or self.score < 0.0
         ):
             raise ValueError("score must be a non-negative finite number")
@@ -133,33 +142,196 @@ def _is_redundant(
     return False
 
 
+def _validate_term_weights(
+    term_weights: Mapping[str, float] | None,
+) -> dict[str, float] | None:
+    if term_weights is None:
+        return None
+    if not isinstance(term_weights, Mapping):
+        raise TypeError("term_weights must be a mapping from token to float")
+    validated: dict[str, float] = {}
+    for token, weight in term_weights.items():
+        if not isinstance(token, str):
+            raise TypeError("term_weights keys must be strings")
+        if (
+            not isinstance(weight, (int, float))
+            or isinstance(weight, bool)
+            or not math.isfinite(weight)
+            or weight < 0.0
+        ):
+            raise ValueError("term_weights values must be non-negative finite numbers")
+        validated[token] = float(weight)
+    return validated
+
+
+def _validate_coverage_weight(coverage_weight: float) -> float:
+    if (
+        not isinstance(coverage_weight, (int, float))
+        or isinstance(coverage_weight, bool)
+        or not math.isfinite(coverage_weight)
+        or coverage_weight < 0.0
+    ):
+        raise ValueError("coverage_weight must be a non-negative finite number")
+    return float(coverage_weight)
+
+
+def _extract_item(
+    entry: HybridRecallResult | PackableItem,
+) -> tuple[PackableItem, HybridRecallResult | None]:
+    if isinstance(entry, HybridRecallResult):
+        return (
+            PackableItem(
+                item_id=entry.memory.id,
+                content=entry.memory.content,
+                score=float(entry.score),
+                metadata=entry.memory.metadata,
+            ),
+            entry,
+        )
+    if isinstance(entry, PackableItem):
+        return entry, None
+    raise TypeError("hits must contain HybridRecallResult or PackableItem instances")
+
+
+def compute_idf_term_weights(
+    items: Sequence[HybridRecallResult | PackableItem | str],
+    *,
+    query: str | None = None,
+    query_boost: float = 1.5,
+    normalize: bool = True,
+) -> dict[str, float]:
+    """Compute fixed per-query IDF term weights for :func:`pack_context`.
+
+    Uses smoothed inverse document frequency ``log((N + 1) / (df_t + 1)) + 1.0``
+    over the candidate pool, optionally boosting query tokens by ``query_boost``.
+    When ``normalize=True`` (the default), weights are scaled so their mean
+    equals ``1.0``, keeping ``coverage_weight`` on the same scale as uniform
+    weights.
+    """
+    if (
+        not isinstance(query_boost, (int, float))
+        or isinstance(query_boost, bool)
+        or not math.isfinite(query_boost)
+        or query_boost < 0.0
+    ):
+        raise ValueError("query_boost must be a non-negative finite number")
+
+    doc_tokens: list[frozenset[str]] = []
+    for entry in items:
+        if isinstance(entry, str):
+            doc_tokens.append(_content_tokens(entry))
+        else:
+            item, _ = _extract_item(entry)
+            doc_tokens.append(_content_tokens(item.content))
+
+    if not doc_tokens:
+        return {}
+
+    df: Counter[str] = Counter()
+    for tokens in doc_tokens:
+        df.update(tokens)
+
+    if not df:
+        return {}
+
+    n_docs = len(doc_tokens)
+    query_tokens = _content_tokens(query) if query else frozenset()
+    weights: dict[str, float] = {}
+    for token, count in df.items():
+        idf = math.log((n_docs + 1.0) / (count + 1.0)) + 1.0
+        if token in query_tokens:
+            idf *= float(query_boost)
+        weights[token] = idf
+
+    if normalize and weights:
+        mean_w = sum(weights.values()) / len(weights)
+        if mean_w > 0.0:
+            weights = {token: value / mean_w for token, value in weights.items()}
+
+    return weights
+
+
+def _term_weight(token: str, term_weights: Mapping[str, float] | None) -> float:
+    if term_weights is None:
+        return 1.0
+    return float(term_weights.get(token, 1.0))
+
+
 def _marginal_gain(
     candidate: _Candidate,
     token_counts: Mapping[str, int],
     *,
     coverage_weight: float,
+    term_weights: Mapping[str, float] | None = None,
 ) -> float:
-    """Compute monotone submodular marginal gain ΔF(candidate | S).
+    """Compute exact monotone submodular marginal gain Delta_i(S) = F(S U {i}) - F(S).
 
-    Combines direct relevance ``candidate.item.score`` with concave token
-    coverage ``sum_{t in candidate} (sqrt(c_t + 1) - sqrt(c_t))``.
+    Evaluates:
+        r_i + lambda * sum_{t in i} w_t * (sqrt(c_t(S) + 1) - sqrt(c_t(S)))
     """
     coverage_delta = 0.0
     for token in candidate.tokens:
         prev = token_counts.get(token, 0)
-        coverage_delta += math.sqrt(prev + 1) - math.sqrt(prev)
-    norm_cov = coverage_delta / math.sqrt(max(1, len(candidate.tokens)))
-    return float(candidate.item.score) + coverage_weight * norm_cov
+        weight = _term_weight(token, term_weights)
+        coverage_delta += weight * (math.sqrt(prev + 1) - math.sqrt(prev))
+    return float(candidate.item.score) + coverage_weight * coverage_delta
 
 
-def _evaluate_subset(subset: Sequence[_Candidate], *, coverage_weight: float) -> float:
-    counts: dict[str, int] = {}
-    total = 0.0
+def _evaluate_subset(
+    subset: Sequence[_Candidate],
+    *,
+    coverage_weight: float,
+    term_weights: Mapping[str, float] | None = None,
+) -> float:
+    """Evaluate exact order-invariant set utility F(S)."""
+    if not subset:
+        return 0.0
+    relevance_sum = 0.0
+    counts: Counter[str] = Counter()
     for cand in subset:
-        total += _marginal_gain(cand, counts, coverage_weight=coverage_weight)
-        for token in cand.tokens:
-            counts[token] = counts.get(token, 0) + 1
-    return total
+        relevance_sum += float(cand.item.score)
+        counts.update(cand.tokens)
+    coverage_sum = sum(
+        _term_weight(token, term_weights) * math.sqrt(count)
+        for token, count in counts.items()
+    )
+    return relevance_sum + coverage_weight * coverage_sum
+
+
+def evaluate_packed_utility(
+    items: Sequence[HybridRecallResult | PackableItem],
+    *,
+    coverage_weight: float = 0.35,
+    term_weights: Mapping[str, float] | None = None,
+) -> float:
+    """Compute the exact order-invariant submodular utility F(S) of *items*.
+
+    Deduplicates repeated ``item_id`` values (keeping the first occurrence,
+    matching :func:`pack_context`) and computes:
+        F(S) = sum_{i in S} r_i + coverage_weight * sum_t w_t * sqrt(c_t(S))
+    """
+    cov_w = _validate_coverage_weight(coverage_weight)
+    validated_weights = _validate_term_weights(term_weights)
+    seen_ids: set[str] = set()
+    relevance_sum = 0.0
+    counts: Counter[str] = Counter()
+
+    for entry in items:
+        item, _ = _extract_item(entry)
+        if item.item_id in seen_ids:
+            continue
+        seen_ids.add(item.item_id)
+        relevance_sum += float(item.score)
+        counts.update(_content_tokens(item.content))
+
+    if not seen_ids:
+        return 0.0
+
+    coverage_sum = sum(
+        _term_weight(token, validated_weights) * math.sqrt(count)
+        for token, count in counts.items()
+    )
+    return relevance_sum + cov_w * coverage_sum
 
 
 def pack_context(
@@ -169,6 +341,7 @@ def pack_context(
     alpha: float = 0.5,
     redundancy_threshold: float = 0.85,
     coverage_weight: float = 0.35,
+    term_weights: Mapping[str, float] | None = None,
     token_estimator: Callable[[str], int] = estimate_tokens,
 ) -> PackedContext:
     """Pack retrieved memory hits into *token_budget* via greedy submodular optimization.
@@ -187,6 +360,10 @@ def pack_context(
         ``BinaryHDV`` similarity against already-selected items.
     coverage_weight:
         Weight of concave token-coverage diversity relative to relevance score.
+    term_weights:
+        Optional fixed per-query mapping from token to non-negative weight
+        ``w_t`` (e.g. from :func:`compute_idf_term_weights`). Missing tokens
+        default to ``1.0``.
     token_estimator:
         Callable mapping text to positive integer token count.
     """
@@ -196,39 +373,27 @@ def pack_context(
         or token_budget < 1
     ):
         raise ValueError("token_budget must be a positive integer")
-    if not isinstance(alpha, (int, float)) or isinstance(alpha, bool) or alpha < 0.0:
-        raise ValueError("alpha must be a non-negative number")
+    if (
+        not isinstance(alpha, (int, float))
+        or isinstance(alpha, bool)
+        or not math.isfinite(alpha)
+        or alpha < 0.0
+    ):
+        raise ValueError("alpha must be a non-negative finite number")
     if (
         not isinstance(redundancy_threshold, (int, float))
         or isinstance(redundancy_threshold, bool)
+        or not math.isfinite(redundancy_threshold)
         or not 0.0 < redundancy_threshold <= 1.0
     ):
         raise ValueError("redundancy_threshold must be in (0.0, 1.0]")
-    if (
-        not isinstance(coverage_weight, (int, float))
-        or isinstance(coverage_weight, bool)
-        or coverage_weight < 0.0
-    ):
-        raise ValueError("coverage_weight must be non-negative")
+    cov_w = _validate_coverage_weight(coverage_weight)
+    validated_weights = _validate_term_weights(term_weights)
 
     candidates: list[_Candidate] = []
     seen_ids: set[str] = set()
     for entry in hits:
-        if isinstance(entry, HybridRecallResult):
-            item = PackableItem(
-                item_id=entry.memory.id,
-                content=entry.memory.content,
-                score=float(entry.score),
-                metadata=entry.memory.metadata,
-            )
-            recall_result: HybridRecallResult | None = entry
-        elif isinstance(entry, PackableItem):
-            item = entry
-            recall_result = None
-        else:
-            raise TypeError(
-                "hits must contain HybridRecallResult or PackableItem instances"
-            )
+        item, recall_result = _extract_item(entry)
         if item.item_id in seen_ids:
             continue
         seen_ids.add(item.item_id)
@@ -264,7 +429,9 @@ def pack_context(
     best_singleton: _Candidate | None = None
     best_singleton_obj = -1.0
     for cand in fitting_singletons:
-        obj = _evaluate_subset((cand,), coverage_weight=coverage_weight)
+        obj = _evaluate_subset(
+            (cand,), coverage_weight=cov_w, term_weights=validated_weights
+        )
         if obj > best_singleton_obj or (
             obj == best_singleton_obj
             and best_singleton is not None
@@ -285,9 +452,7 @@ def pack_context(
     while remaining:
         best_idx = -1
         best_key: tuple[float, float, str] | None = None
-        next_remaining: list[_Candidate] = []
 
-        # Partition remaining into feasible vs over-budget / redundant.
         feasible: list[_Candidate] = []
         for cand in remaining:
             if used_tokens + cand.cost > token_budget:
@@ -302,7 +467,12 @@ def pack_context(
             break
 
         for idx, cand in enumerate(feasible):
-            gain = _marginal_gain(cand, token_counts, coverage_weight=coverage_weight)
+            gain = _marginal_gain(
+                cand,
+                token_counts,
+                coverage_weight=cov_w,
+                term_weights=validated_weights,
+            )
             scaled = gain / (cand.cost**alpha) if alpha > 0.0 else gain
             # Maximize scaled gain, break ties by relevance score then item_id.
             key = (-scaled, -cand.item.score, cand.item.item_id)
@@ -316,10 +486,11 @@ def pack_context(
         for token in chosen.tokens:
             token_counts[token] = token_counts.get(token, 0) + 1
 
-        next_remaining = [c for i, c in enumerate(feasible) if i != best_idx]
-        remaining = next_remaining
+        remaining = [c for i, c in enumerate(feasible) if i != best_idx]
 
-    greedy_obj = _evaluate_subset(selected, coverage_weight=coverage_weight)
+    greedy_obj = _evaluate_subset(
+        selected, coverage_weight=cov_w, term_weights=validated_weights
+    )
     if best_singleton is not None and best_singleton_obj > greedy_obj:
         final_subset = [best_singleton]
         final_tokens = best_singleton.cost
