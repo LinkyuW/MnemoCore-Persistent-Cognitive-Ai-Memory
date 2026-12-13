@@ -1,0 +1,352 @@
+"""Tests for deterministic pre-write AgentMemory admission filtering."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from mnemocore.agent_memory import (
+    AgentMemory,
+    MemoryKind,
+    MemoryScope,
+    MemoryStatus,
+    ScopeError,
+)
+from mnemocore.agent_memory.admission import (
+    AdmissionConfig,
+    AdmissionDecision,
+    AdmissionFilter,
+    AdmissionResult,
+    admit_or_skip,
+    evaluate,
+)
+
+
+def _scope(user_id: str = "alice", agent_id: str = "assistant") -> MemoryScope:
+    return MemoryScope(
+        tenant_id="acme",
+        user_id=user_id,
+        agent_id=agent_id,
+        project_id="mnemocore",
+    )
+
+
+class TestAdmissionConfig:
+    def test_rejects_invalid_config_values(self) -> None:
+        with pytest.raises(ValueError, match="min_length"):
+            AdmissionConfig(min_length=0)
+        with pytest.raises(ValueError, match="min_length"):
+            AdmissionConfig(min_length=True)  # type: ignore[arg-type]
+        with pytest.raises(ValueError, match="max_length"):
+            AdmissionConfig(min_length=20, max_length=10)
+        with pytest.raises(ValueError, match="dedup_threshold"):
+            AdmissionConfig(dedup_threshold=0.4)
+        with pytest.raises(ValueError, match="dedup_threshold"):
+            AdmissionConfig(dedup_threshold=float("nan"))
+        with pytest.raises(ValueError, match="max_code_symbol_ratio"):
+            AdmissionConfig(max_code_symbol_ratio=0.0)
+        with pytest.raises(ValueError, match="min_code_dump_lines"):
+            AdmissionConfig(min_code_dump_lines=1)
+        with pytest.raises(ValueError, match="dedup_candidate_limit"):
+            AdmissionConfig(dedup_candidate_limit=0)
+
+
+class TestSecretDetection:
+    @pytest.mark.parametrize(
+        "secret_text, expected_label, leaked_fragment",
+        [
+            (
+                "AWS access key is AKIAIOSFODNN7EXAMPLE for prod deploy",
+                "aws_access_key",
+                "AKIAIOSFODNN7EXAMPLE",
+            ),
+            (
+                "Use OpenAI key sk-proj-abcdefghijklmnopqrstuvwxyz123456 for evals",
+                "openai_api_key",
+                "abcdefghijklmnopqrstuvwxyz123456",
+            ),
+            (
+                "Anthropic token sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234",
+                "anthropic_api_key",
+                "abcdefghijklmnopqrstuvwxyz1234",
+            ),
+            (
+                "GitHub PAT ghp_1234567890abcdefghijklmnopqrstuvwx",
+                "github_token",
+                "ghp_1234567890",
+            ),
+            (
+                "Fine-grained token github_pat_11ABCDEF0123456789_abcdef0123456789",
+                "github_token",
+                "github_pat_11ABCDEF",
+            ),
+            (
+                "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc123",
+                "bearer_token",
+                "eyJhbGciOiJIUzI1Ni",
+            ),
+            (
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----",
+                "private_key",
+                "b3BlbnNzaC1rZXktdjE",
+            ),
+            (
+                "Configured database password=SuperSecretPassword99! in staging",
+                "generic_credential",
+                "SuperSecretPassword99",
+            ),
+        ],
+    )
+    def test_rejects_secrets_without_leaking_value(
+        self,
+        secret_text: str,
+        expected_label: str,
+        leaked_fragment: str,
+    ) -> None:
+        decision = evaluate(secret_text)
+        assert not decision.admitted
+        assert decision.reason == f"contains_secret:{expected_label}"
+        assert decision.duplicate_of is None
+        assert leaked_fragment not in decision.reason
+        assert leaked_fragment not in repr(decision)
+
+    def test_allows_security_guidance_without_literal_secret(self) -> None:
+        decision = evaluate(
+            "Rotate API keys every 90 days and never store passwords in plaintext."
+        )
+        assert decision == AdmissionDecision(admitted=True, reason="admitted")
+
+
+class TestNoiseAndDumpFilters:
+    @pytest.mark.parametrize(
+        "text",
+        ["", "   ", "\n\t  ", "abc", "short"],
+    )
+    def test_rejects_empty_and_too_short(self, text: str) -> None:
+        decision = evaluate(text)
+        assert not decision.admitted
+        assert decision.reason == "empty_or_too_short"
+
+    def test_rejects_exceeds_max_length(self) -> None:
+        cfg = AdmissionConfig(max_length=100)
+        decision = evaluate("A durable sentence repeated. " * 10, config=cfg)
+        assert not decision.admitted
+        assert decision.reason == "exceeds_max_length"
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "ok",
+            "Okay!",
+            "Thanks!",
+            "Thank you so much.",
+            "LGTM",
+            "Sounds good!",
+            "Got it, thanks",
+            "Hello there",
+            "Good morning!",
+            "No problem.",
+        ],
+    )
+    def test_rejects_trivial_chitchat(self, text: str) -> None:
+        decision = evaluate(text)
+        assert not decision.admitted
+        assert decision.reason == "chitchat"
+
+    def test_rejects_python_stack_trace(self) -> None:
+        trace = (
+            "Traceback (most recent call last):\n"
+            '  File "/app/service.py", line 42, in handle\n'
+            "    return run_query(req)\n"
+            '  File "/app/db.py", line 18, in run_query\n'
+            "    raise ValueError('bad input')\n"
+            "ValueError: bad input"
+        )
+        decision = evaluate(trace)
+        assert not decision.admitted
+        assert decision.reason == "stack_trace"
+
+    def test_rejects_js_stack_trace(self) -> None:
+        trace = (
+            "TypeError: Cannot read properties of undefined\n"
+            "    at renderPanel (src/ui/panel.js:112:15)\n"
+            "    at dispatchEvent (src/ui/events.js:44:9)\n"
+        )
+        decision = evaluate(trace)
+        assert not decision.admitted
+        assert decision.reason == "stack_trace"
+
+    def test_rejects_fenced_and_raw_code_dumps(self) -> None:
+        fenced = (
+            "```python\n"
+            "import os\n"
+            "import sys\n"
+            "def compute(a, b):\n"
+            "    if a > b:\n"
+            "        return a - b\n"
+            "    return b - a\n"
+            "```"
+        )
+        assert evaluate(fenced).reason == "code_dump"
+
+        raw_code = (
+            "import json\n"
+            "from pathlib import Path\n"
+            "class Loader:\n"
+            "    def read(self, p):\n"
+            "        const x = [1, 2, 3];\n"
+            "        return json.loads(Path(p).read_text());\n"
+        )
+        assert evaluate(raw_code).reason == "code_dump"
+
+    @pytest.mark.parametrize(
+        "durable_fact",
+        [
+            "User prefers concise bullet-point implementation summaries.",
+            "PostgreSQL 16 is the primary production database for the billing service.",
+            "Use `SyncAgentMemory` only in synchronous code; prefer `AgentMemory` inside asyncio loops.",
+            "Launch date was moved from July 20 to July 27 after security review.",
+            "Team deploys on Tuesdays and Thursdays before 15:00 UTC.",
+        ],
+    )
+    def test_admits_valid_durable_facts(self, durable_fact: str) -> None:
+        decision = evaluate(durable_fact)
+        assert decision.admitted is True
+        assert decision.reason == "admitted"
+        assert decision.duplicate_of is None
+
+
+class TestNearDuplicateDetection:
+    def test_rejects_exact_and_near_duplicate_via_binary_hdv(self) -> None:
+        existing = [
+            ("mem-1", "User prefers dark mode across the editor and terminal."),
+            ("mem-2", "Production releases run on Tuesdays at 14:00 UTC."),
+        ]
+
+        exact = evaluate(
+            "  user prefers   dark mode across the editor and terminal.  ",
+            existing_memories=existing,
+        )
+        assert not exact.admitted
+        assert exact.reason == "near_duplicate"
+        assert exact.duplicate_of == "mem-1"
+        assert exact.similarity == 1.0
+
+        near = evaluate(
+            "User prefers dark mode across the editor and terminals.",
+            existing_memories=existing,
+        )
+        assert not near.admitted
+        assert near.reason == "near_duplicate"
+        assert near.duplicate_of == "mem-1"
+        assert near.similarity is not None
+        assert near.similarity >= AdmissionConfig().dedup_threshold
+
+        distinct = evaluate(
+            "SQLite WAL mode is enabled for local agent memory storage.",
+            existing_memories=existing,
+        )
+        assert distinct.admitted is True
+        assert distinct.reason == "admitted"
+
+    def test_dedup_can_be_disabled_via_config(self) -> None:
+        existing = [("mem-1", "User prefers concise code reviews.")]
+        decision = evaluate(
+            "User prefers concise code reviews.",
+            existing_memories=existing,
+            config=AdmissionConfig(dedup_enabled=False),
+        )
+        assert decision.admitted is True
+
+
+class TestAdmitOrSkipIntegration:
+    async def test_admit_or_skip_persists_valid_and_skips_noise_and_duplicates(
+        self, tmp_path: Path
+    ) -> None:
+        scope = _scope()
+        db_path = tmp_path / "admission.db"
+
+        async with await AgentMemory.open(db_path, scope=scope) as memory:
+            # 1. Valid durable preference -> admitted and persisted
+            res1 = await admit_or_skip(
+                memory,
+                scope,
+                "User prefers dark mode across the editor and terminal.",
+                kind=MemoryKind.PREFERENCE,
+            )
+            assert isinstance(res1, AdmissionResult)
+            assert res1.admitted is True
+            assert res1.decision.reason == "admitted"
+            assert res1.record is not None
+            assert res1.record.kind == MemoryKind.PREFERENCE
+
+            # 2. Near-duplicate -> rejected without writing a second record
+            res2 = await admit_or_skip(
+                memory,
+                scope,
+                "User prefers dark mode across the editor and terminals.",
+                kind=MemoryKind.PREFERENCE,
+            )
+            assert res2.admitted is False
+            assert res2.decision.reason == "near_duplicate"
+            assert res2.decision.duplicate_of == res1.record.id
+            assert res2.record is None
+
+            # 3. Secret -> rejected without touching storage
+            res3 = await admit_or_skip(
+                memory,
+                scope,
+                "AWS key AKIAIOSFODNN7EXAMPLE used by CI runner",
+            )
+            assert res3.admitted is False
+            assert res3.decision.reason == "contains_secret:aws_access_key"
+            assert res3.record is None
+
+            # 4. Chitchat -> rejected
+            res4 = await admit_or_skip(memory, scope, "Sounds good, thanks!")
+            assert res4.admitted is False
+            assert res4.decision.reason == "chitchat"
+            assert res4.record is None
+
+            # 5. Forgotten memory should not block re-admitting the same content
+            await memory.forget(res1.record.id, reason="reset preference")
+            res5 = await admit_or_skip(
+                memory,
+                scope,
+                "User prefers dark mode across the editor and terminal.",
+                kind=MemoryKind.PREFERENCE,
+            )
+            assert res5.admitted is True
+            assert res5.record is not None
+            assert res5.record.id != res1.record.id
+
+            active = await memory.list(status=MemoryStatus.ACTIVE)
+            assert [r.id for r in active] == [res5.record.id]
+
+    async def test_admit_or_skip_enforces_exact_scope(self, tmp_path: Path) -> None:
+        scope_a = _scope(user_id="alice")
+        scope_b = _scope(user_id="bob")
+        db_path = tmp_path / "scope.db"
+
+        async with await AgentMemory.open(db_path, scope=scope_a) as memory:
+            with pytest.raises(ScopeError, match="does not match"):
+                await admit_or_skip(
+                    memory,
+                    scope_b,
+                    "This should fail due to scope mismatch.",
+                )
+
+    async def test_admit_or_skip_rejects_both_filter_and_config(
+        self, tmp_path: Path
+    ) -> None:
+        scope = _scope()
+        async with await AgentMemory.open(tmp_path / "both.db", scope=scope) as memory:
+            with pytest.raises(ValueError, match="not both"):
+                await admit_or_skip(
+                    memory,
+                    scope,
+                    "A valid durable engineering fact about SQLite.",
+                    admission_filter=AdmissionFilter(),
+                    config=AdmissionConfig(),
+                )
