@@ -135,3 +135,58 @@ jobs:
               commit_message=f"Sync clean MnemoCore v{version} release (purge legacy v2 artifacts)",
           )
           print(f"Synced Granis87/MnemoCore: {commit_info}")
+
+      - name: Deploy interactive Gradio Space to Hugging Face
+        shell: python
+        env:
+          HF_TOKEN: ${{ secrets.HF_TOKEN }}
+        run: |
+          import os
+          import re
+          from pathlib import Path
+          from huggingface_hub import HfApi
+          try:
+              from huggingface_hub.errors import HfHubHTTPError
+          except ImportError:
+              from huggingface_hub.utils import HfHubHTTPError
+
+          space_dir = Path("spaces/hf_demo")
+          if not space_dir.is_dir():
+              print("spaces/hf_demo not found; skipping Hugging Face Space deployment.")
+              raise SystemExit(0)
+
+          token = os.environ.get("HF_TOKEN", "").strip()
+          if not token:
+              raise RuntimeError("HF_TOKEN secret is not configured")
+
+          version_text = Path("src/mnemocore/_version.py").read_text(encoding="utf-8")
+          match = re.search(r'^__version__\s*=\s*"([^"]+)"', version_text, re.MULTILINE)
+          if not match:
+              raise RuntimeError("Could not extract __version__ from src/mnemocore/_version.py")
+          version = match.group(1)
+
+          api = HfApi(token=token)
+          try:
+              api.create_repo(
+                  repo_id="Granis87/MnemoCore-Demo",
+                  repo_type="space",
+                  space_sdk="gradio",
+                  exist_ok=True,
+              )
+              space_commit = api.upload_folder(
+                  folder_path=str(space_dir),
+                  repo_id="Granis87/MnemoCore-Demo",
+                  repo_type="space",
+                  delete_patterns=["*"],
+                  commit_message=f"Deploy MnemoCore v{version} interactive Gradio demo",
+              )
+              print(f"Deployed Granis87/MnemoCore-Demo: {space_commit}")
+          except HfHubHTTPError as exc:
+              status = getattr(getattr(exc, "response", None), "status_code", None)
+              if status == 403 or "403" in str(exc):
+                  print(
+                      "::warning::Skipping Granis87/MnemoCore-Demo Space deployment "
+                      f"(HF_TOKEN lacks Space write permissions: {exc})"
+                  )
+              else:
+                  raise

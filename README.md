@@ -4,7 +4,8 @@
 
 <p align="left">
   <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
-  <img src="https://img.shields.io/badge/Version-6.1.0-0969DA?style=flat-square" alt="Version 6.1.0" />
+  <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%206.1.0-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 6.1.0" /></a>
+  <a href="https://huggingface.co/spaces/Granis87/MnemoCore-Demo"><img src="https://img.shields.io/badge/%F0%9F%A7%A0%20Live%20Demo-Hugging%20Face%20Space-FFD21E?style=flat-square" alt="Interactive Hugging Face Demo" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Core%20Dependencies-Zero%20(stdlib)-2ea44f?style=flat-square" alt="Zero Core Dependencies" />
   <img src="https://img.shields.io/badge/Persistence-SQLite%20Bitemporal-003B57?style=flat-square" alt="SQLite Bitemporal" />
@@ -12,6 +13,8 @@
 </p>
 
 MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—no Docker, no Redis, no Qdrant, and zero runtime pip dependencies for the core engine.
+
+> **Try it live:** [Interactive Hugging Face Demo](https://huggingface.co/spaces/Granis87/MnemoCore-Demo) · **Install:** `pip install mnemocore` · [5-Line Quickstart](#5-line-quickstart) · [Benchmarks](#reproducible-benchmarks) · [Docs](#documentation--optional-http-api)
 
 ## Why MnemoCore
 
@@ -53,15 +56,23 @@ pip install "mnemocore[dev]"      # Development & test suite dependencies
 
 ## 5-Line Quickstart
 
-```python
-from mnemocore import SyncAgentMemory, MemoryScope
+```bash
+pip install mnemocore
+```
 
-scope = MemoryScope(tenant_id="local", user_id="dev", agent_id="assistant")
-with SyncAgentMemory.open("./memory.db", scope=scope) as memory:
-    memory.remember("Release branches freeze on Thursdays at 16:00 UTC.")
-    hits = memory.recall("When is the release freeze?")
+```python
+from mnemocore import MemoryScope, SyncAgentMemory
+
+with SyncAgentMemory.open("demo.db", scope=MemoryScope(user_id="dev", agent_id="demo")) as mem:
+    mem.remember("Primary database runs PostgreSQL 16 on port 5432.")
+    hits = mem.recall("PostgreSQL port")
     print(hits[0].memory.content)
 ```
+
+Explore more:
+- **Interactive Browser Demo**: [Hugging Face Space (`Granis87/MnemoCore-Demo`)](https://huggingface.co/spaces/Granis87/MnemoCore-Demo) ([source](spaces/hf_demo/app.py))
+- **Runnable Synthetic MCP Review Demo**: `PYTHONIOENCODING=cp1252 PYTHONPATH=src python examples/assisted_memory_review_demo.py`
+- **Benchmarks & Guides**: [Reproducible Benchmarks](#reproducible-benchmarks) · [Documentation](#documentation--optional-http-api)
 
 ---
 
@@ -184,9 +195,9 @@ with SyncAgentMemory.open("./memory.db", scope=scope) as memory:
 
 ## Zero-Daemon Stdio MCP Server (Claude Code / Cursor / Codex)
 
-`mnemocore-mcp` speaks JSON-RPC 2.0 (`Content-Length` or newline-delimited JSON) directly over stdio against your local SQLite file—**read-only by default** (`memory_search`, `memory_get`, `memory_history`, `memory_stats`). Pass `--allow-write` to enable `memory_remember` and `memory_forget`.
+> **Read-only by default:** `mnemocore-mcp` starts with zero write, deletion, or export capabilities (`memory_search`, `memory_get`, `memory_history`, `memory_stats`, `memory_verify`, `memory_manifest`, `memory_blocks_list`, `memory_compile_cache_context`, `memory_trace_downstream`). All stored payloads are tagged `untrusted-stored-content`. Pass `--allow-write` to opt in to mutations, `--allow-export` for portable bundle export, or `--memory-review assisted --workspace <project>` for an isolated, proposals-only review endpoint.
 
-Both `mnemocore-mcp` and `mnemocore-v3` default to `--tenant local --user default --agent default` so CLI and MCP invocations share the exact same scope out of the box:
+`mnemocore-mcp` speaks JSON-RPC 2.0 (`Content-Length` or newline-delimited JSON) directly over stdio against your local SQLite file. Both `mnemocore-mcp` and `mnemocore-v3` default to `--tenant local --user default --agent default` so CLI and MCP invocations share the exact same scope out of the box:
 
 ```json
 {
@@ -203,6 +214,11 @@ Both `mnemocore-mcp` and `mnemocore-v3` default to `--tenant local --user defaul
   }
 }
 ```
+
+**MCP Registry & Directory Manifests:**
+- **Official MCP Registry (`io.github.robinalg87/mnemocore-mcp`)**: [server.json](server.json)
+- **Smithery**: [smithery.yaml](smithery.yaml)
+- **Glama**: [glama.json](glama.json)
 
 ### Lightweight v3 CLI (`mnemocore-v3`)
 

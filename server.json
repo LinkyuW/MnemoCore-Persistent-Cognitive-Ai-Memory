@@ -1,0 +1,62 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
+  "name": "io.github.robinalg87/mnemocore-mcp",
+  "description": "Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents. Read-only by default with opt-in --allow-write, --allow-export, and isolated --memory-review assisted mode.",
+  "repository": {
+    "url": "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory",
+    "source": "github"
+  },
+  "version": "6.1.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mnemocore",
+      "version": "6.1.0",
+      "runtimeHint": "uvx",
+      "transport": {
+        "type": "stdio"
+      },
+      "packageArguments": [
+        {
+          "type": "named",
+          "name": "--db",
+          "description": "Path to the local SQLite memory database file.",
+          "format": "filepath",
+          "isRequired": false,
+          "default": "./memory.db"
+        },
+        {
+          "type": "named",
+          "name": "--workspace",
+          "description": "Optional project or workspace scope identifier.",
+          "format": "string",
+          "isRequired": false
+        },
+        {
+          "type": "named",
+          "name": "--tenant",
+          "description": "Exact tenant scope identifier.",
+          "format": "string",
+          "isRequired": false,
+          "default": "local"
+        },
+        {
+          "type": "named",
+          "name": "--user",
+          "description": "Exact user scope identifier.",
+          "format": "string",
+          "isRequired": false,
+          "default": "default"
+        },
+        {
+          "type": "named",
+          "name": "--agent",
+          "description": "Exact agent scope identifier.",
+          "format": "string",
+          "isRequired": false,
+          "default": "default"
+        }
+      ]
+    }
+  ]
+}

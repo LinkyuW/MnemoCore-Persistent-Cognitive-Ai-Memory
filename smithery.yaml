@@ -1,0 +1,65 @@
+# Smithery MCP configuration: https://smithery.ai/docs/config#smitheryyaml
+startCommand:
+  type: stdio
+  configSchema:
+    type: object
+    properties:
+      db:
+        type: string
+        title: Database Path
+        description: Path to the local SQLite memory database file.
+        default: "./memory.db"
+      workspace:
+        type: string
+        title: Workspace / Project ID
+        description: Optional project or workspace scope identifier.
+        default: ""
+      tenant:
+        type: string
+        title: Tenant ID
+        description: Exact tenant scope identifier.
+        default: "local"
+      user:
+        type: string
+        title: User ID
+        description: Exact user scope identifier.
+        default: "default"
+      agent:
+        type: string
+        title: Agent ID
+        description: Exact agent scope identifier.
+        default: "default"
+      allowWrite:
+        type: boolean
+        title: Allow Write Tools
+        description: >-
+          Read-only by default (false). Set to true only to opt in to
+          memory_remember, memory_forget, memory_quarantine, memory_restore,
+          memory_record_outcome, and core block writes.
+        default: false
+  commandFunction: |-
+    (config) => {
+      const args = [
+        '--db', config.db || './memory.db',
+        '--tenant', config.tenant || 'local',
+        '--user', config.user || 'default',
+        '--agent', config.agent || 'default',
+      ];
+      if (config.workspace) {
+        args.push('--workspace', config.workspace);
+      }
+      if (config.allowWrite === true) {
+        args.push('--allow-write');
+      }
+      return {
+        command: 'mnemocore-mcp',
+        args,
+      };
+    }
+  exampleConfig:
+    db: "./memory.db"
+    workspace: "sample-project"
+    tenant: "local"
+    user: "default"
+    agent: "default"
+    allowWrite: false

@@ -14,12 +14,16 @@ authors = [
 ]
 keywords = [
     "ai",
+    "ai-agents",
     "memory",
     "agent-memory",
+    "bitemporal",
+    "local-first",
     "sqlite",
     "fts5",
     "hyperdimensional-computing",
     "mcp",
+    "zero-dependency",
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -77,7 +81,11 @@ all = [
 [project.urls]
 Homepage = "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory"
 Repository = "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory"
+Documentation = "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/tree/main/docs"
+Changelog = "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/blob/main/CHANGELOG.md"
 "Bug Tracker" = "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/issues"
+PyPI = "https://pypi.org/project/mnemocore/"
+HuggingFace = "https://huggingface.co/Granis87/MnemoCore"
 
 [project.scripts]
 mnemocore-mcp = "mnemocore.mcp.v3_stdio:main"
