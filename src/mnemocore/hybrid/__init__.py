@@ -60,6 +60,14 @@ from .retrieval import (
     lexical_similarity,
 )
 from .runtime import HybridMemoryRuntime, PlanApplyReceipt, SyncHybridMemoryRuntime
+from .semantic import (
+    CallableEmbedder,
+    EmbeddingCacheStats,
+    FastEmbedAdapter,
+    ScopedEmbeddingCache,
+    SemanticEmbedder,
+    cosine_similarity,
+)
 from .sleep import (
     CounterfactualObservation,
     RunResult,
@@ -75,6 +83,7 @@ __all__ = [
     "AbstentionDecision",
     "AssociativeHit",
     "BinaryHDV",
+    "CallableEmbedder",
     "ConformalCalibrationSample",
     "ConformalThresholdResult",
     "CounterfactualObservation",
@@ -84,8 +93,10 @@ __all__ = [
     "DEFAULT_THRESHOLD_GRID",
     "DecayConfig",
     "DeterministicHybridRetriever",
+    "EmbeddingCacheStats",
     "ExactScopeError",
     "FTSMatch",
+    "FastEmbedAdapter",
     "FusionMode",
     "HDVCacheStats",
     "HDV_ENCODER_VERSION",
@@ -104,8 +115,10 @@ __all__ = [
     "RuntimeFactory",
     "RuntimeMetadata",
     "SCORING_VERSION",
+    "ScopedEmbeddingCache",
     "ScopedFTSIndex",
     "ScopedHDVCache",
+    "SemanticEmbedder",
     "SleepPrunePolicy",
     "SleepReport",
     "SleepTask",
@@ -118,6 +131,7 @@ __all__ = [
     "compile_metadata_filter",
     "compute_decay_factor",
     "compute_idf_term_weights",
+    "cosine_similarity",
     "estimate_tokens",
     "evaluate_abstention",
     "evaluate_packed_utility",

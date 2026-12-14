@@ -1,4 +1,4 @@
-# MnemoCore Performance — v6.0.0
+# MnemoCore Performance — v6.1.0
 
 MnemoCore v6.0.0 ships a pure-stdlib local SQLite + BinaryHDV + FTS5 benchmark suite with zero external services, zero Docker containers, and zero network dependencies. See [benchmarks/README.md](../benchmarks/README.md) for benchmark contracts and options.
 
@@ -66,10 +66,10 @@ Typical v6.0.0 baseline characteristics on local NVMe / SSD storage:
 
 ---
 
-## 4. Honest Scaling Notes (1k–10k Records)
+## 4. Honest Scaling Notes (1k–10k+ Records, Updated in v6.1.0)
 
-- **Cold `BinaryHDV.encode()` cost**: Pure-Python `BinaryHDV.encode()` takes `~13 ms` per uncached record (`~127 s` cold encode across 10k records). Keeping `ScopedHDVCache` warm across sessions amortizes encoding down to `< 4 ms` p50 on `hybrid_fts5`.
-- **Linear recall vs. corpus size**: Within a single scope, `HybridRetriever` scores active candidates in Python (`O(n)` at `1k–10k` records, unless narrowed by FTS5 prefiltering). Use `hybrid_fts5` / `ScopedFTSIndex` and keep `candidate_budget` bounded for predictable latency on large scopes.
+- **Bit-parallel `BinaryHDV.encode()` (`0.20 ms/record`)**: In v6.1.0, `BinaryHDV.encode()` replaces the 256-iteration Python bit loop with a pure-stdlib bit-parallel ripple counter and `@functools.lru_cache(maxsize=8192)` feature hashing—cutting 200-record encode time from `1257.56 ms` (`6.288 ms/record`) to `40.23 ms` cold (**31.3× faster**) and `39.90 ms` warm (**31.5× faster**) with 100% bit-for-bit parity.
+- **2-stage FTS5 candidate prefiltering (`16.2×` cold / `5.9×` warm at 10k)**: For `len(scoped_records) > prefilter_threshold` (`1,000` by default) when `fts_index` is supplied, `HybridRetriever` fetches top FTS5 matches in SQLite C-code (`prefilter_max_candidates=300`) unioned with the `prefilter_recent_fallback=64` most recently updated records (`heapq.nlargest`), reducing 10,000-record retrieval from `1165.79 ms -> 72.00 ms` cold and `248.69 ms -> 41.95 ms` warm while preserving honest `candidate_count` and exact v6.0.0 behavior at `<= 1,000` records.
 - **Co-entity graph scaling (`max_entity_df_ratio`)**: `graph_builder.py` pairs `max_entity_df` with `max_entity_df_ratio = 0.15` (effective ceiling `effective_max_df = min(500, max(max_entity_df, int(n_docs * max_entity_df_ratio)))`), preventing `co_entity` edge collapse at `1k–10k` records while bounding worst-case quadratic expansion.
 - **Bitemporal PPR**: `bitemporal_ppr` scales sub-linearly with graph size.
 - **ReDoS bounds**: Admission URI-credential regexes use bounded quantifiers so `256 KB` adversarial inputs scan cleanly in sub-second time (instead of quadratic backtracking).

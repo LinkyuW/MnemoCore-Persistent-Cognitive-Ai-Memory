@@ -1,4 +1,4 @@
-# MnemoCore v6.0.0 Hybrid Runtime & Retrieval Reference
+# MnemoCore v6.1.0 Hybrid Runtime & Retrieval Reference
 
 MnemoCore's hybrid retrieval layer (`mnemocore.hybrid`) runs 100% offline using only the Python standard library over SQLite `AgentMemory`. It combines lexical BM25 (`ScopedFTSIndex`), cached 256-bit `BinaryHDV` vectors (`ScopedHDVCache`), bitemporal associative graph traversal (`bitemporal_ppr`), temporal/metadata query parsing, kind-aware decay, and counterfactual ground-truth sleep.
 
@@ -33,9 +33,12 @@ Key runtime guarantees:
 
 ---
 
-## 2. `HybridRetriever`: Fusion, Abstention-Before-Utility, and Decay
+## 2. `HybridRetriever`: Fusion, 2-Stage FTS5 Scaling, Optional Semantic Embeddings, and Decay
 
-`HybridRetriever` combines `ScopedFTSIndex` (SQLite FTS5 BM25 with automatic pure-Python Okapi BM25 fallback) and `BinaryHDV` via calibrated `"convex"` (recommended default) or `"rrf"` fusion, followed by channel-specific score-shape abstention (`evaluate_abstention`).
+`HybridRetriever` combines `ScopedFTSIndex` (SQLite FTS5 BM25 with automatic pure-Python Okapi BM25 fallback) and bit-parallel `BinaryHDV` (`0.20 ms/record`) via calibrated `"convex"` (recommended default) or `"rrf"` fusion, followed by channel-specific score-shape abstention (`evaluate_abstention`).
+
+- **2-Stage FTS5 Candidate Prefiltering (1k–10k+ scale)**: Controlled via `prefilter_threshold=1_000`, `prefilter_max_candidates=300`, and `prefilter_recent_fallback=64`. Corpora at or below `1,000` records evaluate every scoped candidate identically to v6.0.0; larger scopes narrow scoring to top FTS5 matches plus the most recently updated records while reporting exact `candidate_count`.
+- **Optional Pluggable Semantic Embeddings (`mnemocore.hybrid.semantic`)**: Pass any `SemanticEmbedder` (or `CallableEmbedder` / lazy `FastEmbedAdapter` via `pip install "mnemocore[semantic]"`) and optional `ScopedEmbeddingCache` with `semantic_weight in (0.0, 1.0]` on `HybridRetriever` or per-call `retrieve_with_abstention(...)` / `retrieve(...)`. When `embedder is None` or `semantic_weight == 0.0`, behavior is 100% stdlib and zero-overhead. Semantic cosine similarity blends strictly **before** abstention and utility reranking.
 
 ```python
 from mnemocore import (

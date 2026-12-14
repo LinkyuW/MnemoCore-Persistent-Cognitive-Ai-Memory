@@ -63,6 +63,7 @@ from mnemocore.hybrid import graph_builder as graph_builder_mod
 from mnemocore.hybrid import query_parser as query_parser_mod
 from mnemocore.hybrid import retrieval as retrieval_mod
 from mnemocore.hybrid import runtime as runtime_mod
+from mnemocore.hybrid import semantic as semantic_mod
 from mnemocore.hybrid import sleep as sleep_mod
 from mnemocore.hybrid import vector_cache as vector_cache_mod
 from mnemocore.hybrid.contracts import RetrievalRequest
@@ -85,6 +86,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "CacheStableContextCompiler": cache_context_mod.CacheStableContextCompiler,
         "CacheStableContextConfig": cache_context_mod.CacheStableContextConfig,
         "CacheStableContextResult": cache_context_mod.CacheStableContextResult,
+        "CallableEmbedder": semantic_mod.CallableEmbedder,
         "ChainVerificationResult": hashchain_mod.ChainVerificationResult,
         "CheckVerdict": checks_mod.CheckVerdict,
         "ClosedStoreError": errors_mod.ClosedStoreError,
@@ -96,8 +98,10 @@ def test_top_level_exports_identity_and_all() -> None:
         "DEFAULT_MAX_PINNED_LINES": cache_context_mod.DEFAULT_MAX_PINNED_LINES,
         "DecayConfig": retrieval_mod.DecayConfig,
         "DownstreamBlastRadius": provenance_mod.DownstreamBlastRadius,
+        "EmbeddingCacheStats": semantic_mod.EmbeddingCacheStats,
         "ErasureReceipt": erasure_mod.ErasureReceipt,
         "ExactScopeError": contracts_mod.ExactScopeError,
+        "FastEmbedAdapter": semantic_mod.FastEmbedAdapter,
         "HybridMemoryRuntime": runtime_mod.HybridMemoryRuntime,
         "HybridRetriever": retrieval_mod.HybridRetriever,
         "ImportReport": portable_mod.ImportReport,
@@ -123,8 +127,10 @@ def test_top_level_exports_identity_and_all() -> None:
         "ReviewSubmissionResult": review_mod.ReviewSubmissionResult,
         "RunResult": sleep_mod.RunResult,
         "ScopeError": errors_mod.ScopeError,
+        "ScopedEmbeddingCache": semantic_mod.ScopedEmbeddingCache,
         "ScopedFTSIndex": fts_mod.ScopedFTSIndex,
         "ScopedHDVCache": vector_cache_mod.ScopedHDVCache,
+        "SemanticEmbedder": semantic_mod.SemanticEmbedder,
         "SleepReport": sleep_mod.SleepReport,
         "SleepTask": sleep_mod.SleepTask,
         "SourceTrust": provenance_mod.SourceTrust,
@@ -148,6 +154,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "compute_blast_radius": provenance_mod.compute_blast_radius,
         "compute_decay_factor": retrieval_mod.compute_decay_factor,
         "compute_idf_term_weights": packer_mod.compute_idf_term_weights,
+        "cosine_similarity": semantic_mod.cosine_similarity,
         "derive_provenance": provenance_mod.derive_provenance,
         "evaluate_packed_utility": packer_mod.evaluate_packed_utility,
         "export_bundle": portable_mod.export_bundle,
@@ -170,21 +177,26 @@ def test_top_level_exports_identity_and_all() -> None:
         "verify_manifest": manifest_mod.verify_manifest,
     }
 
-    assert __version__ == "6.0.0"
+    assert __version__ == "6.1.0"
     for name, target in expected.items():
         assert name in mnemocore.__all__
         assert getattr(mnemocore, name) is target
     for name in (
         "AssociativeHit",
+        "CallableEmbedder",
         "ConformalCalibrationSample",
         "ConformalThresholdResult",
         "CounterfactualObservation",
         "DEFAULT_KIND_HALF_LIVES_DAYS",
         "DecayConfig",
+        "EmbeddingCacheStats",
+        "FastEmbedAdapter",
         "ParsedTemporalQuery",
         "RelationEdge",
         "RunResult",
+        "ScopedEmbeddingCache",
         "ScopedHDVCache",
+        "SemanticEmbedder",
         "SleepReport",
         "SleepTask",
         "apply_conformal_gate",
@@ -193,6 +205,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "compile_metadata_filter",
         "compute_decay_factor",
         "compute_idf_term_weights",
+        "cosine_similarity",
         "evaluate_packed_utility",
         "extract_entities",
         "infer_associative_edges",
@@ -269,7 +282,7 @@ def test_pyproject_metadata_zero_core_deps_and_v3_scripts() -> None:
     project = data["project"]
     assert project["dependencies"] == []
     extras = project["optional-dependencies"]
-    for extra in ("server", "mcp", "all", "dev"):
+    for extra in ("server", "mcp", "semantic", "all", "dev"):
         assert extra in extras
     assert "legacy" not in extras
     scripts = project["scripts"]

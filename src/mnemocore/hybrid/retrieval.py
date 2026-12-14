@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import functools
 import hashlib
+import heapq
 import math
 import re
 import statistics
@@ -19,6 +21,12 @@ from mnemocore.agent_memory.models import utc_now
 from .contracts import ExactScopeError, HybridRecallResult, RetrievalRequest
 from .eligibility import is_retrievable
 from .fts_index import DEFAULT_STOPWORDS, ScopedFTSIndex, _tokenize
+from .semantic import (
+    ScopedEmbeddingCache,
+    SemanticEmbedder,
+    _validate_vector,
+    cosine_similarity,
+)
 from .vector_cache import ScopedHDVCache
 
 _TOKEN_PATTERN = re.compile(r"[^\W_]+", re.UNICODE)
@@ -92,6 +100,12 @@ def informative_query_coverage(
     return (matched, len(q_terms), matched / len(q_terms))
 
 
+@functools.lru_cache(maxsize=8192)
+def _hash_hdv_feature(feature: str) -> int:
+    """Return the deterministic 256-bit SHA-256 integer hash for one HDV feature."""
+    return int.from_bytes(hashlib.sha256(feature.encode("utf-8")).digest(), "big")
+
+
 class BinaryHDV:
     """A local deterministic binary hypervector encoder with no external model."""
 
@@ -99,19 +113,43 @@ class BinaryHDV:
 
     @classmethod
     def encode(cls, text: str) -> int:
-        """Bundle token hashes into one fixed-width binary hypervector."""
-        votes = [0] * cls.bits
-        for feature in _hdv_features(text):
-            value = int.from_bytes(
-                hashlib.sha256(feature.encode("utf-8")).digest(), "big"
-            )
-            for bit in range(cls.bits):
-                votes[bit] += 1 if value & (1 << bit) else -1
-        vector = 0
-        for bit, vote in enumerate(votes):
-            if vote >= 0:
-                vector |= 1 << bit
-        return vector
+        """Bundle token hashes into one fixed-width binary hypervector.
+
+        Uses a bit-parallel ripple binary counter over Python arbitrary-precision
+        integers and an ``O(log n_features)`` bit-parallel threshold comparison,
+        producing outputs 100% bit-for-bit identical to per-bit majority voting
+        (with ties resolved to ``1``).
+        """
+        features = _hdv_features(text)
+        n_features = len(features)
+        full_mask = (1 << cls.bits) - 1
+        if n_features == 0:
+            return full_mask
+
+        hash_feature = _hash_hdv_feature
+        planes: list[int] = []
+        for feature in features:
+            carry = hash_feature(feature)
+            for idx in range(len(planes)):
+                plane = planes[idx]
+                nxt = plane & carry
+                planes[idx] = plane ^ carry
+                carry = nxt
+                if not carry:
+                    break
+            if carry:
+                planes.append(carry)
+
+        threshold = (n_features + 1) // 2
+        num_planes = max(len(planes), threshold.bit_length())
+        ge_mask = full_mask
+        for idx in range(num_planes):
+            plane = planes[idx] if idx < len(planes) else 0
+            if (threshold >> idx) & 1:
+                ge_mask &= plane
+            else:
+                ge_mask |= plane
+        return ge_mask & full_mask
 
     @classmethod
     def similarity_from_vectors(cls, left: int, right: int) -> float:
@@ -226,18 +264,20 @@ def evaluate_abstention(
     *,
     has_lexical_evidence: bool | None = None,
     query: str | None = None,
+    semantic_scores: Mapping[str, float] | None = None,
 ) -> AbstentionDecision:
     """Decide whether a ranked retrieval list should abstain (unanswerable/noise).
 
     Pure-stdlib, LLM-free channel-specific gate:
-    1. **HDV-only channel** (no lexical/FTS evidence): gated directly on raw
-       ``top.hdv_score >= min_hdv_only_score`` and flatness
-       (``top.hdv_score - median(hdv_scores) >= min_spread``), so legitimate
-       morphological matches like ``"apple"`` vs ``"apples"`` are not suppressed
-       by the convex weight scaling.
+    1. **HDV-only / Semantic-only channel** (no lexical/FTS evidence): gated
+       directly on raw ``top.hdv_score >= min_hdv_only_score`` (or strong
+       semantic similarity ``top_semantic >= min_hdv_only_score``) and
+       distribution flatness, so legitimate morphological or synonym matches
+       are not suppressed by convex weight scaling.
     2. **Lexical/FTS channel**: gated on ``top.score >= min_top_score`` plus
-       informative query-term coverage when *query* is provided, rejecting
-       deceptive single-entity partial overlaps on multi-term questions.
+       informative query-term coverage when *query* is provided (unless strong
+       semantic evidence confirms conceptual alignment), rejecting deceptive
+       single-entity partial overlaps on multi-term questions.
     """
     cfg = AbstentionConfig() if config is None else config
     if not results:
@@ -260,12 +300,38 @@ def evaluate_abstention(
             margin=margin,
         )
 
+    top_semantic = (
+        semantic_scores.get(top.memory.id) if semantic_scores is not None else None
+    )
+    strong_semantic = (
+        top_semantic is not None and top_semantic >= cfg.min_hdv_only_score
+    )
+
     lexical_present = (
         has_lexical_evidence
         if has_lexical_evidence is not None
         else top.lexical_score > 0.0
     )
     if not lexical_present:
+        if strong_semantic and top_semantic is not None and semantic_scores is not None:
+            if len(results) >= cfg.min_flat_candidates:
+                med_sem = statistics.median(
+                    semantic_scores.get(r.memory.id, 0.0) for r in results
+                )
+                spread = top_semantic - med_sem
+                if spread < cfg.min_spread:
+                    return AbstentionDecision(
+                        abstained=True,
+                        reason="flat_score_distribution",
+                        top_score=top.score,
+                        margin=round(max(0.0, spread), 6),
+                    )
+            return AbstentionDecision(
+                abstained=False,
+                reason="confident",
+                top_score=top.score,
+                margin=margin,
+            )
         if top.hdv_score < cfg.min_hdv_only_score:
             reason = (
                 "below_score_floor"
@@ -303,7 +369,7 @@ def evaluate_abstention(
             margin=margin,
         )
 
-    if query is not None:
+    if query is not None and not strong_semantic:
         matched, total, coverage = informative_query_coverage(query, top.memory.content)
         if total >= 2 and cfg.require_multi_term_match and matched < 2:
             return AbstentionDecision(
@@ -582,6 +648,11 @@ class HybridRetriever:
         hdv_min_similarity: float = _HDV_MINIMUM_SIMILARITY,
         use_fts5: bool | None = None,
         abstention: AbstentionConfig | None = None,
+        prefilter_threshold: int = 1_000,
+        prefilter_max_candidates: int = 300,
+        prefilter_recent_fallback: int = 64,
+        embedder: SemanticEmbedder | None = None,
+        semantic_weight: float = 0.0,
     ) -> None:
         if fusion_mode not in ("convex", "rrf"):
             raise ValueError("fusion_mode must be 'convex' or 'rrf'")
@@ -593,6 +664,33 @@ class HybridRetriever:
             raise ValueError("rrf_k must be a positive integer")
         if not 0.0 <= hdv_min_similarity <= 1.0:
             raise ValueError("hdv_min_similarity must be between 0 and 1")
+        if (
+            not isinstance(prefilter_threshold, int)
+            or isinstance(prefilter_threshold, bool)
+            or prefilter_threshold < 1
+        ):
+            raise ValueError("prefilter_threshold must be a positive integer")
+        if (
+            not isinstance(prefilter_max_candidates, int)
+            or isinstance(prefilter_max_candidates, bool)
+            or prefilter_max_candidates < 1
+        ):
+            raise ValueError("prefilter_max_candidates must be a positive integer")
+        if (
+            not isinstance(prefilter_recent_fallback, int)
+            or isinstance(prefilter_recent_fallback, bool)
+            or prefilter_recent_fallback < 0
+        ):
+            raise ValueError("prefilter_recent_fallback must be a non-negative integer")
+        if embedder is not None and not callable(getattr(embedder, "embed", None)):
+            raise TypeError("embedder must implement SemanticEmbedder")
+        if (
+            isinstance(semantic_weight, bool)
+            or not isinstance(semantic_weight, (int, float))
+            or not math.isfinite(semantic_weight)
+            or not 0.0 <= semantic_weight <= 1.0
+        ):
+            raise ValueError("semantic_weight must be a finite number between 0 and 1")
 
         self._fusion_mode = fusion_mode
         total_w = fts_weight + lexical_weight + hdv_weight
@@ -603,6 +701,11 @@ class HybridRetriever:
         self._hdv_min_similarity = hdv_min_similarity
         self._use_fts5 = use_fts5
         self._abstention = AbstentionConfig() if abstention is None else abstention
+        self._prefilter_threshold = prefilter_threshold
+        self._prefilter_max_candidates = prefilter_max_candidates
+        self._prefilter_recent_fallback = prefilter_recent_fallback
+        self._embedder = embedder
+        self._semantic_weight = float(semantic_weight)
 
     def retrieve_with_abstention(
         self,
@@ -618,6 +721,9 @@ class HybridRetriever:
         reference_time: datetime | None = None,
         access_counts: Mapping[str, int] | None = None,
         strategy_boosts: Mapping[str, str] | None = None,
+        embedder: SemanticEmbedder | None = None,
+        embedding_cache: ScopedEmbeddingCache | None = None,
+        semantic_weight: float | None = None,
     ) -> HybridRetrievalResponse:
         """Retrieve scoped records with FTS5/BM25 + HDV fusion and abstention.
 
@@ -628,11 +734,36 @@ class HybridRetriever:
         - ``decay``: opt-in soft recency/access decay floored at ``decay.floor``.
         - ``strategy_boosts``: rank-space RRF arm multipliers (``"low"``/``"normal"``/``"high"``)
           using ``1 / (rrf_k + rank / divisor)`` so boosted arms never collapse RRF.
+        - ``embedder`` + ``embedding_cache`` + ``semantic_weight``: optional
+          pluggable dense semantic similarity blended into raw evidence strictly
+          before abstention and utility reranking.
         """
         if vector_cache is not None and vector_cache.scope != request.scope:
             raise ExactScopeError(
                 "vector_cache scope does not match the retrieval request scope"
             )
+        if embedding_cache is not None and embedding_cache.scope != request.scope:
+            raise ExactScopeError(
+                "embedding_cache scope does not match the retrieval request scope"
+            )
+        active_embedder = self._embedder if embedder is None else embedder
+        if active_embedder is not None and not callable(
+            getattr(active_embedder, "embed", None)
+        ):
+            raise TypeError("embedder must implement SemanticEmbedder")
+        active_semantic_weight = (
+            self._semantic_weight if semantic_weight is None else semantic_weight
+        )
+        if (
+            isinstance(active_semantic_weight, bool)
+            or not isinstance(active_semantic_weight, (int, float))
+            or not math.isfinite(active_semantic_weight)
+            or not 0.0 <= active_semantic_weight <= 1.0
+        ):
+            raise ValueError("semantic_weight must be a finite number between 0 and 1")
+        active_semantic_weight = float(active_semantic_weight)
+        semantic_active = active_embedder is not None and active_semantic_weight > 0.0
+
         if (
             isinstance(utility_weight, bool)
             or not isinstance(utility_weight, (int, float))
@@ -667,6 +798,10 @@ class HybridRetriever:
             )
 
         records_by_id = {memory.id: memory for memory in scoped_records}
+        use_prefilter = (
+            fts_index is not None and len(scoped_records) > self._prefilter_threshold
+        )
+
         owned_index: ScopedFTSIndex | None = None
         if fts_index is None:
             owned_index = ScopedFTSIndex(request.scope, use_fts5=self._use_fts5)
@@ -676,7 +811,11 @@ class HybridRetriever:
             active_index = fts_index
 
         try:
-            fts_limit = max(request.limit * 4, 50)
+            fts_limit = (
+                max(request.limit * 20, self._prefilter_max_candidates)
+                if use_prefilter
+                else max(request.limit * 4, 50)
+            )
             fts_matches = active_index.search(
                 request.scope, request.query, limit=fts_limit
             )
@@ -703,12 +842,32 @@ class HybridRetriever:
                 m.memory_id: m.rank for m in fts_matches if m.memory_id in records_by_id
             }
 
+        if use_prefilter:
+            prefilter_ordered: dict[str, None] = dict.fromkeys(fts_scores.keys())
+            if self._prefilter_recent_fallback > 0:
+                recent_records = heapq.nlargest(
+                    self._prefilter_recent_fallback,
+                    scoped_records,
+                    key=lambda rec: (rec.updated_at, rec.id),
+                )
+                for rec in recent_records:
+                    prefilter_ordered.setdefault(rec.id, None)
+            records_to_score = [records_by_id[mid] for mid in prefilter_ordered]
+        else:
+            records_to_score = scoped_records
+
         query_hdv = BinaryHDV.encode(request.query)
+        query_vec: tuple[float, ...] | None = (
+            _validate_vector(active_embedder.embed(request.query), name="embedding")
+            if semantic_active and active_embedder is not None
+            else None
+        )
         hdv_scores: dict[str, float] = {}
         lex_scores: dict[str, float] = {}
+        semantic_scores: dict[str, float] = {}
         candidate_ids: set[str] = set(fts_scores.keys())
 
-        for memory in scoped_records:
+        for memory in records_to_score:
             lex_score = lexical_similarity(request.query, memory.content)
             record_hdv = (
                 vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
@@ -718,7 +877,26 @@ class HybridRetriever:
             hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
             lex_scores[memory.id] = lex_score
             hdv_scores[memory.id] = hdv_score
-            if lex_score > 0.0 or hdv_score >= self._hdv_min_similarity:
+
+            sem_score = 0.0
+            if (
+                semantic_active
+                and active_embedder is not None
+                and query_vec is not None
+            ):
+                rec_vec = (
+                    embedding_cache.get_or_embed(memory, active_embedder)
+                    if embedding_cache is not None
+                    else active_embedder.embed(memory.content)
+                )
+                sem_score = cosine_similarity(query_vec, rec_vec)
+                semantic_scores[memory.id] = sem_score
+
+            if (
+                lex_score > 0.0
+                or hdv_score >= self._hdv_min_similarity
+                or (semantic_active and sem_score > 0.0)
+            ):
                 candidate_ids.add(memory.id)
 
         if not candidate_ids:
@@ -806,6 +984,12 @@ class HybridRetriever:
                 strength = max(combined_lexical, hdv_score)
                 fused = rrf_norm * strength
 
+            if semantic_active:
+                sem_score = semantic_scores.get(mid, 0.0)
+                fused = (
+                    1.0 - active_semantic_weight
+                ) * fused + active_semantic_weight * sem_score
+
             if decay_active and ref_time is not None:
                 age_days = max(
                     0.0, (ref_time - memory.updated_at).total_seconds() / 86400.0
@@ -839,11 +1023,13 @@ class HybridRetriever:
         top_lexical_evidence = (
             evidence_results[0].lexical_score > 0.0 if evidence_results else False
         )
+        active_sem_map = semantic_scores if semantic_active else None
         decision = evaluate_abstention(
             evidence_results,
             self._abstention,
             has_lexical_evidence=top_lexical_evidence,
             query=request.query,
+            semantic_scores=active_sem_map,
         )
         if decision.abstained:
             return HybridRetrievalResponse(
@@ -867,6 +1053,7 @@ class HybridRetriever:
                     self._abstention,
                     has_lexical_evidence=candidate.lexical_score > 0.0,
                     query=request.query,
+                    semantic_scores=active_sem_map,
                 )
                 if cand_decision.abstained:
                     weak_raw.append(candidate)
@@ -920,6 +1107,7 @@ class HybridRetriever:
                 self._abstention,
                 has_lexical_evidence=raw_winner.lexical_score > 0.0,
                 query=request.query,
+                semantic_scores=active_sem_map,
             )
             if winner_decision.abstained:
                 return HybridRetrievalResponse(
@@ -957,6 +1145,9 @@ class HybridRetriever:
         reference_time: datetime | None = None,
         access_counts: Mapping[str, int] | None = None,
         strategy_boosts: Mapping[str, str] | None = None,
+        embedder: SemanticEmbedder | None = None,
+        embedding_cache: ScopedEmbeddingCache | None = None,
+        semantic_weight: float | None = None,
     ) -> tuple[HybridRecallResult, ...]:
         """Return ranked hits, or ``()`` when abstention triggers."""
         return self.retrieve_with_abstention(
@@ -971,4 +1162,7 @@ class HybridRetriever:
             reference_time=reference_time,
             access_counts=access_counts,
             strategy_boosts=strategy_boosts,
+            embedder=embedder,
+            embedding_cache=embedding_cache,
+            semantic_weight=semantic_weight,
         ).results

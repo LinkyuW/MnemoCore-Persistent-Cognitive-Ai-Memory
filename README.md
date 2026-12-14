@@ -4,7 +4,7 @@
 
 <p align="left">
   <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
-  <img src="https://img.shields.io/badge/Version-6.0.0-0969DA?style=flat-square" alt="Version 6.0.0" />
+  <img src="https://img.shields.io/badge/Version-6.1.0-0969DA?style=flat-square" alt="Version 6.1.0" />
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Core%20Dependencies-Zero%20(stdlib)-2ea44f?style=flat-square" alt="Zero Core Dependencies" />
   <img src="https://img.shields.io/badge/Persistence-SQLite%20Bitemporal-003B57?style=flat-square" alt="SQLite Bitemporal" />
@@ -25,7 +25,7 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
 - **Counterfactual Utility Ledger & Sleep-with-Ground-Truth**: `UtilityLedger` tracks Beta posteriors across global, situation, and per-`(model, agent)` contexts (online outcomes carry zero ranking weight), while `run_sleep_cycle()` runs deterministic leave-one-out, add-one, and promotion probes to retire poisoned memories and hide model-harmful notes per model (`hidden_for`).
 - **Bitemporal truth & Zero-LLM Hybrid Retrieval**:
   - **FTS5 availability note**: Core SQLite `AgentMemory` recall requires SQLite builds compiled with `fts5`; standalone `hybrid.ScopedFTSIndex` automatically falls back to a pure-Python BM25 scorer when `fts5` is unavailable.
-  - **`ScopedHDVCache` & Recommended `convex` fusion**: Bounded exact-scope LRU BinaryHDV cache, opt-in soft recency/access decay (`DecayConfig` & `DecayConfig.kind_aware()` with `DEFAULT_KIND_HALF_LIVES_DAYS`), rank-space RRF boosting, score-shape abstention, and conformal risk control (`calibrate_conformal_threshold`).
+  - **`ScopedHDVCache` & 10k+ scale retrieval (v6.1.0)**: Bounded exact-scope LRU BinaryHDV cache paired with bit-parallel `BinaryHDV.encode()` (`0.20 ms/record`, **31.5× faster**), 2-stage FTS5 candidate prefiltering above `1,000` records (`16.2×` cold / `5.9×` warm speedup at `10k`), opt-in `SemanticEmbedder` / `ScopedEmbeddingCache` / `FastEmbedAdapter` (`mnemocore[semantic]`), kind-aware `DecayConfig.kind_aware()`, rank-space RRF boosting, score-shape abstention, and conformal risk control.
   - **Order-invariant submodular packing**: `pack_context()` with `compute_idf_term_weights()` and `evaluate_packed_utility()` selects diverse memories within strict token budgets.
   - **Zero-LLM Associative Graph & NL Temporal Parsing**: `extract_entities()` + `infer_associative_edges()` automatically link `co_entity`, session `follows`, and BinaryHDV `similar_to` edges for `bitemporal_ppr()`, while `parse_temporal_query()`, `matches_tags()` (5 modes), and `compile_metadata_filter()` power natural-language temporal and structured queries.
 - **Pre-write admission guard & Zero-daemon stdio MCP**: Opt-in `AdmissionFilter` screens secrets, high-entropy tokens, stack traces, and near-duplicates; `mnemocore-mcp` runs read-only by default (`--allow-write` for writes/outcomes/blocks, `--allow-export` for portable bundle export, `--model` / `clientInfo` per-model utility filtering, and `untrusted-stored-content` payload framing).
@@ -35,13 +35,14 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
 ## Install
 
 ```bash
-# From PyPI (recommended once 6.0.0 is published)
-pip install "mnemocore>=6.0.0"
+# From PyPI (recommended)
+pip install "mnemocore>=6.1.0"
 
-# Or install directly from source (until 6.0.0 is published on PyPI)
+# Or install directly from source
 pip install -e .
 
 # Optional extras
+pip install "mnemocore[semantic]" # Optional local ONNX embeddings (FastEmbedAdapter)
 pip install "mnemocore[server]"   # FastAPI / Uvicorn HTTP REST server (v3_app)
 pip install "mnemocore[mcp]"      # Optional official MCP SDK integration
 pip install "mnemocore[all]"      # server + mcp extras

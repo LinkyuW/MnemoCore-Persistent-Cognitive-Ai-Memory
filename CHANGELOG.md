@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [6.1.0] - 2026-12-14
+
+### Added
+
+- **Bit-Parallel `BinaryHDV.encode` + Feature Hash Cache (`hybrid/retrieval.py`)**: Replaced the 256-iteration inner Python bit-shift loop with a pure-stdlib bit-parallel ripple counter and `@functools.lru_cache(maxsize=8192)` feature hashing (`_hash_hdv_feature`), accelerating cold encoding from `6.288 ms/record` to `0.201 ms/record` (**31.3× faster** cold, `0.200 ms/record` / **31.5× faster** warm) while remaining 100% bit-for-bit identical across all inputs.
+- **2-Stage FTS5 Candidate Prefiltering (`hybrid/retrieval.py`)**: Added `prefilter_threshold=1_000`, `prefilter_max_candidates=300`, and `prefilter_recent_fallback=64` (`heapq.nlargest` recency safety net) to `HybridRetriever`. On `10,000`-record scopes, retrieval speeds up from `1165.79 ms -> 72.00 ms` (**16.2× faster** cold) and `248.69 ms -> 41.95 ms` (**5.9× faster** warm) while keeping corpora `<= 1,000` records bit-identical and preserving honest `candidate_count`.
+- **Pluggable `SemanticEmbedder` & Optional `mnemocore[semantic]` Extra (`hybrid/semantic.py`, `pyproject.toml`)**: Added pure-stdlib `SemanticEmbedder` protocol, `CallableEmbedder`, `cosine_similarity`, exact-scope `ScopedEmbeddingCache` (`EmbeddingCacheStats`), and lazy-imported `FastEmbedAdapter` (`pip install "mnemocore[semantic]"` -> `fastembed>=0.3.0`), plus `HybridRetriever` `embedder` / `embedding_cache` / `semantic_weight` blending strictly prior to abstention and utility reranking. Core `dependencies = []` remains zero-dependency.
+
 ## [6.0.0] - 2026-12-14
 
 ### Added
