@@ -313,7 +313,9 @@ class ScopedFTSIndex:
                 "record scope does not match the ScopedFTSIndex scope"
             )
 
-    def rebuild(self, records: Iterable[MemoryRecord]) -> int:
+    def rebuild(
+        self, records: Iterable[MemoryRecord], *, historical: bool = False
+    ) -> int:
         """Replace all indexed entries from canonical exact-scope *records*.
 
         Duplicate record IDs are deduplicated deterministically by keeping the
@@ -323,7 +325,9 @@ class ScopedFTSIndex:
         for record in records:
             self._check_record(record)
             deduped[record.id] = record
-        materialized = tuple(r for r in deduped.values() if is_retrievable(r))
+        materialized = tuple(
+            r for r in deduped.values() if is_retrievable(r, historical=historical)
+        )
 
         with self._lock:
             if self._use_fts5:
@@ -353,10 +357,10 @@ class ScopedFTSIndex:
             self._doc_count = len(materialized)
             return self._doc_count
 
-    def upsert(self, record: MemoryRecord) -> None:
+    def upsert(self, record: MemoryRecord, *, historical: bool = False) -> None:
         """Insert or replace one canonical record in the index."""
         self._check_record(record)
-        if not is_retrievable(record):
+        if not is_retrievable(record, historical=historical):
             self.delete(record.id)
             return
         with self._lock:

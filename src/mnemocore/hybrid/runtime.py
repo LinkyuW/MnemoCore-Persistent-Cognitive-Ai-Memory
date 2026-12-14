@@ -443,6 +443,7 @@ def _execute_planned_retrieval(
         reference_time=reference_time,
         strategy_boosts=strategy_boosts,
         embedding_cache=embedding_cache,
+        historical=temporal_active,
     )
 
     ppr_hits: tuple[AssociativeHit, ...] = ()

@@ -120,9 +120,7 @@ def plan_retrieval(
         else query.strip()
     )
 
-    entities_eff = extract_entities(effective_query)
-    entities_raw = extract_entities(query)
-    entities = tuple(dict.fromkeys((*entities_eff, *entities_raw)))
+    entities = extract_entities(effective_query)
 
     has_temporal = enable_temporal and _has_temporal_constraint(temporal)
     has_relational_cue = bool(_RELATIONAL_CUE_RE.search(effective_query))
@@ -188,6 +186,11 @@ def record_matches_temporal_plan(
         if win_start is not None and win_end is not None:
             if rec_start is None:
                 return False
+            if record.kind in _STATEFUL_KINDS and rec_end is None:
+                # Still-valid stateful records cover [rec_start, infinity), so
+                # they overlap every window that ends after they started even
+                # when they began before the window opened.
+                return record.status is MemoryStatus.ACTIVE and rec_start < win_end
             return win_start <= rec_start < win_end
         if win_start is not None:
             # "since X": either started at/after X or still active across X.

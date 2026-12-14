@@ -2435,3 +2435,81 @@ def test_stdio_mcp_robustness_unknown_id_bool_unknown_arg_null_id_and_malformed_
     assert "Malformed header line" in err_msg["error"]["message"]
     cl_msgs = _decode_content_length(rest)
     assert cl_msgs == [{"jsonrpc": "2.0", "id": 9, "result": {}}]
+
+
+def test_stdio_mcp_intent_planned_search_and_opt_in_abstention(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "mcp_planned.db"
+    _seed_memory(
+        db_path,
+        content="CobaltGateway connects session state to RedisShard77.",
+        kind=MemoryKind.FACT,
+    )
+    _seed_memory(
+        db_path,
+        content="RedisShard77 timeout caused AuroraLedger stall.",
+        kind=MemoryKind.FACT,
+    )
+
+    reqs = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {
+                    "query": "Why did CobaltGateway impact AuroraLedger?",
+                    "limit": 5,
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {
+                    "query": "quantum superconducting qubit decoherence",
+                    "limit": 5,
+                    "abstention": True,
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_compile_cache_context",
+                "arguments": {"query": "CobaltGateway", "limit": 5},
+            },
+        },
+    ]
+    stdout = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path)],
+            stdin=io.BytesIO(_encode_ndjson(reqs)),
+            stdout=stdout,
+        )
+        == 0
+    )
+    resps = _decode_ndjson(stdout.getvalue())
+    assert len(resps) == 3
+
+    mh = resps[0]["result"]["structuredContent"]
+    assert mh["count"] == 2
+    assert mh["observability"]["intent"] == "associative_multihop"
+    assert mh["observability"]["ppr_used"] is True
+    assert mh["observability"]["fts_backend"] in {"fts5", "bm25_fallback"}
+
+    abstained = resps[1]["result"]["structuredContent"]
+    assert abstained["count"] == 0
+    assert abstained["observability"]["abstained"] is True
+
+    compiled = resps[2]["result"]["structuredContent"]
+    assert compiled["observation_count"] == 2
+    assert "CobaltGateway" in compiled["stable_prefix"]
