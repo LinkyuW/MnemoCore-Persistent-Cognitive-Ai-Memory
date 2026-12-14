@@ -25,6 +25,7 @@ from .canonical import canonical_dumps, canonical_sha256
 from .errors import ValidationError
 from .hashchain import append_journal_entry, generate_salt, salted_commitment
 from .models import (
+    MAX_CONTENT_LENGTH,
     MemoryEventType,
     MemoryKind,
     MemoryRecord,
@@ -43,13 +44,16 @@ _EXCLUDED_EXPORT_STATUSES = (
     MemoryStatus.FORGOTTEN.value,
     MemoryStatus.SUPERSEDED.value,
     MemoryStatus.CONTRADICTED.value,
+    MemoryStatus.QUARANTINED.value,
 )
+MAX_BUNDLE_DEPTH = 32
 _HEX_CHARS = frozenset("0123456789abcdef")
 
-# Secret-only admission filter used on every string and metadata entry on import.
+# Secret-only admission filter used on every string and metadata entry.
 _SECRET_ONLY_FILTER = AdmissionFilter(
     AdmissionConfig(
         min_length=1,
+        max_length=MAX_CONTENT_LENGTH,
         reject_chitchat=False,
         reject_stack_traces=False,
         reject_code_dumps=False,
@@ -95,10 +99,24 @@ def _float_to_milli(value: float, field_name: str) -> int:
 def _milli_to_float(value: Any, field_name: str) -> float:
     if isinstance(value, bool) or not isinstance(value, int):
         raise BundleError(f"{field_name} must be an integer milli-unit")
-    return float(value) / 1000.0
+    try:
+        numeric = float(value) / 1000.0
+    except OverflowError as error:
+        raise BundleError(f"{field_name} exceeds float numeric bounds") from error
+    if not math.isfinite(numeric):
+        raise BundleError(f"{field_name} exceeds float numeric bounds")
+    return numeric
 
 
-def _encode_value(value: Any, path: str) -> Any:
+def _check_depth(depth: int, path: str) -> None:
+    if depth > MAX_BUNDLE_DEPTH:
+        raise BundleError(
+            f"bundle nesting depth exceeds maximum ({MAX_BUNDLE_DEPTH}) at {path}"
+        )
+
+
+def _encode_value(value: Any, path: str, *, _depth: int = 0) -> Any:
+    _check_depth(_depth, path)
     if value is None or isinstance(value, (str, bool)):
         return value
     if isinstance(value, int):
@@ -112,14 +130,18 @@ def _encode_value(value: Any, path: str) -> Any:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise BundleError(f"metadata keys must be strings at {path}")
-            encoded[key] = _encode_value(item, f"{path}.{key}")
+            encoded[key] = _encode_value(item, f"{path}.{key}", _depth=_depth + 1)
         return encoded
     if isinstance(value, (list, tuple)):
-        return [_encode_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
+        return [
+            _encode_value(item, f"{path}[{idx}]", _depth=_depth + 1)
+            for idx, item in enumerate(value)
+        ]
     raise BundleError(f"unsupported metadata type {type(value).__name__} at {path}")
 
 
-def _decode_value(value: Any, path: str) -> Any:
+def _decode_value(value: Any, path: str, *, _depth: int = 0) -> Any:
+    _check_depth(_depth, path)
     if value is None or isinstance(value, (str, bool)):
         return value
     if isinstance(value, int):
@@ -135,28 +157,37 @@ def _decode_value(value: Any, path: str) -> Any:
         for key, item in value.items():
             if not isinstance(key, str):
                 raise BundleError(f"metadata keys must be strings at {path}")
-            decoded[key] = _decode_value(item, f"{path}.{key}")
+            decoded[key] = _decode_value(item, f"{path}.{key}", _depth=_depth + 1)
         return decoded
     if isinstance(value, list):
-        return [_decode_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)]
+        return [
+            _decode_value(item, f"{path}[{idx}]", _depth=_depth + 1)
+            for idx, item in enumerate(value)
+        ]
     raise BundleError(f"unsupported bundle value type {type(value).__name__} at {path}")
 
 
-def _assert_no_floats(value: Any, path: str = "body") -> None:
+def _assert_no_floats(value: Any, path: str = "body", *, _depth: int = 0) -> None:
+    _check_depth(_depth, path)
     if isinstance(value, float):
         raise BundleError(f"raw float is forbidden in portable bundle at {path}")
     if isinstance(value, Mapping):
         for key, item in value.items():
             if not isinstance(key, str):
                 raise BundleError(f"object keys must be strings at {path}")
-            _assert_no_floats(item, f"{path}.{key}")
+            _assert_no_floats(item, f"{path}.{key}", _depth=_depth + 1)
         return
     if isinstance(value, (list, tuple)):
         for idx, item in enumerate(value):
-            _assert_no_floats(item, f"{path}[{idx}]")
+            _assert_no_floats(item, f"{path}[{idx}]", _depth=_depth + 1)
 
 
 def _check_secret_string(text: str, location: str) -> None:
+    if len(text) > MAX_CONTENT_LENGTH:
+        raise BundleError(
+            f"bundle rejected at {location}: length ({len(text)}) exceeds "
+            f"MAX_CONTENT_LENGTH ({MAX_CONTENT_LENGTH})"
+        )
     decision = _SECRET_ONLY_FILTER.evaluate_content(text)
     if not decision.admitted:
         raise BundleError(
@@ -164,7 +195,16 @@ def _check_secret_string(text: str, location: str) -> None:
         )
 
 
-def _scan_secrets_recursive(value: Any, location: str) -> None:
+def _is_hex_32_id(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 32
+        and all(ch in _HEX_CHARS for ch in value)
+    )
+
+
+def _scan_secrets_recursive(value: Any, location: str, *, _depth: int = 0) -> None:
+    _check_depth(_depth, location)
     if isinstance(value, str):
         if value:
             _check_secret_string(value, location)
@@ -175,11 +215,14 @@ def _scan_secrets_recursive(value: Any, location: str) -> None:
                 raise BundleError(f"object keys must be strings at {location}")
             if key:
                 _check_secret_string(key, f"{location}.<key>")
-            _scan_secrets_recursive(item, f"{location}.{key}")
+            _scan_secrets_recursive(item, f"{location}.{key}", _depth=_depth + 1)
         return
     if isinstance(value, (list, tuple)):
+        skip_hex_ids = location.endswith(".provenance.derived_from")
         for idx, item in enumerate(value):
-            _scan_secrets_recursive(item, f"{location}[{idx}]")
+            if skip_hex_ids and _is_hex_32_id(item):
+                continue
+            _scan_secrets_recursive(item, f"{location}[{idx}]", _depth=_depth + 1)
 
 
 def _require_non_empty_str(value: Any, field_name: str) -> str:
@@ -273,11 +316,21 @@ def _export_memories(
                 "confidence_milli": _float_to_milli(
                     float(row[5]), f"memories[{memory_id}].confidence"
                 ),
-                "observed_at": str(row[6]),
-                "valid_from": None if row[7] is None else str(row[7]),
-                "valid_to": None if row[8] is None else str(row[8]),
-                "created_at": str(row[9]),
-                "updated_at": str(row[10]),
+                "observed_at": _parse_timestamp(
+                    row[6], f"memories[{memory_id}].observed_at"
+                ),
+                "valid_from": _parse_optional_timestamp(
+                    row[7], f"memories[{memory_id}].valid_from"
+                ),
+                "valid_to": _parse_optional_timestamp(
+                    row[8], f"memories[{memory_id}].valid_to"
+                ),
+                "created_at": _parse_timestamp(
+                    row[9], f"memories[{memory_id}].created_at"
+                ),
+                "updated_at": _parse_timestamp(
+                    row[10], f"memories[{memory_id}].updated_at"
+                ),
             }
         )
     return memories, exported_ids
@@ -311,8 +364,12 @@ def _export_relations(
                 "source_id": source_id,
                 "target_id": target_id,
                 "relation_type": str(row[3]),
-                "valid_from": None if row[4] is None else str(row[4]),
-                "valid_to": None if row[5] is None else str(row[5]),
+                "valid_from": _parse_optional_timestamp(
+                    row[4], f"relations[{rel_id}].valid_from"
+                ),
+                "valid_to": _parse_optional_timestamp(
+                    row[5], f"relations[{rel_id}].valid_to"
+                ),
                 "confidence_milli": _float_to_milli(
                     float(row[6]), f"relations[{rel_id}].confidence"
                 ),
@@ -341,7 +398,7 @@ def _export_blocks(conn: sqlite3.Connection, scope_key: str) -> list[dict[str, A
             "char_limit": int(row[3]),
             "read_only": bool(row[4]),
             "version": int(row[5]),
-            "updated_at": str(row[6]),
+            "updated_at": _parse_timestamp(row[6], "blocks.updated_at"),
         }
         for row in rows
     ]
@@ -388,12 +445,18 @@ def _export_utility(
                     "harmed_count": int(row[5]),
                     "distinct_harmful_tasks": int(row[6]),
                     "retrieval_count": int(row[7]),
-                    "last_outcome_at": None if row[8] is None else str(row[8]),
+                    "last_outcome_at": _parse_optional_timestamp(
+                        row[8], f"utility[{memory_id}].last_outcome_at"
+                    ),
                     "retired": bool(row[9]),
                     "retired_reason": None if row[10] is None else str(row[10]),
                     "dormant": bool(row[11]),
-                    "unretired_at": None if row[12] is None else str(row[12]),
-                    "updated_at": str(row[13]),
+                    "unretired_at": _parse_optional_timestamp(
+                        row[12], f"utility[{memory_id}].unretired_at"
+                    ),
+                    "updated_at": _parse_timestamp(
+                        row[13], f"utility[{memory_id}].updated_at"
+                    ),
                 }
             )
 
@@ -430,17 +493,28 @@ def _export_utility(
                     "neutral_count": int(row[8]),
                     "distinct_harmful_tasks": int(row[9]),
                     "hidden": bool(row[10]),
-                    "unretired_at": None if row[11] is None else str(row[11]),
-                    "updated_at": str(row[12]),
+                    "unretired_at": _parse_optional_timestamp(
+                        row[11], f"utility_context[{memory_id}].unretired_at"
+                    ),
+                    "updated_at": _parse_timestamp(
+                        row[12], f"utility_context[{memory_id}].updated_at"
+                    ),
                 }
             )
 
     if _table_exists(conn, "memory_outcome_observations") and _table_exists(
         conn, "memory_utility_context"
     ):
-        model_decisions = UtilityLedger(
-            conn, ensure_schema=False
-        ).export_model_decisions(scope, sorted(exported_ids))
+        raw_decisions = UtilityLedger(conn, ensure_schema=False).export_model_decisions(
+            scope, sorted(exported_ids)
+        )
+        for item in raw_decisions:
+            normalized_item = dict(item)
+            normalized_item["unretired_at"] = _parse_optional_timestamp(
+                item.get("unretired_at"),
+                f"model_decisions[{item.get('memory_id')}].unretired_at",
+            )
+            model_decisions.append(normalized_item)
 
     return utility_rows, context_rows, model_decisions
 
@@ -660,6 +734,8 @@ def _validate_and_prepare_memories(
     raw_memories: Sequence[Any],
     scope: MemoryScope,
     admission_filter: AdmissionFilter | None,
+    *,
+    allow_secrets: bool = False,
 ) -> list[
     tuple[MemoryRecord, dict[str, Any], str, str, str | None, str | None, str, str]
 ]:
@@ -697,7 +773,13 @@ def _validate_and_prepare_memories(
         content = entry.get("content")
         if not isinstance(content, str) or not content.strip():
             raise BundleError(f"{loc}.content must be a non-empty string")
-        _check_secret_string(content, f"{loc}.content")
+        if len(content) > MAX_CONTENT_LENGTH:
+            raise BundleError(
+                f"{loc}.content length ({len(content)}) exceeds "
+                f"MAX_CONTENT_LENGTH ({MAX_CONTENT_LENGTH})"
+            )
+        if not allow_secrets:
+            _check_secret_string(content, f"{loc}.content")
         if admission_filter is not None:
             decision = admission_filter.evaluate_content(content)
             if not decision.admitted:
@@ -711,7 +793,8 @@ def _validate_and_prepare_memories(
         decoded_metadata = _decode_value(raw_metadata, f"{loc}.metadata")
         if not isinstance(decoded_metadata, dict):
             raise BundleError(f"{loc}.metadata must decode to a dict")
-        _scan_secrets_recursive(decoded_metadata, f"{loc}.metadata")
+        if not allow_secrets:
+            _scan_secrets_recursive(decoded_metadata, f"{loc}.metadata")
 
         confidence = _milli_to_float(
             entry.get("confidence_milli"), f"{loc}.confidence_milli"
@@ -768,6 +851,8 @@ def _validate_and_prepare_memories(
 
 def _validate_and_prepare_relations(
     raw_relations: Sequence[Any],
+    *,
+    allow_secrets: bool = False,
 ) -> list[tuple[str, str, str, str, str | None, str | None, float]]:
     prepared: list[tuple[str, str, str, str, str | None, str | None, float]] = []
     seen_ids: set[str] = set()
@@ -784,7 +869,8 @@ def _validate_and_prepare_relations(
         relation_type = _require_non_empty_str(
             entry.get("relation_type"), f"{loc}.relation_type"
         )
-        _check_secret_string(relation_type, f"{loc}.relation_type")
+        if not allow_secrets:
+            _check_secret_string(relation_type, f"{loc}.relation_type")
         valid_from_str = _parse_optional_timestamp(
             entry.get("valid_from"), f"{loc}.valid_from"
         )
@@ -813,6 +899,8 @@ def _validate_and_prepare_relations(
 def _validate_and_prepare_blocks(
     raw_blocks: Sequence[Any],
     admission_filter: AdmissionFilter | None,
+    *,
+    allow_secrets: bool = False,
 ) -> list[tuple[str, str, str, int, bool, int, str]]:
     prepared: list[tuple[str, str, str, int, bool, int, str]] = []
     seen_labels: set[str] = set()
@@ -840,9 +928,16 @@ def _validate_and_prepare_blocks(
         except ValidationError as error:
             raise BundleError(f"{loc}.description: {error}") from error
 
-        _check_secret_string(label, f"{loc}.label")
+        if not allow_secrets:
+            _check_secret_string(label, f"{loc}.label")
         if value:
-            _check_secret_string(value, f"{loc}.value")
+            if len(value) > MAX_CONTENT_LENGTH:
+                raise BundleError(
+                    f"{loc}.value length ({len(value)}) exceeds "
+                    f"MAX_CONTENT_LENGTH ({MAX_CONTENT_LENGTH})"
+                )
+            if not allow_secrets:
+                _check_secret_string(value, f"{loc}.value")
             if admission_filter is not None:
                 decision = admission_filter.evaluate_content(value)
                 if not decision.admitted:
@@ -850,7 +945,7 @@ def _validate_and_prepare_blocks(
                         f"admission filter rejected {loc}.value: "
                         f"{decision.reason or 'rejected'}"
                     )
-        if description:
+        if description and not allow_secrets:
             _check_secret_string(description, f"{loc}.description")
 
         try:
@@ -873,6 +968,8 @@ def _validate_and_prepare_blocks(
 def _validate_and_prepare_utility(
     raw_utility: Sequence[Any],
     raw_context: Sequence[Any],
+    *,
+    allow_secrets: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     prepared_utility: list[dict[str, Any]] = []
     for idx, entry in enumerate(raw_utility):
@@ -887,7 +984,7 @@ def _validate_and_prepare_utility(
         retired_reason = _optional_str(
             entry.get("retired_reason"), f"{loc}.retired_reason"
         )
-        if retired_reason:
+        if retired_reason and not allow_secrets:
             _check_secret_string(retired_reason, f"{loc}.retired_reason")
         prepared_utility.append(
             {
@@ -950,7 +1047,7 @@ def _validate_and_prepare_utility(
             ("model_id", model_id),
             ("agent_id", agent_id),
         ):
-            if val:
+            if val and not allow_secrets:
                 _check_secret_string(val, f"{loc}.{field_name}")
         alpha = _milli_to_float(entry.get("alpha_milli"), f"{loc}.alpha_milli")
         beta = _milli_to_float(entry.get("beta_milli"), f"{loc}.beta_milli")
@@ -994,6 +1091,8 @@ def _validate_and_prepare_utility(
 
 def _validate_and_prepare_model_decisions(
     raw_decisions: Sequence[Any],
+    *,
+    allow_secrets: bool = False,
 ) -> list[dict[str, Any]]:
     prepared: list[dict[str, Any]] = []
     for idx, entry in enumerate(raw_decisions):
@@ -1002,7 +1101,8 @@ def _validate_and_prepare_model_decisions(
             raise BundleError(f"{loc} must be a mapping")
         memory_id = _require_non_empty_str(entry.get("memory_id"), f"{loc}.memory_id")
         model_id = _require_non_empty_str(entry.get("model_id"), f"{loc}.model_id")
-        _check_secret_string(model_id, f"{loc}.model_id")
+        if not allow_secrets:
+            _check_secret_string(model_id, f"{loc}.model_id")
         prepared.append(
             {
                 "memory_id": memory_id,
@@ -1035,6 +1135,7 @@ def import_bundle(
     admission_filter: AdmissionFilter | None = None,
     trust_ledger: bool = False,
     allow_rescope: bool = False,
+    allow_secrets: bool = False,
     signing_key: bytes | str | None = None,
 ) -> ImportReport:
     """Verify and atomically import a portable bundle into *scope*.
@@ -1043,6 +1144,10 @@ def import_bundle(
     exactly across ``tenant_id``, ``user_id``, ``agent_id``, ``project_id``, and
     ``session_id``; pass ``allow_rescope=True`` to intentionally re-scope
     imported records, relations, blocks, and optional utility into *scope*.
+
+    By default (``allow_secrets=False``), every string in the bundle is scanned
+    for secrets before any DB write occurs; pass ``allow_secrets=True`` to opt
+    out explicitly (matching :func:`export_bundle`).
 
     When ``signing_key`` is supplied, ``bundle["hmac_sha256"]`` is verified
     before import (otherwise ``body_sha256`` serves as an integrity checksum
@@ -1069,19 +1174,29 @@ def import_bundle(
         )
 
     prepared_memories = _validate_and_prepare_memories(
-        verified_body["memories"], scope, admission_filter
+        verified_body["memories"],
+        scope,
+        admission_filter,
+        allow_secrets=allow_secrets,
     )
-    prepared_relations = _validate_and_prepare_relations(verified_body["relations"])
+    prepared_relations = _validate_and_prepare_relations(
+        verified_body["relations"],
+        allow_secrets=allow_secrets,
+    )
     prepared_blocks = _validate_and_prepare_blocks(
-        verified_body["blocks"], admission_filter
+        verified_body["blocks"],
+        admission_filter,
+        allow_secrets=allow_secrets,
     )
     if trust_ledger:
         prepared_utility, prepared_context = _validate_and_prepare_utility(
             verified_body.get("utility", []),
             verified_body.get("utility_context", []),
+            allow_secrets=allow_secrets,
         )
         prepared_decisions = _validate_and_prepare_model_decisions(
-            verified_body.get("model_decisions", [])
+            verified_body.get("model_decisions", []),
+            allow_secrets=allow_secrets,
         )
     else:
         prepared_utility, prepared_context, prepared_decisions = [], [], []
@@ -1410,6 +1525,14 @@ def import_bundle(
             )
             blocks_imported += 1
 
+        if trust_ledger and prepared_decisions and has_outcome_observations:
+            try:
+                UtilityLedger(conn, ensure_schema=False).import_model_decisions(
+                    scope, prepared_decisions
+                )
+            except ValidationError as error:
+                raise BundleError(str(error)) from error
+
         if trust_ledger and has_utility:
             for item in prepared_utility:
                 conn.execute(
@@ -1492,14 +1615,6 @@ def import_bundle(
                         item["updated_at"],
                     ),
                 )
-
-        if trust_ledger and prepared_decisions and has_outcome_observations:
-            try:
-                UtilityLedger(conn, ensure_schema=False).import_model_decisions(
-                    scope, prepared_decisions
-                )
-            except ValidationError as error:
-                raise BundleError(str(error)) from error
 
         if has_journal:
             journal_entry = append_journal_entry(

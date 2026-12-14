@@ -12,6 +12,7 @@ from mnemocore.agent_memory.utility import UtilityLedger
 from mnemocore.hybrid.contracts import RetrievalRequest
 from mnemocore.hybrid.fts_index import ScopedFTSIndex
 from mnemocore.hybrid.retrieval import (
+    DEFAULT_KIND_HALF_LIVES_DAYS,
     AbstentionConfig,
     DecayConfig,
     HybridRetriever,
@@ -468,3 +469,90 @@ def test_m16_unclamped_utility_sort_prevents_clamp_saturation_tie_collapse() -> 
     assert resp.abstained is False
     assert [h.memory.id for h in resp.results] == ["id_c", "id_b", "id_a"]
     assert all(0.0 <= h.score <= 1.0 for h in resp.results)
+
+
+def test_kind_aware_decay_half_lives_and_preference_exemption() -> None:
+    assert DEFAULT_KIND_HALF_LIVES_DAYS["observation"] == 14.0
+    assert DEFAULT_KIND_HALF_LIVES_DAYS["episode"] == 21.0
+    assert DEFAULT_KIND_HALF_LIVES_DAYS["summary"] == 45.0
+    assert DEFAULT_KIND_HALF_LIVES_DAYS["fact"] == 90.0
+    assert DEFAULT_KIND_HALF_LIVES_DAYS["decision"] == 90.0
+    assert DEFAULT_KIND_HALF_LIVES_DAYS["procedure"] == 180.0
+    assert DEFAULT_KIND_HALF_LIVES_DAYS["preference"] is None
+
+    cfg = DecayConfig.kind_aware()
+    obs_factor = compute_decay_factor(30.0, 0, cfg, kind=MemoryKind.OBSERVATION)
+    fact_factor = compute_decay_factor(30.0, 0, cfg, kind=MemoryKind.FACT)
+    pref_factor = compute_decay_factor(3650.0, 0, cfg, kind=MemoryKind.PREFERENCE)
+
+    assert obs_factor < fact_factor < pref_factor
+    assert pref_factor == 1.0
+    assert compute_decay_factor(30.0, 0, cfg, kind="preference") == 1.0
+
+    # Custom override changes specific kind without touching others.
+    custom = DecayConfig.kind_aware(kind_half_lives_days={"fact": 10.0})
+    assert compute_decay_factor(14.0, 0, custom, kind=MemoryKind.FACT) < (
+        compute_decay_factor(14.0, 0, cfg, kind=MemoryKind.OBSERVATION)
+    )
+    assert compute_decay_factor(30.0, 0, custom, kind=MemoryKind.PREFERENCE) == 1.0
+
+    # End-to-end retriever prefers a 30-day-old FACT over an identical-text 30-day-old OBSERVATION,
+    # and a 30-day-old PREFERENCE over both.
+    scope = _scope()
+    now = datetime(2026, 6, 1, tzinfo=timezone.utc)
+    thirty_days_ago = now - timedelta(days=30)
+    obs = MemoryRecord(
+        id="obs",
+        scope=scope,
+        kind=MemoryKind.OBSERVATION,
+        content="deployment checklist uses blue green rollout",
+        observed_at=thirty_days_ago,
+        created_at=thirty_days_ago,
+        updated_at=thirty_days_ago,
+    )
+    fact = MemoryRecord(
+        id="fact",
+        scope=scope,
+        kind=MemoryKind.FACT,
+        content="deployment checklist uses blue green rollout",
+        observed_at=thirty_days_ago,
+        created_at=thirty_days_ago,
+        updated_at=thirty_days_ago,
+    )
+    pref = MemoryRecord(
+        id="pref",
+        scope=scope,
+        kind=MemoryKind.PREFERENCE,
+        content="deployment checklist uses blue green rollout",
+        observed_at=thirty_days_ago,
+        created_at=thirty_days_ago,
+        updated_at=thirty_days_ago,
+    )
+    req = RetrievalRequest(
+        scope=scope, query="deployment checklist blue green rollout", limit=3
+    )
+    retriever = HybridRetriever(
+        fusion_mode="convex", abstention=AbstentionConfig(enabled=False)
+    )
+    hits = retriever.retrieve(req, [obs, fact, pref], decay=cfg, reference_time=now)
+    assert [h.memory.id for h in hits] == ["pref", "fact", "obs"]
+    assert hits[0].score > hits[1].score > hits[2].score
+
+    # Default DecayConfig() stays disabled and bit-identical.
+    assert DecayConfig().enabled is False
+    assert DecayConfig().kind_half_lives_days is None
+    assert retriever.retrieve(req, [obs, fact]) == retriever.retrieve(
+        req, [obs, fact], decay=DecayConfig(), reference_time=now
+    )
+
+    # Validation rejects unknown kinds and non-positive/non-finite half-lives.
+    with pytest.raises(ValueError, match="unknown memory kind"):
+        DecayConfig(kind_half_lives_days={"bogus": 10.0})
+    with pytest.raises(ValueError, match="positive finite"):
+        DecayConfig(kind_half_lives_days={"fact": 0.0})
+    with pytest.raises(ValueError, match="positive finite"):
+        DecayConfig(kind_half_lives_days={"fact": -5.0})
+    with pytest.raises(ValueError, match="positive finite"):
+        DecayConfig(kind_half_lives_days={"fact": float("inf")})
+    with pytest.raises(ValueError, match="positive finite"):
+        DecayConfig(kind_half_lives_days={"fact": True})  # type: ignore[dict-item]

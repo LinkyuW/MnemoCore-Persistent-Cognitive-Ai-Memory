@@ -20,6 +20,7 @@ from pathlib import Path
 from mnemocore.agent_memory import MemoryRecord, MemoryScope
 
 from .contracts import ExactScopeError
+from .eligibility import is_retrievable
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
@@ -278,7 +279,7 @@ class ScopedFTSIndex:
         for record in records:
             self._check_record(record)
             deduped[record.id] = record
-        materialized = tuple(deduped.values())
+        materialized = tuple(r for r in deduped.values() if is_retrievable(r))
 
         if self._use_fts5:
             assert self._conn is not None
@@ -306,6 +307,9 @@ class ScopedFTSIndex:
     def upsert(self, record: MemoryRecord) -> None:
         """Insert or replace one canonical record in the index."""
         self._check_record(record)
+        if not is_retrievable(record):
+            self.delete(record.id)
+            return
         if self._use_fts5:
             assert self._conn is not None
             with self._conn:

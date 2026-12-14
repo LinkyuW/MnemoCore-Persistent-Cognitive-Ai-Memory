@@ -85,6 +85,7 @@ class MemoryStore(Protocol):
         memory_id: str,
         *,
         include_forgotten: bool = False,
+        include_quarantined: bool = False,
     ) -> MemoryRecord: ...
 
     async def list(
@@ -141,6 +142,22 @@ class MemoryStore(Protocol):
     ) -> builtins.list[MemoryHistoryEntry]: ...
 
     async def forget(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        *,
+        reason: Optional[str] = None,
+    ) -> MemoryRecord: ...
+
+    async def quarantine(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        *,
+        reason: str,
+    ) -> MemoryRecord: ...
+
+    async def restore(
         self,
         scope: MemoryScope,
         memory_id: str,

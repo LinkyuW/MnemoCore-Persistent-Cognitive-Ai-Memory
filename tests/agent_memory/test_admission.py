@@ -57,29 +57,33 @@ class TestSecretDetection:
         "secret_text, expected_label, leaked_fragment",
         [
             (
-                "AWS access key is AKIAIOSFODNN7EXAMPLE for prod deploy",
+                "AWS access key is " + "AKIA" + "IOSFODNN7EXAMPLE for prod deploy",
                 "aws_access_key",
-                "AKIAIOSFODNN7EXAMPLE",
+                "AKIA" + "IOSFODNN7EXAMPLE",
             ),
             (
-                "Use OpenAI key sk-proj-abcdefghijklmnopqrstuvwxyz123456 for evals",
+                "Use OpenAI key "
+                + "sk-proj-"
+                + "abcdefghijklmnopqrstuvwxyz123456 for evals",
                 "openai_api_key",
                 "abcdefghijklmnopqrstuvwxyz123456",
             ),
             (
-                "Anthropic token sk-ant-api03-abcdefghijklmnopqrstuvwxyz1234",
+                "Anthropic token " + "sk-ant-" + "api03-abcdefghijklmnopqrstuvwxyz1234",
                 "anthropic_api_key",
                 "abcdefghijklmnopqrstuvwxyz1234",
             ),
             (
-                "GitHub PAT ghp_1234567890abcdefghijklmnopqrstuvwx",
+                "GitHub PAT " + "ghp_" + "1234567890abcdefghijklmnopqrstuvwx",
                 "github_token",
-                "ghp_1234567890",
+                "ghp_" + "1234567890",
             ),
             (
-                "Fine-grained token github_pat_11ABCDEF0123456789_abcdef0123456789",
+                "Fine-grained token "
+                + "github_pat_"
+                + "11ABCDEF0123456789_abcdef0123456789",
                 "github_token",
-                "github_pat_11ABCDEF",
+                "github_pat_" + "11ABCDEF",
             ),
             (
                 "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc123",
@@ -87,7 +91,9 @@ class TestSecretDetection:
                 "eyJhbGciOiJIUzI1Ni",
             ),
             (
-                "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----",
+                "-----BEGIN OPENSSH "
+                + "PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH "
+                + "PRIVATE KEY-----",
                 "private_key",
                 "b3BlbnNzaC1rZXktdjE",
             ),
@@ -404,7 +410,7 @@ class TestAdmitOrSkipIntegration:
             res3 = await admit_or_skip(
                 memory,
                 scope,
-                "AWS key AKIAIOSFODNN7EXAMPLE used by CI runner",
+                "AWS key " + "AKIA" + "IOSFODNN7EXAMPLE used by CI runner",
             )
             assert res3.admitted is False
             assert res3.decision.reason == "contains_secret:aws_access_key"
@@ -457,3 +463,46 @@ class TestAdmitOrSkipIntegration:
                     admission_filter=AdmissionFilter(),
                     config=AdmissionConfig(),
                 )
+
+    def test_uri_credential_no_redos_on_256kb_input(self) -> None:
+        import time
+
+        flt = AdmissionFilter(AdmissionConfig(max_length=300_000))
+        adversarial = "http://" + ("a:b:" * 64_000)
+        start = time.perf_counter()
+        decision = flt.evaluate_content(adversarial)
+        elapsed = time.perf_counter() - start
+        assert decision.admitted is True
+        assert elapsed < 2.0
+
+    @pytest.mark.parametrize(
+        "split_secret",
+        [
+            "Token " + "sk-ant-" + "api03- A1b2C3d4 E5f6G7h8 I9j0K1l2M3",
+            "PAT " + "ghp_" + " A1b2C3d4E5f6G7h8I9j0K1l2M3",
+            "Fine PAT " + "github_pat_" + " 11ABCDEF 0123456789abcdef12",
+            "AWS " + "AKIA" + " IOSFODNN 7EXAMPLE",
+            "Slack " + "xoxb-" + " 12345678 901234 abcdef5678",
+        ],
+    )
+    def test_whitespace_split_provider_secrets_rejected(
+        self, split_secret: str
+    ) -> None:
+        flt = AdmissionFilter()
+        decision = flt.evaluate_content(split_secret)
+        assert decision.admitted is False
+        assert decision.reason.startswith("contains_secret:")
+
+    @pytest.mark.parametrize(
+        "benign_text",
+        [
+            "Note: " + "ghp_" + " my personal access token naming note in docs",
+            "Discussion of " + "AKIA" + " prefix format specification",
+        ],
+    )
+    def test_whitespace_split_benign_english_not_false_positive(
+        self, benign_text: str
+    ) -> None:
+        flt = AdmissionFilter()
+        decision = flt.evaluate_content(benign_text)
+        assert decision.admitted is True

@@ -181,11 +181,13 @@ class SleepReport:
     retired_ids: tuple[str, ...]
     hidden_by_model: Mapping[str, tuple[str, ...]]
     dormant_ids: tuple[str, ...]
+    failed_task_ids: tuple[str, ...] = ()
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "observations", tuple(self.observations))
         object.__setattr__(self, "retired_ids", tuple(self.retired_ids))
         object.__setattr__(self, "dormant_ids", tuple(self.dormant_ids))
+        object.__setattr__(self, "failed_task_ids", tuple(self.failed_task_ids))
         frozen_hidden = {
             str(model): tuple(ids) for model, ids in self.hidden_by_model.items()
         }
@@ -374,6 +376,7 @@ def run_sleep_cycle(
     on_observation: Callable[[CounterfactualObservation], Any] | None = None,
     prior_observations: Iterable[CounterfactualObservation] = (),
     max_promotion_candidates: int = 32,
+    continue_on_error: bool = False,
 ) -> SleepReport:
     """Evaluate candidate memories over deterministic tasks via 3 counterfactual probes.
 
@@ -386,11 +389,15 @@ def run_sleep_cycle(
 
     All ``runner`` invocations are deduplicated by ``(task_id, tuple(r.id for r in ctx))``
     within each cycle, and ``total_replays`` reports the exact count of ``runner`` calls.
+    When ``continue_on_error=True``, runner exceptions on an individual task are
+    recorded in :attr:`SleepReport.failed_task_ids` without aborting the remaining tasks.
     """
     if not _is_real_int(context_size) or context_size < 1:
         raise ValueError("context_size must be a positive integer")
     if not _is_real_int(max_promotion_candidates) or max_promotion_candidates < 1:
         raise ValueError("max_promotion_candidates must be a positive integer")
+    if not isinstance(continue_on_error, bool):
+        raise TypeError("continue_on_error must be a bool")
     if not isinstance(model_id, str):
         raise TypeError("model_id must be a string")
     if not isinstance(agent_id, str):
@@ -452,22 +459,24 @@ def run_sleep_cycle(
         return result
 
     observations: list[CounterfactualObservation] = []
+    failed_task_ids: list[str] = []
 
-    def emit(memory_id: str, task: SleepTask, probe_type: str, delta: float) -> None:
-        obs = CounterfactualObservation(
-            memory_id=memory_id,
-            task_id=task.task_id,
-            probe_type=probe_type,
-            delta=delta,
-            situation_key=task.situation_key,
-            model_id=model_id,
-            agent_id=agent_id,
-        )
-        observations.append(obs)
-        if on_observation is not None:
-            on_observation(obs)
+    def _run_task(task: SleepTask) -> list[CounterfactualObservation]:
+        task_obs: list[CounterfactualObservation] = []
 
-    for task in task_list:
+        def record_obs(memory_id: str, probe_type: str, delta: float) -> None:
+            task_obs.append(
+                CounterfactualObservation(
+                    memory_id=memory_id,
+                    task_id=task.task_id,
+                    probe_type=probe_type,
+                    delta=delta,
+                    situation_key=task.situation_key,
+                    model_id=model_id,
+                    agent_id=agent_id,
+                )
+            )
+
         baseline_ctx = select_task_context(
             task,
             unique_pool,
@@ -482,9 +491,8 @@ def run_sleep_cycle(
         for candidate in baseline_ctx:
             without_ctx = [rec for rec in baseline_ctx if rec.id != candidate.id]
             without_res = evaluate_slice(task, without_ctx)
-            emit(
+            record_obs(
                 candidate.id,
-                task,
                 "leave_one_out",
                 baseline_rate - without_res.pass_rate,
             )
@@ -495,9 +503,8 @@ def run_sleep_cycle(
                 continue
             added_ctx = (candidate, *baseline_ctx)
             added_res = evaluate_slice(task, added_ctx)
-            emit(
+            record_obs(
                 candidate.id,
-                task,
                 "add_one",
                 added_res.pass_rate - baseline_rate,
             )
@@ -518,22 +525,36 @@ def run_sleep_cycle(
             promoted_ctx = (candidate, *others)
             promoted_res = evaluate_slice(task, promoted_ctx)
             others_res = evaluate_slice(task, others)
-            emit(
+            record_obs(
                 candidate.id,
-                task,
                 "promotion",
                 promoted_res.pass_rate - others_res.pass_rate,
             )
+        return task_obs
+
+    for task in task_list:
+        try:
+            task_obs = _run_task(task)
+        except Exception:
+            if not continue_on_error:
+                raise
+            failed_task_ids.append(task.task_id)
+            continue
+        for obs in task_obs:
+            observations.append(obs)
+            if on_observation is not None:
+                on_observation(obs)
 
     retired_ids, hidden_by_model, dormant_ids = summarize_sleep_decisions(
         (*prior_list, *observations), prune_policy=prune_policy
     )
     return SleepReport(
-        tasks_evaluated=len(task_list),
+        tasks_evaluated=len(task_list) - len(failed_task_ids),
         candidates_evaluated=len(unique_pool),
         total_replays=total_replays,
         observations=tuple(observations),
         retired_ids=retired_ids,
         hidden_by_model=hidden_by_model,
         dormant_ids=dormant_ids,
+        failed_task_ids=tuple(failed_task_ids),
     )

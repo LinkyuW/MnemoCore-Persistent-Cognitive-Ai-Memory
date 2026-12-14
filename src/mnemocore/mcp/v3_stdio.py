@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import sqlite3
 import sys
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
@@ -14,8 +15,11 @@ from typing import Any, BinaryIO
 
 from mnemocore._version import __version__
 from mnemocore.agent_memory import (
+    DEFAULT_MAX_PINNED_BYTES,
+    DEFAULT_MAX_PINNED_LINES,
     AgentMemory,
     AgentMemoryError,
+    CacheStableContextConfig,
     MemoryBlock,
     MemoryHistoryEntry,
     MemoryKind,
@@ -24,6 +28,7 @@ from mnemocore.agent_memory import (
     MemoryStatus,
     OutcomeSource,
     UtilityStats,
+    compile_cache_stable_context,
 )
 from mnemocore.agent_memory.admission import AdmissionFilter, admit_or_skip
 from mnemocore.agent_memory.review import (
@@ -53,12 +58,16 @@ READ_ONLY_TOOL_NAMES = frozenset(
         "memory_verify",
         "memory_manifest",
         "memory_blocks_list",
+        "memory_compile_cache_context",
+        "memory_trace_downstream",
     }
 )
 WRITE_TOOL_NAMES = frozenset(
     {
         "memory_remember",
         "memory_forget",
+        "memory_quarantine",
+        "memory_restore",
         "memory_record_outcome",
         "memory_block_append",
         "memory_block_replace",
@@ -205,6 +214,16 @@ def _drain_bytes(stream: BinaryIO, count: int, chunk_size: int = 8192) -> None:
         remaining -= len(chunk)
 
 
+def _drain_headers(stream: BinaryIO, start_bytes: int) -> None:
+    """Drain remaining header lines up to the terminating blank line on parse error."""
+    total = start_bytes
+    while total < MAX_HEADER_BYTES:
+        extra = stream.readline(MAX_HEADER_BYTES + 1)
+        if not extra or extra in (b"\r\n", b"\n"):
+            return
+        total += len(extra)
+
+
 def _read_exact_bytes(stream: BinaryIO, count: int) -> bytes:
     chunks: list[bytes] = []
     remaining = count
@@ -245,6 +264,8 @@ def read_framed_message(
                 break
             decoded = line.decode("ascii", errors="replace").strip()
             if ":" not in decoded:
+                if line not in (b"\r\n", b"\n"):
+                    _drain_headers(stream, header_bytes)
                 raise ProtocolParseError(f"Malformed header line: {decoded!r}")
             key, val = decoded.split(":", 1)
             headers[key.strip().lower()] = val.strip()
@@ -499,6 +520,71 @@ def _tool_definitions(
                 "additionalProperties": False,
             },
         },
+        {
+            "name": "memory_compile_cache_context",
+            "description": (
+                "Compile a prompt-cache-stable context payload from pinned core blocks, "
+                "append-only ACTIVE scope observations, and optional dynamic recall hits."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {
+                        "type": "string",
+                        "description": "Optional query for dynamic tail recall.",
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 100,
+                        "default": 10,
+                        "description": "Maximum dynamic recall hits when query is set.",
+                    },
+                    "max_pinned_bytes": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": DEFAULT_MAX_PINNED_BYTES,
+                        "description": "Maximum UTF-8 bytes for pinned core blocks.",
+                    },
+                    "max_pinned_lines": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": DEFAULT_MAX_PINNED_LINES,
+                        "description": "Maximum lines for pinned core blocks.",
+                    },
+                    "observation_token_budget": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 4000,
+                        "description": "Token budget for the append-only observation prefix.",
+                    },
+                    "tail_token_budget": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "default": 1000,
+                        "description": "Token budget for the dynamic per-turn tail.",
+                    },
+                },
+                "additionalProperties": False,
+            },
+        },
+        {
+            "name": "memory_trace_downstream",
+            "description": (
+                "Trace all memories in the bound scope transitively derived from a root memory ID."
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "memory_id": {
+                        "type": "string",
+                        "description": "Root memory record ID.",
+                    },
+                },
+                "required": ["memory_id"],
+                "additionalProperties": False,
+            },
+        },
     ]
     if allow_write:
         tools.extend(
@@ -653,6 +739,49 @@ def _tool_definitions(
                         "additionalProperties": False,
                     },
                 },
+                {
+                    "name": "memory_quarantine",
+                    "description": (
+                        "Quarantine an active memory record in the bound scope, "
+                        "excluding it from default recall, search, export, and review."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "memory_id": {
+                                "type": "string",
+                                "description": "Active memory record ID to quarantine.",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Required quarantine reason.",
+                            },
+                        },
+                        "required": ["memory_id", "reason"],
+                        "additionalProperties": False,
+                    },
+                },
+                {
+                    "name": "memory_restore",
+                    "description": (
+                        "Restore a previously quarantined memory record back to active status."
+                    ),
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "memory_id": {
+                                "type": "string",
+                                "description": "Quarantined memory record ID to restore.",
+                            },
+                            "reason": {
+                                "type": "string",
+                                "description": "Optional restoration reason.",
+                            },
+                        },
+                        "required": ["memory_id"],
+                        "additionalProperties": False,
+                    },
+                },
             ]
         )
     if allow_export:
@@ -691,6 +820,15 @@ _TOOL_ALLOWED_ARGS: dict[str, frozenset[str]] = {
         + _review_tool_definitions()
     )
 }
+
+
+def _parse_bool_arg(arguments: Mapping[str, Any], key: str, default: bool) -> bool:
+    if key not in arguments:
+        return default
+    value = arguments[key]
+    if not isinstance(value, bool):
+        raise ValueError(f"{key!r} must be a boolean")
+    return value
 
 
 class V3StdioMCPServer:
@@ -859,6 +997,13 @@ class V3StdioMCPServer:
     async def call_tool(
         self, name: str, arguments: Mapping[str, Any]
     ) -> dict[str, Any]:
+        allowed_keys = _TOOL_ALLOWED_ARGS.get(name)
+        if allowed_keys is not None:
+            unknown = sorted(set(arguments.keys()) - allowed_keys)
+            if unknown:
+                raise ValueError(
+                    f"Unknown argument(s) for {name}: {', '.join(unknown)}"
+                )
         if name == "memory_search":
             query = arguments.get("query")
             if not isinstance(query, str) or not query.strip():
@@ -894,7 +1039,7 @@ class V3StdioMCPServer:
             memory_id = arguments.get("memory_id")
             if not isinstance(memory_id, str) or not memory_id.strip():
                 raise ValueError("'memory_id' must be a non-empty string")
-            include_forgotten = bool(arguments.get("include_forgotten", False))
+            include_forgotten = _parse_bool_arg(arguments, "include_forgotten", False)
             record = await self._memory.get(
                 memory_id, include_forgotten=include_forgotten
             )
@@ -932,9 +1077,96 @@ class V3StdioMCPServer:
                 "blocks": [serialize_block(block) for block in blocks],
             }
 
+        if name == "memory_compile_cache_context":
+            query = arguments.get("query")
+            if query is not None and (not isinstance(query, str) or not query.strip()):
+                raise ValueError("'query' must be a non-empty string when provided")
+            limit = arguments.get("limit", 10)
+            if (
+                isinstance(limit, bool)
+                or not isinstance(limit, int)
+                or not 1 <= limit <= 100
+            ):
+                raise ValueError("'limit' must be an integer between 1 and 100")
+
+            def _opt_pos_int(arg_name: str, default: int) -> int:
+                raw_val = arguments.get(arg_name, default)
+                if (
+                    isinstance(raw_val, bool)
+                    or not isinstance(raw_val, int)
+                    or raw_val <= 0
+                ):
+                    raise ValueError(f"{arg_name!r} must be a positive integer")
+                return raw_val
+
+            cfg = CacheStableContextConfig(
+                max_pinned_bytes=_opt_pos_int(
+                    "max_pinned_bytes", DEFAULT_MAX_PINNED_BYTES
+                ),
+                max_pinned_lines=_opt_pos_int(
+                    "max_pinned_lines", DEFAULT_MAX_PINNED_LINES
+                ),
+                observation_token_budget=_opt_pos_int("observation_token_budget", 4000),
+                tail_token_budget=_opt_pos_int("tail_token_budget", 1000),
+            )
+            active_records: list[MemoryRecord] = []
+            offset = 0
+            page_size = 1000
+            while True:
+                page = await self._memory.list(
+                    status=MemoryStatus.ACTIVE, limit=page_size, offset=offset
+                )
+                active_records.extend(page)
+                if len(page) < page_size:
+                    break
+                offset += len(page)
+            blocks = await self._memory.list_blocks()
+            # Use the same model visibility for the stable prefix and query tail.
+            compile_hidden_ids = (
+                await self._memory.hidden_for(self._model_id)
+                if self._model_id
+                else None
+            )
+            if compile_hidden_ids:
+                active_records = [
+                    record
+                    for record in active_records
+                    if record.id not in compile_hidden_ids
+                ]
+            dynamic_hits: Sequence[HybridRecallResult] = ()
+            if query is not None:
+                dynamic_hits = await self._runtime.recall(
+                    self._scope,
+                    query,
+                    limit=limit,
+                    hidden_memory_ids=compile_hidden_ids,
+                )
+            compiled = compile_cache_stable_context(
+                active_records,
+                blocks=blocks,
+                dynamic_hits=dynamic_hits,
+                config=cfg,
+            )
+            return {
+                **compiled.to_dict(),
+                "scope": serialize_scope(self._scope),
+                "trust": UNTRUSTED_CONTENT_TRUST_TAG,
+            }
+
+        if name == "memory_trace_downstream":
+            memory_id = arguments.get("memory_id")
+            if not isinstance(memory_id, str) or not memory_id.strip():
+                raise ValueError("'memory_id' must be a non-empty string")
+            blast = await self._memory.trace_downstream(memory_id)
+            return {
+                **blast.to_dict(),
+                "scope": serialize_scope(self._scope),
+                "trust": UNTRUSTED_CONTENT_TRUST_TAG,
+            }
+
         if name == "memory_export":
-            include_blocks = bool(arguments.get("include_blocks", True))
-            include_utility = bool(arguments.get("include_utility", True))
+            include_blocks = _parse_bool_arg(arguments, "include_blocks", True)
+            include_utility = _parse_bool_arg(arguments, "include_utility", True)
             bundle = await self._memory.export_bundle(
                 include_blocks=include_blocks,
                 include_utility=include_utility,
@@ -1095,6 +1327,26 @@ class V3StdioMCPServer:
             )
             return serialize_block(block)
 
+        if name == "memory_quarantine":
+            memory_id = arguments.get("memory_id")
+            reason = arguments.get("reason")
+            if not isinstance(memory_id, str) or not memory_id.strip():
+                raise ValueError("'memory_id' must be a non-empty string")
+            if not isinstance(reason, str) or not reason.strip():
+                raise ValueError("'reason' must be a non-empty string")
+            record = await self._memory.quarantine(memory_id, reason=reason)
+            return serialize_record(record)
+
+        if name == "memory_restore":
+            memory_id = arguments.get("memory_id")
+            reason = arguments.get("reason")
+            if not isinstance(memory_id, str) or not memory_id.strip():
+                raise ValueError("'memory_id' must be a non-empty string")
+            if reason is not None and not isinstance(reason, str):
+                raise ValueError("'reason' must be a string")
+            record = await self._memory.restore(memory_id, reason=reason)
+            return serialize_record(record)
+
         if name == "memory_maintenance_status":
             return await self._review_session.maintenance_status()
 
@@ -1138,14 +1390,14 @@ class V3StdioMCPServer:
                 payload.get("id"), -32600, "Invalid Request: missing method"
             )
 
-        has_id = "id" in payload and payload["id"] is not None
+        is_notification = ("id" not in payload) or method.startswith("notifications/")
         req_id = payload.get("id")
         params = payload.get("params")
         if params is None:
             params = {}
 
-        # Notifications carry no id and receive no response
-        if not has_id or method in ("notifications/initialized", "notifications/exit"):
+        # Notifications carry no id (or use notifications/*) and receive no response
+        if is_notification:
             return None
 
         if method == "ping":
@@ -1241,11 +1493,24 @@ class V3StdioMCPServer:
                     )
 
             allowed_keys = _TOOL_ALLOWED_ARGS.get(tool_name)
-            filtered_arguments = (
-                {k: v for k, v in arguments.items() if k in allowed_keys}
-                if allowed_keys is not None
-                else arguments
-            )
+            if allowed_keys is not None:
+                unknown = sorted(set(arguments.keys()) - allowed_keys)
+                if unknown:
+                    return _jsonrpc_result(
+                        req_id,
+                        {
+                            "content": [
+                                {
+                                    "type": "text",
+                                    "text": (
+                                        f"Unknown argument(s) for {tool_name}: "
+                                        f"{', '.join(unknown)}"
+                                    ),
+                                }
+                            ],
+                            "isError": True,
+                        },
+                    )
             if tool_name == "memory_record_outcome" and "source" in arguments:
                 raw_source = arguments.get("source")
                 if raw_source != OutcomeSource.ONLINE.value:
@@ -1265,8 +1530,8 @@ class V3StdioMCPServer:
                         },
                     )
             try:
-                result_payload = await self.call_tool(tool_name, filtered_arguments)
-            except (AgentMemoryError, ValueError, TypeError) as exc:
+                result_payload = await self.call_tool(tool_name, arguments)
+            except (AgentMemoryError, ValueError, TypeError, sqlite3.Error) as exc:
                 return _jsonrpc_result(
                     req_id,
                     {
@@ -1313,7 +1578,7 @@ class V3StdioMCPServer:
                     _jsonrpc_error(None, -32700, str(exc)),
                     framing=last_framing,
                 )
-                break
+                continue
 
             if framed is None:
                 break

@@ -23,6 +23,7 @@ from mnemocore.agent_memory.canonical import (
 from mnemocore.agent_memory.hashchain import (
     GENESIS,
     append_journal_entry,
+    compute_entry_hash,
     generate_salt,
     journal_head,
     salted_commitment,
@@ -515,3 +516,109 @@ def test_non_ascii_tampered_digests_return_false_without_type_error():
         bad_prev = verify_chain(conn, "scope-nonascii")
         assert bad_prev.valid is False
         assert bad_prev.broken_seq == 1
+
+
+@pytest.mark.asyncio
+async def test_verify_chain_detects_dropped_triggers_and_tail_truncation(tmp_path):
+    db_path = tmp_path / "triggers-anchor.db"
+    scope = MemoryScope(user_id="alice", agent_id="auditor")
+
+    async with await AgentMemory.open(db_path, scope=scope) as memory:
+        await memory.remember("Entry 1")
+        await memory.remember("Entry 2")
+        await memory.remember("Entry 3")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        intact = verify_chain(conn, scope.scope_key)
+        assert intact.valid is True
+        expected_head = intact.head_hash
+
+        assert (
+            verify_chain(conn, scope.scope_key, expected_head_hash=expected_head).valid
+            is True
+        )
+        assert (
+            verify_chain(conn, scope.scope_key, expected_head_hash="é" * 64).valid
+            is False
+        )
+
+        # Dropping an immutability trigger without mutating rows must fail verify_chain().
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_delete")
+        conn.commit()
+        missing_trig = verify_chain(conn, scope.scope_key)
+        assert missing_trig.valid is False
+        assert missing_trig.error is not None
+        assert "trg_audit_journal_immutable_delete" in missing_trig.error
+
+        # Bypass trigger check and truncate the tail entry: head anchor detects it!
+        conn.execute(
+            "DELETE FROM audit_journal WHERE scope_key = ? AND seq = 3",
+            (scope.scope_key,),
+        )
+        conn.commit()
+        assert verify_chain(conn, scope.scope_key, verify_triggers=False).valid is True
+        truncated = verify_chain(
+            conn,
+            scope.scope_key,
+            expected_head_hash=expected_head,
+            verify_triggers=False,
+        )
+        assert truncated.valid is False
+        assert truncated.error is not None and "head_hash mismatch" in truncated.error
+
+
+def test_hmac_keyed_audit_chain_rejects_unkeyed_and_forged_entries():
+    secret_key = b"audit-hmac-key-2026"
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        e1 = append_journal_entry(
+            conn,
+            scope_key="scope-hmac",
+            event_type="remembered",
+            memory_id="m1",
+            commitment="abc123",
+            payload={"count": 1},
+            hmac_key=secret_key,
+        )
+        e2 = append_journal_entry(
+            conn,
+            scope_key="scope-hmac",
+            event_type="reinforced",
+            memory_id="m1",
+            commitment="abc123",
+            payload={"count": 2},
+            hmac_key=secret_key,
+        )
+        assert verify_chain(conn, "scope-hmac", hmac_key=secret_key).valid is True
+        assert verify_chain(conn, "scope-hmac").valid is False
+        assert verify_chain(conn, "scope-hmac", hmac_key="wrong-key").valid is False
+
+        # An attacker who drops triggers and computes an unkeyed SHA-256 entry cannot pass HMAC check.
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_update")
+        forged_hash = compute_entry_hash(
+            scope_key="scope-hmac",
+            seq=2,
+            entry_id=e2.entry_id,
+            event_type="forged",
+            memory_id="m1",
+            commitment="abc123",
+            payload={"count": 999},
+            prev_hash=e1.entry_hash,
+            created_at=e2.created_at,
+        )
+        conn.execute(
+            "UPDATE audit_journal SET event_type = 'forged', payload_json = '{\"count\":999}', "
+            "entry_hash = ? WHERE scope_key = 'scope-hmac' AND seq = 2",
+            (forged_hash,),
+        )
+        forged = verify_chain(
+            conn,
+            "scope-hmac",
+            hmac_key=secret_key,
+            verify_triggers=False,
+        )
+        assert forged.valid is False
+        assert forged.broken_seq == 2
+        assert forged.error is not None and "entry_hash mismatch" in forged.error

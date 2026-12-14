@@ -25,9 +25,10 @@ from collections import defaultdict
 from collections.abc import Sequence
 from datetime import datetime
 
-from mnemocore.agent_memory import MemoryRecord, MemoryStatus
+from mnemocore.agent_memory import MemoryRecord
 
 from .associative import RelationEdge
+from .eligibility import is_retrievable
 from .fts_index import DEFAULT_STOPWORDS, _tokenize
 from .retrieval import BinaryHDV
 from .vector_cache import ScopedHDVCache
@@ -153,14 +154,30 @@ _FILE_PATH_RE = re.compile(
 _CAMEL_CASE_RE = re.compile(
     r"\b(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[a-z][A-Za-z0-9]*)\b"
 )
-_SNAKE_CASE_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+\b")
-_KEBAB_CASE_RE = re.compile(r"\b[A-Za-z][A-Za-z0-9]*(?:-[A-Za-z0-9]+)+\b")
+_SNAKE_CASE_RE = re.compile(r"\b[^\W\d_][\w]*(?:_[^\W_]+)+\b", re.UNICODE)
+_KEBAB_CASE_RE = re.compile(r"\b[^\W\d_][\w]*(?:-[^\W_]+)+\b", re.UNICODE)
 _ACRONYM_RE = re.compile(r"\b[A-Z][A-Z0-9]{1,7}\b")
-_PROPER_SPAN_RE = re.compile(r"\b[A-Z][a-z]{2,}(?:\s+[A-Z][a-z]{2,})*\b")
+_WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_CJK_SPAN_RE = re.compile(
+    r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]{2,16}"
+)
 _SENTENCE_BOUNDARY_RE = re.compile(r"(?:^|[.!?\n:]\s*)$")
 _URL_RE = re.compile(r"https?://\S+")
 
 _FOLLOWS_CONFIDENCE = 0.85
+_MAX_EFFECTIVE_ENTITY_DF = 500
+
+
+def _is_title_word(word: str) -> bool:
+    return len(word) >= 2 and word[0].isupper() and any(ch.islower() for ch in word[1:])
+
+
+def _is_unicode_acronym(word: str) -> bool:
+    return (
+        2 <= len(word) <= 8
+        and any(ch.isupper() for ch in word)
+        and all(ch.isupper() or ch.isdigit() for ch in word)
+    )
 
 
 def _clean_entity(raw: str) -> str:
@@ -232,21 +249,56 @@ def extract_entities(text: str) -> tuple[str, ...]:
         if _is_valid_entity(cand):
             entities.add(cand)
 
-    # 7. Uppercase acronyms / alphanumeric codes (e.g. FTS5, WAL, MCP, GDPR)
+    # 7. Uppercase acronyms / alphanumeric codes (ASCII + Unicode, e.g. FTS5, WAL, МЦП)
+    word_matches = list(_WORD_RE.finditer(scrubbed))
     for match in _ACRONYM_RE.finditer(scrubbed):
         cand = match.group(0).casefold()
         if (
             len(cand) >= 2
             and cand not in _ACRONYM_STOPWORDS
             and cand not in _ENTITY_STOPWORDS
+            and not cand.isdigit()
         ):
-            if not cand.isdigit():
+            entities.add(cand)
+    for match in word_matches:
+        word = match.group(0)
+        if _is_unicode_acronym(word):
+            cand = word.casefold()
+            if (
+                cand not in _ACRONYM_STOPWORDS
+                and cand not in _ENTITY_STOPWORDS
+                and not cand.isdigit()
+            ):
                 entities.add(cand)
 
-    # 8. Proper Noun spans (multi-word spans, or mid-sentence capitalized names)
-    for match in _PROPER_SPAN_RE.finditer(scrubbed):
-        raw_span = match.group(0)
-        words = raw_span.split()
+    # 8. Proper Noun spans (ASCII + Unicode scripts: Swedish ÅÄÖ, Cyrillic, etc.)
+    idx = 0
+    while idx < len(word_matches):
+        first = word_matches[idx]
+        if not _is_title_word(first.group(0)):
+            idx += 1
+            continue
+        span_matches = [first]
+        end_pos = first.end()
+        nxt = idx + 1
+        while nxt < len(word_matches):
+            cand_m = word_matches[nxt]
+            gap = scrubbed[end_pos : cand_m.start()]
+            if (
+                gap
+                and gap.isspace()
+                and "\n" not in gap
+                and _is_title_word(cand_m.group(0))
+            ):
+                span_matches.append(cand_m)
+                end_pos = cand_m.end()
+                nxt += 1
+            else:
+                break
+        idx = nxt
+
+        words = [m.group(0) for m in span_matches]
+        span_start = span_matches[0].start()
         # Trim leading stopwords from multi-word capitalized phrases (e.g., "The Project Atlas").
         while words and words[0].casefold() in _ENTITY_STOPWORDS:
             words.pop(0)
@@ -257,11 +309,17 @@ def extract_entities(text: str) -> tuple[str, ...]:
             if _is_valid_entity(cand):
                 entities.add(cand)
         else:
-            prefix = scrubbed[: match.start()]
+            prefix = scrubbed[:span_start]
             at_sentence_start = bool(_SENTENCE_BOUNDARY_RE.search(prefix))
             cand = words[0].casefold()
             if not at_sentence_start and len(cand) >= 3 and _is_valid_entity(cand):
                 entities.add(cand)
+
+    # 9. CJK / Hangul / Kana compound entity runs (scripts without letter case)
+    for match in _CJK_SPAN_RE.finditer(scrubbed):
+        cand = match.group(0)
+        if _is_valid_entity(cand):
+            entities.add(cand)
 
     return tuple(sorted(entities))
 
@@ -296,6 +354,7 @@ def _validate_infer_params(
     max_edges_per_node: int,
     min_shared_entities: int,
     max_entity_df: int,
+    max_entity_df_ratio: float,
     max_hdv_candidates: int,
 ) -> None:
     for name, value in (
@@ -311,6 +370,13 @@ def _validate_infer_params(
             raise ValueError(f"{name} must be a finite number in (0.0, 1.0]")
     if duplicate_ceiling <= synonymy_threshold:
         raise ValueError("duplicate_ceiling must be greater than synonymy_threshold")
+    if (
+        not isinstance(max_entity_df_ratio, (int, float))
+        or isinstance(max_entity_df_ratio, bool)
+        or not math.isfinite(max_entity_df_ratio)
+        or not 0.0 <= max_entity_df_ratio <= 1.0
+    ):
+        raise ValueError("max_entity_df_ratio must be a finite number in [0.0, 1.0]")
     for name, int_val in (
         ("max_edges_per_node", max_edges_per_node),
         ("min_shared_entities", min_shared_entities),
@@ -330,13 +396,15 @@ def infer_associative_edges(
     max_edges_per_node: int = 8,
     min_shared_entities: int = 1,
     max_entity_df: int = 50,
+    max_entity_df_ratio: float = 0.15,
     max_hdv_candidates: int = 256,
 ) -> tuple[RelationEdge, ...]:
     """Infer bounded, exact-scope associative :class:`RelationEdge` links.
 
     Emits:
     - ``co_entity`` edges weighted by per-scope entity IDF overlap (skipping
-      high-frequency hub entities with document frequency ``> max_entity_df``).
+      high-frequency hub entities above
+      ``min(500, max(max_entity_df, int(n_docs * max_entity_df_ratio)))``).
     - ``follows`` edges linking chronological records within the same
       ``session_id`` (from ``record.metadata["session_id"]`` or
       ``record.scope.session_id``).
@@ -345,8 +413,8 @@ def infer_associative_edges(
       candidate sets capped at ``max_hdv_candidates`` per node when a scope
       exceeds ``max_hdv_candidates`` records.
 
-    Records in different scopes are never linked, forgotten/contradicted
-    records are skipped, and outgoing edges per source node are capped at
+    Only active and historical superseded records within the same scope
+    can be linked. Outgoing edges per source node are capped at
     ``max_edges_per_node`` by descending confidence.
     """
     _validate_infer_params(
@@ -355,6 +423,7 @@ def infer_associative_edges(
         max_edges_per_node=max_edges_per_node,
         min_shared_entities=min_shared_entities,
         max_entity_df=max_entity_df,
+        max_entity_df_ratio=max_entity_df_ratio,
         max_hdv_candidates=max_hdv_candidates,
     )
 
@@ -362,7 +431,7 @@ def infer_associative_edges(
     by_scope: dict[str, list[MemoryRecord]] = defaultdict(list)
     seen_ids_per_scope: dict[str, set[str]] = defaultdict(set)
     for record in records:
-        if record.status in (MemoryStatus.FORGOTTEN, MemoryStatus.CONTRADICTED):
+        if not is_retrievable(record, historical=True):
             continue
         skey = record.scope.scope_key
         if record.id in seen_ids_per_scope[skey]:
@@ -407,9 +476,14 @@ def infer_associative_edges(
             rid: sum(idf[e] for e in ents) for rid, ents in rec_entities.items()
         }
 
+        effective_max_df = min(
+            _MAX_EFFECTIVE_ENTITY_DF,
+            max(max_entity_df, int(n_docs * max_entity_df_ratio)),
+        )
+
         pair_shared: dict[tuple[str, str], set[str]] = defaultdict(set)
         for ent, doc_ids in entity_to_ids.items():
-            if len(doc_ids) < 2 or len(doc_ids) > max_entity_df:
+            if len(doc_ids) < 2 or len(doc_ids) > effective_max_df:
                 continue
             for idx_i in range(len(doc_ids)):
                 left_id = doc_ids[idx_i]
@@ -532,7 +606,7 @@ def infer_associative_edges(
                 peer_overlap: dict[int, int] = defaultdict(int)
                 for pref in doc_prefixes[idx_i]:
                     posting = prefix_postings[pref]
-                    if len(posting) < 2 or len(posting) > max_entity_df:
+                    if len(posting) < 2 or len(posting) > effective_max_df:
                         continue
                     for idx_j in posting:
                         if idx_j > idx_i:

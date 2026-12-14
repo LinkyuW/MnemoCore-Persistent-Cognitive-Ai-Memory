@@ -2,14 +2,16 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import os
 import sqlite3
+import time
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import Iterator, Sequence
+from typing import BinaryIO, Iterator, Sequence
 from uuid import uuid4
 
 from .errors import (
@@ -60,6 +62,44 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+_LOCK_MAX_RETRIES = 6
+_LOCK_BASE_BACKOFF_SECONDS = 0.02
+_LOCK_MAX_BACKOFF_SECONDS = 0.5
+
+
+def _acquire_windows_lock(handle: BinaryIO) -> None:
+    """Acquire an exclusive Windows byte-range lock with bounded EDEADLK retry."""
+    import msvcrt
+
+    for attempt in range(_LOCK_MAX_RETRIES):
+        handle.seek(0)
+        try:
+            msvcrt.locking(  # type: ignore[attr-defined]
+                handle.fileno(),
+                msvcrt.LK_LOCK,  # type: ignore[attr-defined]
+                1,
+            )
+            return
+        except OSError as error:
+            if error.errno != errno.EDEADLK or attempt + 1 >= _LOCK_MAX_RETRIES:
+                raise
+            delay = min(
+                _LOCK_MAX_BACKOFF_SECONDS,
+                _LOCK_BASE_BACKOFF_SECONDS * (2**attempt),
+            )
+            time.sleep(delay)
+
+
+def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
+    return (
+        connection.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table_name,),
+        ).fetchone()
+        is not None
+    )
+
+
 @contextmanager
 def database_operation_lock(path: Path) -> Iterator[None]:
     """Hold the cooperative cross-process lock used by SQLiteMemoryStore.
@@ -86,13 +126,7 @@ def database_operation_lock(path: Path) -> Iterator[None]:
                 handle.flush()
             handle.seek(0)
             if os.name == "nt":
-                import msvcrt
-
-                msvcrt.locking(  # type: ignore[attr-defined]
-                    handle.fileno(),
-                    msvcrt.LK_LOCK,  # type: ignore[attr-defined]
-                    1,
-                )
+                _acquire_windows_lock(handle)
             else:
                 import fcntl
 
@@ -157,11 +191,17 @@ def physically_erase(
     memory_ids: Sequence[str],
     *,
     cascade: bool = False,
+    erase_blocks: bool = False,
 ) -> ErasureReceipt:
     """Rewrite the database without selected exact-scope memory streams.
 
     The caller must hold :func:`database_operation_lock`; uncoordinated raw
     SQLite connections cannot be made safe across an atomic file replacement.
+
+    Pinned core memory blocks (``memory_blocks``) and block ownership entries
+    (``memory_block_owners``) are scope-wide directives rather than per-memory
+    records and are NOT deleted unless ``erase_blocks=True`` is passed (or
+    blocks are removed explicitly via ``delete_block()``).
     """
 
     requested = tuple(dict.fromkeys(memory_ids))
@@ -296,6 +336,24 @@ def physically_erase(
                 )
             for trigger_sql in immutable_triggers:
                 rewritten.execute(trigger_sql)
+            if erase_blocks:
+                if _table_exists(rewritten, "memory_block_owners"):
+                    rewritten.execute(
+                        "DELETE FROM memory_block_owners WHERE scope_key = ?",
+                        (scope_key,),
+                    )
+                if _table_exists(rewritten, "memory_blocks"):
+                    rewritten.execute(
+                        "DELETE FROM memory_blocks WHERE scope_key = ?",
+                        (scope_key,),
+                    )
+            if _table_exists(rewritten, "memory_fts"):
+                rewritten.execute(
+                    "INSERT INTO memory_fts(memory_fts) VALUES('rebuild')"
+                )
+                rewritten.execute(
+                    "INSERT INTO memory_fts(memory_fts) VALUES('optimize')"
+                )
             retained_row = rewritten.execute(
                 "SELECT count(*) FROM memories WHERE scope_key = ?",
                 (scope_key,),
@@ -314,6 +372,7 @@ def physically_erase(
                 commitment=None,
                 payload={
                     "cascade": bool(cascade),
+                    "erase_blocks": bool(erase_blocks),
                     "erased_count": len(erased_ids),
                     "memory_ids": list(erased_ids),
                     "retained_count": retained_count,

@@ -331,3 +331,95 @@ class TestInferAssociativeEdges:
         }
         assert ("rare-a", "rare-b") in co_pairs
         assert not any(src.startswith("doc-") for src, _ in co_pairs)
+
+    def test_max_entity_df_ratio_scales_with_corpus_and_extracts_unicode_entities(
+        self,
+    ) -> None:
+        scope = _scope()
+        # Corpus of 20 docs where `SharedCluster` appears in 3 docs (df=3).
+        # With max_entity_df=2 and max_entity_df_ratio=0.15, effective_max_df = max(2, int(20*0.15)) = 3,
+        # so SharedCluster builds edges instead of collapsing.
+        records = [
+            _rec(
+                f"bg-{i:02d}",
+                f"background entry {i} topic_{i}",
+                scope=scope,
+                valid_from=_T0,
+            )
+            for i in range(17)
+        ]
+        for idx in range(3):
+            records.append(
+                _rec(
+                    f"cluster-{idx}",
+                    f"Service notes for SharedCluster replica {idx}",
+                    scope=scope,
+                    valid_from=_T0,
+                )
+            )
+        edges = infer_associative_edges(
+            records, max_entity_df=2, max_entity_df_ratio=0.15
+        )
+        cluster_edges = [
+            e
+            for e in edges
+            if e.relation_type == "co_entity" and e.source_id.startswith("cluster-")
+        ]
+        assert len(cluster_edges) >= 2
+
+        # Unicode entity extraction: Swedish (ÅÄÖåäö), Cyrillic, and CJK.
+        se_a = _rec(
+            "se-a",
+            "Vi driftsätter Projekt Öresund i Göteborg med årlig_rapport.",
+            scope=scope,
+            valid_from=_T0,
+        )
+        se_b = _rec(
+            "se-b",
+            "Teamet i Göteborg granskar årlig_rapport inför lansering.",
+            scope=scope,
+            valid_from=_T0,
+        )
+        ru_a = _rec(
+            "ru-a",
+            "Новый релиз Проект Альфа развернут в Москва.",
+            scope=scope,
+            valid_from=_T0,
+        )
+        ru_b = _rec(
+            "ru-b",
+            "Команда в Москва мониторит Проект Альфа.",
+            scope=scope,
+            valid_from=_T0,
+        )
+        cjk_a = _rec(
+            "cjk-a",
+            "東京データベース の設定を更新しました。",
+            scope=scope,
+            valid_from=_T0,
+        )
+        cjk_b = _rec(
+            "cjk-b",
+            "東京データベース のバックアップ確認済み。",
+            scope=scope,
+            valid_from=_T0,
+        )
+
+        assert "göteborg" in extract_entities(se_a.content)
+        assert "årlig_rapport" in extract_entities(se_a.content)
+        assert "проект альфа" in extract_entities(ru_a.content)
+        assert "москва" in extract_entities(ru_a.content)
+        assert "東京データベース" in extract_entities(cjk_a.content)
+
+        uni_edges = infer_associative_edges([se_a, se_b, ru_a, ru_b, cjk_a, cjk_b])
+        uni_pairs = {
+            (e.source_id, e.target_id)
+            for e in uni_edges
+            if e.relation_type == "co_entity"
+        }
+        assert ("se-a", "se-b") in uni_pairs
+        assert ("ru-a", "ru-b") in uni_pairs
+        assert ("cjk-a", "cjk-b") in uni_pairs
+
+        with pytest.raises(ValueError, match="max_entity_df_ratio"):
+            infer_associative_edges([], max_entity_df_ratio=1.5)

@@ -14,7 +14,13 @@ from uuid import uuid4
 from .blocks import MemoryBlock
 from .context import CONTEXT_LEVELS, compile_context_pack
 from .erasure import ErasureReceipt
-from .errors import AgentMemoryError, ClosedStoreError, StorageError
+from .errors import (
+    AgentMemoryError,
+    ClosedStoreError,
+    MemoryNotFoundError,
+    StorageError,
+    ValidationError,
+)
 from .hashchain import ChainVerificationResult
 from .manifest import StoreManifest
 from .models import (
@@ -26,6 +32,12 @@ from .models import (
     MemoryScope,
     MemoryStatus,
     RecallResult,
+)
+from .provenance import (
+    DownstreamBlastRadius,
+    SourceTrust,
+    compute_blast_radius,
+    derive_provenance,
 )
 from .sqlite_store import SQLiteMemoryStore, _with_conn
 from .store import MemoryStore, MemoryWrite
@@ -211,13 +223,27 @@ class AgentMemory:
         memory_id: str,
         *,
         include_forgotten: bool = False,
+        include_quarantined: bool = False,
     ) -> MemoryRecord:
         self._ensure_open()
-        return await self._store.get(
+        params = inspect.signature(self._store.get).parameters
+        if "include_quarantined" in params:
+            return await self._store.get(
+                self._scope,
+                memory_id,
+                include_forgotten=include_forgotten,
+                include_quarantined=include_quarantined,
+            )
+        record = await self._store.get(
             self._scope,
             memory_id,
             include_forgotten=include_forgotten,
         )
+        if not include_quarantined and record.status is MemoryStatus.QUARANTINED:
+            raise MemoryNotFoundError(
+                f"Memory {memory_id!r} was not found in this scope"
+            )
+        return record
 
     async def compile_context(
         self,
@@ -273,6 +299,113 @@ class AgentMemory:
         self._ensure_open()
         return await self._store.forget(self._scope, memory_id, reason=reason)
 
+    async def quarantine(
+        self,
+        memory_id: str,
+        *,
+        reason: str,
+    ) -> MemoryRecord:
+        """Quarantine an active memory so it cannot be retrieved or used as a source."""
+        operation = self._require_store_method("quarantine", "memory quarantine")
+        result: MemoryRecord = await operation(self._scope, memory_id, reason=reason)
+        return result
+
+    async def restore(
+        self,
+        memory_id: str,
+        *,
+        reason: Optional[str] = None,
+    ) -> MemoryRecord:
+        """Restore a quarantined memory back to active status."""
+        operation = self._require_store_method("restore", "memory restoration")
+        result: MemoryRecord = await operation(self._scope, memory_id, reason=reason)
+        return result
+
+    async def remember_derived(
+        self,
+        content: str,
+        *,
+        source_memory_ids: Sequence[str],
+        kind: MemoryKind = MemoryKind.SUMMARY,
+        requested_trust: SourceTrust = SourceTrust.DERIVED_SUMMARY,
+        origin: str | None = None,
+        caveats: Sequence[str] = (),
+        metadata: Optional[Mapping[str, Any]] = None,
+        confidence: float = 1.0,
+        idempotency_key: Optional[str] = None,
+    ) -> MemoryRecord:
+        """Persist a derived memory with monotonic provenance and source caveats."""
+        self._ensure_open()
+        operation = getattr(self._store, "remember_derived", None)
+        if callable(operation):
+            result: MemoryRecord = await operation(
+                self._scope,
+                content,
+                source_memory_ids=source_memory_ids,
+                kind=kind,
+                requested_trust=requested_trust,
+                origin=origin,
+                caveats=caveats,
+                metadata=metadata,
+                confidence=confidence,
+                idempotency_key=idempotency_key,
+            )
+            return result
+
+        if isinstance(source_memory_ids, (str, bytes)) or not isinstance(
+            source_memory_ids, Sequence
+        ):
+            raise ValidationError("source_memory_ids must be a sequence of memory IDs")
+        unique_sources = tuple(dict.fromkeys(source_memory_ids))
+        if not unique_sources or any(
+            not isinstance(sid, str) or not sid.strip() for sid in unique_sources
+        ):
+            raise ValidationError(
+                "source_memory_ids must be a non-empty sequence of non-blank strings"
+            )
+        sources: builtins.list[MemoryRecord] = []
+        for source_id in unique_sources:
+            src = await self.get(source_id)
+            if src.status is not MemoryStatus.ACTIVE:
+                raise ValidationError(
+                    f"Derived source {source_id!r} must be active, found {src.status.value!r}"
+                )
+            sources.append(src)
+        prov = derive_provenance(
+            sources,
+            requested_trust=requested_trust,
+            origin=origin,
+            extra_caveats=caveats,
+        )
+        merged_meta: dict[str, Any] = dict(metadata) if metadata is not None else {}
+        merged_meta["provenance"] = prov.to_dict()
+        return await self.remember(
+            content,
+            kind=kind,
+            metadata=merged_meta,
+            confidence=confidence,
+            idempotency_key=idempotency_key,
+        )
+
+    async def trace_downstream(self, memory_id: str) -> DownstreamBlastRadius:
+        """Trace all memories in this scope transitively derived from ``memory_id``."""
+        self._ensure_open()
+        operation = getattr(self._store, "trace_downstream", None)
+        if callable(operation):
+            result: DownstreamBlastRadius = await operation(self._scope, memory_id)
+            return result
+
+        all_records: builtins.list[MemoryRecord] = []
+        for status in MemoryStatus:
+            offset = 0
+            while True:
+                batch = await self.list(status=status, limit=1000, offset=offset)
+                all_records.extend(batch)
+                if len(batch) < 1000:
+                    break
+                offset += len(batch)
+        return compute_blast_radius(memory_id, all_records)
+
     async def rebuild(self) -> int:
         """Repair this exact scope's projections from its immutable ledger."""
         self._ensure_open()
@@ -301,15 +434,30 @@ class AgentMemory:
         description: str = "",
         char_limit: int = 4000,
         read_only: bool = False,
+        owner_agent_id: str | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         operation = self._require_store_method("upsert_block", "pinned memory blocks")
+        kwargs: dict[str, Any] = {
+            "description": description,
+            "char_limit": char_limit,
+            "read_only": read_only,
+        }
+        if (
+            owner_agent_id is not None
+            or "owner_agent_id" in inspect.signature(operation).parameters
+        ):
+            kwargs["owner_agent_id"] = owner_agent_id
+        if (
+            caller_agent_id is not None
+            or "caller_agent_id" in inspect.signature(operation).parameters
+        ):
+            kwargs["caller_agent_id"] = caller_agent_id
         result: MemoryBlock = await operation(
             self._scope,
             label,
             value,
-            description=description,
-            char_limit=char_limit,
-            read_only=read_only,
+            **kwargs,
         )
         return result
 
@@ -330,14 +478,23 @@ class AgentMemory:
         *,
         separator: str = "\n",
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         operation = self._require_store_method("append_block", "pinned memory blocks")
+        kwargs: dict[str, Any] = {
+            "separator": separator,
+            "expected_version": expected_version,
+        }
+        if (
+            caller_agent_id is not None
+            or "caller_agent_id" in inspect.signature(operation).parameters
+        ):
+            kwargs["caller_agent_id"] = caller_agent_id
         result: MemoryBlock = await operation(
             self._scope,
             label,
             text,
-            separator=separator,
-            expected_version=expected_version,
+            **kwargs,
         )
         return result
 
@@ -348,20 +505,40 @@ class AgentMemory:
         new_text: str,
         *,
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         operation = self._require_store_method("replace_block", "pinned memory blocks")
+        kwargs: dict[str, Any] = {"expected_version": expected_version}
+        if (
+            caller_agent_id is not None
+            or "caller_agent_id" in inspect.signature(operation).parameters
+        ):
+            kwargs["caller_agent_id"] = caller_agent_id
         result: MemoryBlock = await operation(
             self._scope,
             label,
             old_text,
             new_text,
-            expected_version=expected_version,
+            **kwargs,
         )
         return result
 
-    async def delete_block(self, label: str) -> bool:
+    async def delete_block(
+        self,
+        label: str,
+        *,
+        caller_agent_id: str | None = None,
+    ) -> bool:
         operation = self._require_store_method("delete_block", "pinned memory blocks")
-        result: bool = await operation(self._scope, label)
+        if (
+            caller_agent_id is not None
+            or "caller_agent_id" in inspect.signature(operation).parameters
+        ):
+            result: bool = await operation(
+                self._scope, label, caller_agent_id=caller_agent_id
+            )
+            return result
+        result = await operation(self._scope, label)
         return result
 
     async def verify_chain(self) -> ChainVerificationResult:
@@ -721,11 +898,13 @@ class SyncAgentMemory:
         memory_id: str,
         *,
         include_forgotten: bool = False,
+        include_quarantined: bool = False,
     ) -> MemoryRecord:
         return self._run(
             lambda: self._client.get(
                 memory_id,
                 include_forgotten=include_forgotten,
+                include_quarantined=include_quarantined,
             )
         )
 
@@ -769,6 +948,52 @@ class SyncAgentMemory:
     ) -> MemoryRecord:
         return self._run(lambda: self._client.forget(memory_id, reason=reason))
 
+    def quarantine(
+        self,
+        memory_id: str,
+        *,
+        reason: str,
+    ) -> MemoryRecord:
+        return self._run(lambda: self._client.quarantine(memory_id, reason=reason))
+
+    def restore(
+        self,
+        memory_id: str,
+        *,
+        reason: Optional[str] = None,
+    ) -> MemoryRecord:
+        return self._run(lambda: self._client.restore(memory_id, reason=reason))
+
+    def remember_derived(
+        self,
+        content: str,
+        *,
+        source_memory_ids: Sequence[str],
+        kind: MemoryKind = MemoryKind.SUMMARY,
+        requested_trust: SourceTrust = SourceTrust.DERIVED_SUMMARY,
+        origin: str | None = None,
+        caveats: Sequence[str] = (),
+        metadata: Optional[Mapping[str, Any]] = None,
+        confidence: float = 1.0,
+        idempotency_key: Optional[str] = None,
+    ) -> MemoryRecord:
+        return self._run(
+            lambda: self._client.remember_derived(
+                content,
+                source_memory_ids=source_memory_ids,
+                kind=kind,
+                requested_trust=requested_trust,
+                origin=origin,
+                caveats=caveats,
+                metadata=metadata,
+                confidence=confidence,
+                idempotency_key=idempotency_key,
+            )
+        )
+
+    def trace_downstream(self, memory_id: str) -> DownstreamBlastRadius:
+        return self._run(lambda: self._client.trace_downstream(memory_id))
+
     def rebuild(self) -> int:
         return self._run(self._client.rebuild)
 
@@ -789,6 +1014,8 @@ class SyncAgentMemory:
         description: str = "",
         char_limit: int = 4000,
         read_only: bool = False,
+        owner_agent_id: str | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         return self._run(
             lambda: self._client.upsert_block(
@@ -797,6 +1024,8 @@ class SyncAgentMemory:
                 description=description,
                 char_limit=char_limit,
                 read_only=read_only,
+                owner_agent_id=owner_agent_id,
+                caller_agent_id=caller_agent_id,
             )
         )
 
@@ -813,6 +1042,7 @@ class SyncAgentMemory:
         *,
         separator: str = "\n",
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         return self._run(
             lambda: self._client.append_block(
@@ -820,6 +1050,7 @@ class SyncAgentMemory:
                 text,
                 separator=separator,
                 expected_version=expected_version,
+                caller_agent_id=caller_agent_id,
             )
         )
 
@@ -830,6 +1061,7 @@ class SyncAgentMemory:
         new_text: str,
         *,
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         return self._run(
             lambda: self._client.replace_block(
@@ -837,11 +1069,19 @@ class SyncAgentMemory:
                 old_text,
                 new_text,
                 expected_version=expected_version,
+                caller_agent_id=caller_agent_id,
             )
         )
 
-    def delete_block(self, label: str) -> bool:
-        return self._run(lambda: self._client.delete_block(label))
+    def delete_block(
+        self,
+        label: str,
+        *,
+        caller_agent_id: str | None = None,
+    ) -> bool:
+        return self._run(
+            lambda: self._client.delete_block(label, caller_agent_id=caller_agent_id)
+        )
 
     def verify_chain(self) -> ChainVerificationResult:
         return self._run(self._client.verify_chain)
@@ -1049,12 +1289,26 @@ class MemorySession:
         memory_id: str,
         *,
         include_forgotten: bool = False,
+        include_quarantined: bool = False,
     ) -> MemoryRecord:
-        return await self._store.get(
+        params = inspect.signature(self._store.get).parameters
+        if "include_quarantined" in params:
+            return await self._store.get(
+                self._scope,
+                memory_id,
+                include_forgotten=include_forgotten,
+                include_quarantined=include_quarantined,
+            )
+        record = await self._store.get(
             self._scope,
             memory_id,
             include_forgotten=include_forgotten,
         )
+        if not include_quarantined and record.status is MemoryStatus.QUARANTINED:
+            raise MemoryNotFoundError(
+                f"Memory {memory_id!r} was not found in this scope"
+            )
+        return record
 
     async def compile_context(
         self,
@@ -1242,11 +1496,13 @@ class SyncMemorySession:
         memory_id: str,
         *,
         include_forgotten: bool = False,
+        include_quarantined: bool = False,
     ) -> MemoryRecord:
         return self._run(
             lambda: self._session.get(
                 memory_id,
                 include_forgotten=include_forgotten,
+                include_quarantined=include_quarantined,
             )
         )
 

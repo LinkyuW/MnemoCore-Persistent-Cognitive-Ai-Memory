@@ -267,7 +267,9 @@ def parse_temporal_query(
                 start_dt, end_dt = end_dt, start_dt
                 start_has_time, end_has_time = end_has_time, start_has_time
             if end_has_time:
-                end_excl = end_dt
+                end_excl = (
+                    end_dt + timedelta(microseconds=1) if end_dt == start_dt else end_dt
+                )
                 valid_at = end_dt
             else:
                 end_excl = end_dt + timedelta(days=1)
@@ -487,29 +489,36 @@ def parse_temporal_query(
         accepted.append(cand)
 
     # Combine compatible bounds from multiple non-overlapping phrases (e.g.
-    # "since 2026-01-01 before 2026-06-01"), keeping the primary match as anchor.
+    # "since 2026-01-01 before 2026-06-01"), anchoring on the highest-priority,
+    # highest-confidence match (breaking ties left-to-right in the query).
+    # When additional phrases are disjoint (intersection would be empty), keep
+    # the primary valid window intact so window_start < window_end always holds.
+    accepted.sort(key=lambda item: (-item[0], -item[1], item[2][0]))
     primary = accepted[0]
     _prio, conf, _span, _phrase, valid_at, win_start, win_end = primary
     for extra in accepted[1:]:
         _ep, _ec, _es, _ephrase, e_valid, e_start, e_end = extra
-        if win_start is None and e_start is not None:
-            win_start = e_start
-        elif win_start is not None and e_start is not None:
-            cand_start = max(win_start, e_start)
-            if win_end is None or cand_start <= win_end:
-                win_start = cand_start
-        if win_end is None and e_end is not None:
-            win_end = e_end
-            if valid_at == ref and e_valid is not None:
-                valid_at = e_valid
-        elif win_end is not None and e_end is not None:
-            cand_end = min(win_end, e_end)
-            if win_start is None or win_start <= cand_end:
-                win_end = cand_end
-
-    if win_start is not None and win_end is not None and win_start > win_end:
-        win_start, win_end = win_end, win_start
-        valid_at = win_end
+        cand_start = (
+            e_start
+            if win_start is None
+            else (max(win_start, e_start) if e_start is not None else win_start)
+        )
+        cand_end = (
+            e_end
+            if win_end is None
+            else (min(win_end, e_end) if e_end is not None else win_end)
+        )
+        if cand_start is not None and cand_end is not None and cand_start >= cand_end:
+            # Disjoint phrase: skip narrowing so we never return an empty range.
+            continue
+        if (
+            win_end is None
+            and e_end is not None
+            and valid_at == ref
+            and e_valid is not None
+        ):
+            valid_at = e_valid
+        win_start, win_end = cand_start, cand_end
 
     accepted_by_pos = sorted(accepted, key=lambda item: item[2][0])
     spans = [item[2] for item in accepted_by_pos]

@@ -10,12 +10,14 @@ from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from types import MappingProxyType
 from typing import Literal
 
-from mnemocore.agent_memory import MemoryRecord
+from mnemocore.agent_memory import MemoryKind, MemoryRecord
 from mnemocore.agent_memory.models import utc_now
 
 from .contracts import ExactScopeError, HybridRecallResult, RetrievalRequest
+from .eligibility import is_retrievable
 from .fts_index import DEFAULT_STOPWORDS, ScopedFTSIndex, _tokenize
 from .vector_cache import ScopedHDVCache
 
@@ -140,7 +142,7 @@ class DeterministicHybridRetriever:
         query_hdv = BinaryHDV.encode(request.query)
         candidates: dict[str, HybridRecallResult] = {}
         for memory in records:
-            if memory.scope != request.scope:
+            if memory.scope != request.scope or not is_retrievable(memory):
                 continue
             lexical_score = lexical_similarity(request.query, memory.content)
             record_hdv = (
@@ -348,20 +350,68 @@ _STRATEGY_BOOST_DIVISORS: dict[str, float] = {
 _VALID_STRATEGY_ARMS = frozenset({"lexical", "hdv", "ppr"})
 
 
+DEFAULT_KIND_HALF_LIVES_DAYS: Mapping[str, float | None] = MappingProxyType(
+    {
+        MemoryKind.OBSERVATION.value: 14.0,
+        MemoryKind.EPISODE.value: 21.0,
+        MemoryKind.SUMMARY.value: 45.0,
+        MemoryKind.FACT.value: 90.0,
+        MemoryKind.DECISION.value: 90.0,
+        MemoryKind.PROCEDURE.value: 180.0,
+        MemoryKind.PREFERENCE.value: None,
+    }
+)
+
+
+def _normalize_kind_half_lives(
+    mapping: Mapping[str, float | None],
+) -> Mapping[str, float | None]:
+    if not isinstance(mapping, Mapping):
+        raise ValueError("kind_half_lives_days must be a mapping or None")
+    normalized: dict[str, float | None] = {}
+    for raw_key, raw_value in mapping.items():
+        try:
+            kind_key = (
+                raw_key.value
+                if isinstance(raw_key, MemoryKind)
+                else MemoryKind(str(raw_key)).value
+            )
+        except ValueError as exc:
+            raise ValueError(
+                f"unknown memory kind {raw_key!r} in kind_half_lives_days"
+            ) from exc
+        if raw_value is None:
+            normalized[kind_key] = None
+        else:
+            if (
+                isinstance(raw_value, bool)
+                or not isinstance(raw_value, (int, float))
+                or not math.isfinite(raw_value)
+                or raw_value <= 0.0
+            ):
+                raise ValueError(
+                    f"half-life for kind {kind_key!r} must be a positive finite number or None"
+                )
+            normalized[kind_key] = float(raw_value)
+    return MappingProxyType(normalized)
+
+
 @dataclass(frozen=True, slots=True)
 class DecayConfig:
     """Opt-in soft recency and access-aware decay configuration.
 
     Disabled by default so retrieval remains time-invariant unless explicitly
-    enabled. When enabled, scores decay smoothly with ``half_life_days`` down
-    to ``floor`` (default ``0.3``) so older facts sink behind fresh ones
-    without ever disappearing when nothing newer matches.
+    enabled. When enabled, scores decay smoothly with ``half_life_days`` (or a
+    per-kind half-life from ``kind_half_lives_days``) down to ``floor``
+    (default ``0.3``) so older facts sink behind fresh ones without ever
+    disappearing when nothing newer matches.
     """
 
     enabled: bool = False
     half_life_days: float = 30.0
     floor: float = 0.3
     access_boost: float = 0.1
+    kind_half_lives_days: Mapping[str, float | None] | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.enabled, bool):
@@ -387,16 +437,47 @@ class DecayConfig:
             or self.access_boost < 0.0
         ):
             raise ValueError("access_boost must be a non-negative finite number")
+        if self.kind_half_lives_days is not None:
+            object.__setattr__(
+                self,
+                "kind_half_lives_days",
+                _normalize_kind_half_lives(self.kind_half_lives_days),
+            )
+
+    @classmethod
+    def kind_aware(
+        cls,
+        *,
+        enabled: bool = True,
+        half_life_days: float = 30.0,
+        min_factor: float = 0.3,
+        access_boost_per_hit: float = 0.05,
+        kind_half_lives_days: Mapping[str, float | None] | None = None,
+    ) -> DecayConfig:
+        """Build a decay config pre-populated with :data:`DEFAULT_KIND_HALF_LIVES_DAYS`."""
+        merged: dict[str, float | None] = dict(DEFAULT_KIND_HALF_LIVES_DAYS)
+        if kind_half_lives_days is not None:
+            merged.update(_normalize_kind_half_lives(kind_half_lives_days))
+        return cls(
+            enabled=enabled,
+            half_life_days=half_life_days,
+            floor=min_factor,
+            access_boost=access_boost_per_hit,
+            kind_half_lives_days=merged,
+        )
 
 
 def compute_decay_factor(
     age_days: float,
     access_count: int = 0,
     config: DecayConfig | None = None,
+    *,
+    kind: MemoryKind | str | None = None,
 ) -> float:
     """Compute a soft recency/access multiplier in ``[config.floor, 1.0]``.
 
-    Returns ``1.0`` when ``config`` is ``None`` or ``config.enabled`` is ``False``.
+    Returns ``1.0`` when ``config`` is ``None``, ``config.enabled`` is ``False``,
+    or ``kind`` maps to ``None`` in ``config.kind_half_lives_days``.
     """
     if config is None or not config.enabled:
         return 1.0
@@ -412,8 +493,20 @@ def compute_decay_factor(
         or access_count < 0
     ):
         raise ValueError("access_count must be a non-negative integer")
+
+    effective_half_life = config.half_life_days
+    if config.kind_half_lives_days is not None and kind is not None:
+        kind_key = (
+            kind.value if isinstance(kind, MemoryKind) else str(kind).strip().lower()
+        )
+        if kind_key in config.kind_half_lives_days:
+            mapped = config.kind_half_lives_days[kind_key]
+            if mapped is None:
+                return 1.0
+            effective_half_life = mapped
+
     clamped_age = max(0.0, float(age_days))
-    base = math.pow(0.5, clamped_age / config.half_life_days)
+    base = math.pow(0.5, clamped_age / effective_half_life)
     boosted = base * (1.0 + config.access_boost * math.log1p(access_count))
     return max(config.floor, min(1.0, boosted))
 
@@ -551,16 +644,13 @@ class HybridRetriever:
         decay_active = decay is not None and decay.enabled
         ref_time = _normalize_reference_time(reference_time) if decay_active else None
 
-        if hidden_memory_ids:
-            scoped_records = [
-                memory
-                for memory in records
-                if memory.scope == request.scope and memory.id not in hidden_memory_ids
-            ]
-        else:
-            scoped_records = [
-                memory for memory in records if memory.scope == request.scope
-            ]
+        scoped_records = [
+            memory
+            for memory in records
+            if memory.scope == request.scope
+            and is_retrievable(memory)
+            and (not hidden_memory_ids or memory.id not in hidden_memory_ids)
+        ]
         if not scoped_records:
             decision = evaluate_abstention((), self._abstention)
             backend_name = (
@@ -721,7 +811,9 @@ class HybridRetriever:
                     0.0, (ref_time - memory.updated_at).total_seconds() / 86400.0
                 )
                 acc_count = _extract_access_count(memory, access_counts)
-                fused *= compute_decay_factor(age_days, acc_count, decay)
+                fused *= compute_decay_factor(
+                    age_days, acc_count, decay, kind=memory.kind
+                )
 
             fused = max(0.0, min(1.0, fused))
             evidence_results.append(

@@ -896,6 +896,18 @@ def _validate_tables(
             )
 
 
+_OPTIONAL_TABLES_V3 = {"memory_block_owners"}
+_OPTIONAL_INDEXES_V3 = {"sqlite_autoindex_memory_block_owners_1"}
+_OPTIONAL_TABLE_INFO_V3 = {
+    "memory_block_owners": (
+        ("scope_key", "TEXT", 1, None, 1),
+        ("label", "TEXT", 1, None, 2),
+        ("owner_agent_id", "TEXT", 1, None, 0),
+        ("updated_at", "TEXT", 1, None, 0),
+    ),
+}
+
+
 def _validate_owned_objects(
     connection: sqlite3.Connection,
     version: int,
@@ -935,9 +947,16 @@ def _validate_owned_objects(
         actual[object_type].add(name)
 
     for object_type, expected_names in expected.items():
-        allowed_optional = (
-            _ALLOWED_SQLITE_INTERNAL_TABLES if object_type == "table" else set()
-        )
+        if object_type == "table":
+            allowed_optional = (
+                _ALLOWED_SQLITE_INTERNAL_TABLES | _OPTIONAL_TABLES_V3
+                if version == 3
+                else _ALLOWED_SQLITE_INTERNAL_TABLES
+            )
+        elif object_type == "index" and version == 3:
+            allowed_optional = _OPTIONAL_INDEXES_V3
+        else:
+            allowed_optional = set()
         unexpected = sorted(actual[object_type] - expected_names - allowed_optional)
         if unexpected:
             raise sqlite3.DatabaseError(
@@ -1069,6 +1088,14 @@ def _validate_schema(connection: sqlite3.Connection, version: int) -> None:
         _validate_triggers(
             connection, {**_IMMUTABLE_TRIGGER_SQL_V3, **_GUARD_TRIGGER_SQL_V3}
         )
+        has_block_owners = (
+            connection.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_block_owners'"
+            ).fetchone()
+            is not None
+        )
+        if has_block_owners:
+            _validate_tables(connection, _OPTIONAL_TABLE_INFO_V3)
     else:
         raise sqlite3.DatabaseError(f"unsupported schema version {version}")
     _validate_fts(connection)

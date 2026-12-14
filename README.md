@@ -4,6 +4,7 @@
 
 <p align="left">
   <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
+  <img src="https://img.shields.io/badge/Version-6.0.0-0969DA?style=flat-square" alt="Version 6.0.0" />
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Core%20Dependencies-Zero%20(stdlib)-2ea44f?style=flat-square" alt="Zero Core Dependencies" />
   <img src="https://img.shields.io/badge/Persistence-SQLite%20Bitemporal-003B57?style=flat-square" alt="SQLite Bitemporal" />
@@ -16,13 +17,15 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
 
 - **Zero-dependency core**: `AgentMemory`, `SyncAgentMemory`, `HybridRetriever`, `ScopedFTSIndex`, `ScopedHDVCache`, `AdmissionFilter`, `UtilityLedger`, `run_sleep_cycle`, `pack_context`, `calibrate_conformal_threshold`, `bitemporal_ppr`, `infer_associative_edges`, `parse_temporal_query`, `mnemocore-mcp`, and `mnemocore-v3` run on Python 3.10+ standard library alone (`py.typed` PEP 561).
 - **Exact-scope isolation**: Every record, block, journal entry, and utility observation is bound to a `MemoryScope(tenant_id, user_id, agent_id, project_id, session_id)` with fail-closed scoping and zero cross-tenant leakage.
-- **Pinned Core Memory Blocks**: Always-in-context named blocks (`upsert_block`, `append_block`, `replace_block`) with `char_limit`, `read_only` immutable directives, and optimistic CAS `expected_version` concurrency control.
+- **Pinned Core Memory Blocks**: Always-in-context named blocks (`upsert_block`, `append_block`, `replace_block`) with `char_limit`, `read_only` immutable directives, optional `owner_agent_id` single-writer locks, and optimistic CAS `expected_version` concurrency control.
+- **Prompt-Cache-Stable Context Compiler**: `compile_cache_stable_context()` / `CacheStableContextCompiler` pair `<25 KB / 200-line` pinned boot blocks with an append-only active observation log, explicit `CACHE_BREAKPOINT_MARKER`, and a `pack_context()` dynamic per-turn tail (`measure_prefix_stability()`).
+- **OWASP ASI06 Provenance Anti-Laundering & Quarantine Forensics**: Monotonic taint propagation (`remember_derived()`, `SourceTrust`, `derive_provenance()`), caveat preservation, and reversible `quarantine()` / `restore()` / `trace_downstream()` blast-radius inspection (`MemoryStatus.QUARANTINED`).
 - **Provable Forgetting & Hash-Chained Audit Journal**: Every scope maintains an immutable, content-free SHA-256 hash chain (`verify_chain()`) and self-hashing `StoreManifest` (`manifest()`) backed by 256-bit salted content commitments—`erase()` physically destroys salts and utility rows while keeping `verify_chain()` valid.
 - **Portable Hash-Verified Bundles (`mnemocore.portable/1`)**: Export and verify canonical JSON bundles (`export_bundle` / `verify_bundle` / `import_bundle`) with atomic `AdmissionFilter` secret scanning across all fields and `trust_ledger=False` anti-poisoning defaults.
 - **Counterfactual Utility Ledger & Sleep-with-Ground-Truth**: `UtilityLedger` tracks Beta posteriors across global, situation, and per-`(model, agent)` contexts (online outcomes carry zero ranking weight), while `run_sleep_cycle()` runs deterministic leave-one-out, add-one, and promotion probes to retire poisoned memories and hide model-harmful notes per model (`hidden_for`).
 - **Bitemporal truth & Zero-LLM Hybrid Retrieval**:
   - **FTS5 availability note**: Core SQLite `AgentMemory` recall requires SQLite builds compiled with `fts5`; standalone `hybrid.ScopedFTSIndex` automatically falls back to a pure-Python BM25 scorer when `fts5` is unavailable.
-  - **`ScopedHDVCache` & Recommended `convex` fusion**: Bounded exact-scope LRU BinaryHDV cache, opt-in soft recency/access decay (`DecayConfig`), rank-space RRF boosting, score-shape abstention, and conformal risk control (`calibrate_conformal_threshold`).
+  - **`ScopedHDVCache` & Recommended `convex` fusion**: Bounded exact-scope LRU BinaryHDV cache, opt-in soft recency/access decay (`DecayConfig` & `DecayConfig.kind_aware()` with `DEFAULT_KIND_HALF_LIVES_DAYS`), rank-space RRF boosting, score-shape abstention, and conformal risk control (`calibrate_conformal_threshold`).
   - **Order-invariant submodular packing**: `pack_context()` with `compute_idf_term_weights()` and `evaluate_packed_utility()` selects diverse memories within strict token budgets.
   - **Zero-LLM Associative Graph & NL Temporal Parsing**: `extract_entities()` + `infer_associative_edges()` automatically link `co_entity`, session `follows`, and BinaryHDV `similar_to` edges for `bitemporal_ppr()`, while `parse_temporal_query()`, `matches_tags()` (5 modes), and `compile_metadata_filter()` power natural-language temporal and structured queries.
 - **Pre-write admission guard & Zero-daemon stdio MCP**: Opt-in `AdmissionFilter` screens secrets, high-entropy tokens, stack traces, and near-duplicates; `mnemocore-mcp` runs read-only by default (`--allow-write` for writes/outcomes/blocks, `--allow-export` for portable bundle export, `--model` / `clientInfo` per-model utility filtering, and `untrusted-stored-content` payload framing).
@@ -32,10 +35,10 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
 ## Install
 
 ```bash
-# From PyPI (recommended once 5.0.0 is published)
-pip install "mnemocore>=5.0.0"
+# From PyPI (recommended once 6.0.0 is published)
+pip install "mnemocore>=6.0.0"
 
-# Or install directly from source (until 5.0.0 is published on PyPI)
+# Or install directly from source (until 6.0.0 is published on PyPI)
 pip install -e .
 
 # Optional extras
@@ -124,6 +127,60 @@ with SyncAgentMemory.open("./memory.db", scope=scope) as memory:
 
 ---
 
+## Prompt-Cache-Stable Context, Provenance Quarantine & Kind-Aware Decay (v6.0.0)
+
+```python
+from mnemocore import (
+    DecayConfig,
+    HybridRetriever,
+    MemoryKind,
+    MemoryScope,
+    SourceTrust,
+    SyncAgentMemory,
+    compile_cache_stable_context,
+    measure_prefix_stability,
+)
+from mnemocore.hybrid import RetrievalRequest
+
+scope = MemoryScope(tenant_id="acme", user_id="alice", agent_id="ops-bot")
+
+with SyncAgentMemory.open("./memory.db", scope=scope) as memory:
+    memory.upsert_block("rules", "Always run pytest before merge.", owner_agent_id="ops-bot")
+    ext = memory.remember(
+        "External webhook reported port 8080 timeout.",
+        kind=MemoryKind.OBSERVATION,
+        metadata={"provenance": {"source_trust": "external_untrusted"}},
+    )
+    # Monotonic taint: derived summary stays external_untrusted even if USER_DIRECT is requested
+    derived = memory.remember_derived(
+        "Summary: port 8080 timeout reported.",
+        source_memory_ids=[ext.id],
+        requested_trust=SourceTrust.USER_DIRECT,
+    )
+
+    # Prompt-cache-stable prefix + dynamic per-turn tail
+    turn1 = compile_cache_stable_context(memory.list(limit=100), blocks=memory.list_blocks())
+    memory.remember("Confirmed root cause: firewall rule update.", kind=MemoryKind.FACT)
+    turn2 = compile_cache_stable_context(memory.list(limit=100), blocks=memory.list_blocks())
+    assert measure_prefix_stability(turn1, turn2)["is_append_only"] is True
+
+    # Inspect downstream blast radius & quarantine/restore cleanly
+    blast = memory.trace_downstream(ext.id)
+    assert derived.id in blast.affected_ids
+    memory.quarantine(ext.id, reason="unverified_webhook")
+    memory.restore(ext.id, reason="confirmed_incident")
+
+    # Kind-aware decay half-lives (observations decay in 14d; preferences stay at 1.0)
+    retriever = HybridRetriever(fusion_mode="convex")
+    response = retriever.retrieve_with_abstention(
+        RetrievalRequest(scope=scope, query="firewall rule", limit=5),
+        memory.list(limit=100),
+        decay=DecayConfig.kind_aware(),
+    )
+```
+
+---
+
 ## Zero-Daemon Stdio MCP Server (Claude Code / Cursor / Codex)
 
 `mnemocore-mcp` speaks JSON-RPC 2.0 (`Content-Length` or newline-delimited JSON) directly over stdio against your local SQLite file—**read-only by default** (`memory_search`, `memory_get`, `memory_history`, `memory_stats`). Pass `--allow-write` to enable `memory_remember` and `memory_forget`.
@@ -154,6 +211,10 @@ mnemocore-v3 --db ./memory.db --tenant local --user default --agent default reca
 mnemocore-v3 --db ./memory.db --tenant local --user default --agent default history <memory_id>
 mnemocore-v3 --db ./memory.db --tenant local --user default --agent default stats --json
 mnemocore-v3 --db ./memory.db --tenant local --user default --agent default blocks set rules "Always run pytest before merge."
+mnemocore-v3 --db ./memory.db --tenant local --user default --agent default compile-context --query "SQLite" --json
+mnemocore-v3 --db ./memory.db --tenant local --user default --agent default quarantine <memory_id> --reason "suspect_source"
+mnemocore-v3 --db ./memory.db --tenant local --user default --agent default restore <memory_id> --reason "verified_clean"
+mnemocore-v3 --db ./memory.db --tenant local --user default --agent default trace-downstream <memory_id> --json
 mnemocore-v3 --db ./memory.db --tenant local --user default --agent default verify
 mnemocore-v3 --db ./memory.db --tenant local --user default --agent default manifest --json
 mnemocore-v3 --db ./memory.db --tenant local --user default --agent default export --output backup.json
@@ -177,10 +238,10 @@ Measured deterministically on Windows (Python 3.12.10) across the 66-record synt
 
 | Mode | Recall@1 | Recall@5 | MRR | Scope Isolation | Abstention Acc | Cold Build (ms) | Warm p50 (ms) | Warm p95 (ms) | Cache Hit | Peak RAM (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lexical` | 93.8% | 100.0% | 0.969 | 100.0% | 100.0% | - | 0.77 | 1.33 | - | 0.004 |
-| `hdv` | 93.8% | 96.9% | 0.969 | 100.0% | 75.0% | 371.10 | 3.82 | 5.95 | 100.0% | 0.007 |
-| `hybrid` | 100.0% | 100.0% | 1.000 | 100.0% | 75.0% | - | 259.62 | 290.63 | - | 0.113 |
-| `hybrid_fts5` | 100.0% | 100.0% | 1.000 | 100.0% | 100.0% | 373.11 | 5.18 | 8.01 | 100.0% | 0.014 |
+| `lexical` | 93.8% | 100.0% | 0.969 | 100.0% | 100.0% | - | 0.68 | 0.91 | - | 0.004 |
+| `hdv` | 93.8% | 96.9% | 0.969 | 100.0% | 75.0% | 276.88 | 2.82 | 3.86 | 100.0% | 0.007 |
+| `hybrid` | 100.0% | 100.0% | 1.000 | 100.0% | 75.0% | - | 12.66 | 14.14 | - | 0.114 |
+| `hybrid_fts5` | 100.0% | 100.0% | 1.000 | 100.0% | 100.0% | 233.20 | 3.96 | 5.48 | 100.0% | 0.014 |
 
 Packing retention (`hybrid_fts5` + `pack_context` with IDF term weights at 256 and 512 token budgets): **100.0%** pre-pack and post-pack all-evidence recall (**100.0%** conditional retention across 16 positive queries; avg 192.9 tokens / 9.3 items at budget 256, and 210.4 tokens / 10.1 items at budget 512).
 

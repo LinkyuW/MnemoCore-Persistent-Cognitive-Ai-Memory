@@ -17,6 +17,24 @@ from .models import utc_now
 
 GENESIS = "0" * 64
 _COMMITMENT_PREFIX = "mnemocore:commit:v1:"
+_REQUIRED_AUDIT_TRIGGERS = (
+    "trg_audit_journal_immutable_update",
+    "trg_audit_journal_immutable_delete",
+)
+
+
+def _normalize_hmac_key(hmac_key: bytes | str | None) -> bytes | None:
+    if hmac_key is None:
+        return None
+    if isinstance(hmac_key, str):
+        key_bytes = hmac_key.encode("utf-8")
+    elif isinstance(hmac_key, (bytes, bytearray)):
+        key_bytes = bytes(hmac_key)
+    else:
+        raise ValidationError("hmac_key must be bytes, str, or None")
+    if not key_bytes:
+        raise ValidationError("hmac_key must not be empty")
+    return key_bytes
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,21 +109,28 @@ def compute_entry_hash(
     payload: Mapping[str, Any],
     prev_hash: str,
     created_at: str,
+    hmac_key: bytes | str | None = None,
 ) -> str:
-    """Compute the deterministic SHA-256 hash linking one audit journal entry."""
-    return canonical_sha256(
-        {
-            "scope_key": scope_key,
-            "seq": seq,
-            "entry_id": entry_id,
-            "event_type": event_type,
-            "memory_id": memory_id,
-            "commitment": commitment,
-            "payload": dict(payload),
-            "prev_hash": prev_hash,
-            "created_at": created_at,
-        }
-    )
+    """Compute the deterministic SHA-256 or HMAC-SHA256 digest linking one entry."""
+    body = {
+        "scope_key": scope_key,
+        "seq": seq,
+        "entry_id": entry_id,
+        "event_type": event_type,
+        "memory_id": memory_id,
+        "commitment": commitment,
+        "payload": dict(payload),
+        "prev_hash": prev_hash,
+        "created_at": created_at,
+    }
+    key_bytes = _normalize_hmac_key(hmac_key)
+    if key_bytes is None:
+        return canonical_sha256(body)
+    return hmac.new(
+        key_bytes,
+        canonical_dumps(body).encode("utf-8"),
+        hashlib.sha256,
+    ).hexdigest()
 
 
 def journal_head(conn: sqlite3.Connection, scope_key: str) -> tuple[int, str]:
@@ -135,6 +160,7 @@ def append_journal_entry(
     payload: Mapping[str, Any] | None = None,
     created_at: str | None = None,
     entry_id: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> JournalEntry:
     """Append one content-free hash-chained entry for *scope_key*.
 
@@ -144,6 +170,7 @@ def append_journal_entry(
         raise ValidationError("scope_key must be a non-empty string")
     if not isinstance(event_type, str) or not event_type:
         raise ValidationError("event_type must be a non-empty string")
+    key_bytes = _normalize_hmac_key(hmac_key)
     payload_dict: dict[str, Any] = {} if payload is None else dict(payload)
     payload_json = canonical_dumps(payload_dict)
     normalized_payload = canonical_loads(payload_json)
@@ -165,6 +192,7 @@ def append_journal_entry(
         payload=normalized_payload,
         prev_hash=prev_hash,
         created_at=timestamp,
+        hmac_key=key_bytes,
     )
     conn.execute(
         """
@@ -200,8 +228,16 @@ def append_journal_entry(
     )
 
 
-def verify_chain(conn: sqlite3.Connection, scope_key: str) -> ChainVerificationResult:
-    """Verify contiguity, hash linkage, and entry digests for *scope_key*."""
+def verify_chain(
+    conn: sqlite3.Connection,
+    scope_key: str,
+    *,
+    hmac_key: bytes | str | None = None,
+    expected_head_hash: str | None = None,
+    verify_triggers: bool = True,
+) -> ChainVerificationResult:
+    """Verify contiguity, hash linkage, triggers, and head anchor for *scope_key*."""
+    key_bytes = _normalize_hmac_key(hmac_key)
     rows = conn.execute(
         """
         SELECT seq, entry_id, event_type, memory_id, commitment,
@@ -264,6 +300,7 @@ def verify_chain(conn: sqlite3.Connection, scope_key: str) -> ChainVerificationR
                 payload=payload,
                 prev_hash=prev_hash,
                 created_at=str(created_at),
+                hmac_key=key_bytes,
             )
         except ValidationError as error:
             return ChainVerificationResult(
@@ -292,6 +329,48 @@ def verify_chain(conn: sqlite3.Connection, scope_key: str) -> ChainVerificationR
         expected_prev_hash = entry_hash
         expected_seq += 1
         count += 1
+
+    if verify_triggers:
+        present_triggers = {
+            str(r[0])
+            for r in conn.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'trigger' AND tbl_name = 'audit_journal'"
+            ).fetchall()
+        }
+        missing_triggers = [
+            name for name in _REQUIRED_AUDIT_TRIGGERS if name not in present_triggers
+        ]
+        if missing_triggers:
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=count,
+                head_seq=count,
+                head_hash=expected_prev_hash,
+                error=(
+                    "missing audit_journal immutability trigger(s): "
+                    f"{', '.join(missing_triggers)}"
+                ),
+                broken_seq=None,
+            )
+
+    if expected_head_hash is not None:
+        if not _is_valid_hex_digest(expected_head_hash) or not hmac.compare_digest(
+            expected_prev_hash, expected_head_hash
+        ):
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=count,
+                head_seq=count,
+                head_hash=expected_prev_hash,
+                error=(
+                    f"head_hash mismatch: expected {expected_head_hash!r}, "
+                    f"found {expected_prev_hash!r}"
+                ),
+                broken_seq=count if count > 0 else None,
+            )
 
     return ChainVerificationResult(
         scope_key=scope_key,

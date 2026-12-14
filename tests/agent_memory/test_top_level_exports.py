@@ -41,6 +41,7 @@ from mnemocore import (
 )
 from mnemocore.agent_memory import admission as admission_mod
 from mnemocore.agent_memory import blocks as blocks_mod
+from mnemocore.agent_memory import cache_context as cache_context_mod
 from mnemocore.agent_memory import canonical as canonical_mod
 from mnemocore.agent_memory import checks as checks_mod
 from mnemocore.agent_memory import client as client_mod
@@ -50,6 +51,7 @@ from mnemocore.agent_memory import hashchain as hashchain_mod
 from mnemocore.agent_memory import manifest as manifest_mod
 from mnemocore.agent_memory import models as models_mod
 from mnemocore.agent_memory import portable as portable_mod
+from mnemocore.agent_memory import provenance as provenance_mod
 from mnemocore.agent_memory import review as review_mod
 from mnemocore.agent_memory import utility as utility_mod
 from mnemocore.hybrid import associative as associative_mod
@@ -79,13 +81,21 @@ def test_top_level_exports_identity_and_all() -> None:
         "AssociativeHit": associative_mod.AssociativeHit,
         "BUNDLE_FORMAT": portable_mod.BUNDLE_FORMAT,
         "BundleError": portable_mod.BundleError,
+        "CACHE_BREAKPOINT_MARKER": cache_context_mod.CACHE_BREAKPOINT_MARKER,
+        "CacheStableContextCompiler": cache_context_mod.CacheStableContextCompiler,
+        "CacheStableContextConfig": cache_context_mod.CacheStableContextConfig,
+        "CacheStableContextResult": cache_context_mod.CacheStableContextResult,
         "ChainVerificationResult": hashchain_mod.ChainVerificationResult,
         "CheckVerdict": checks_mod.CheckVerdict,
         "ClosedStoreError": errors_mod.ClosedStoreError,
         "ConformalCalibrationSample": conformal_mod.ConformalCalibrationSample,
         "ConformalThresholdResult": conformal_mod.ConformalThresholdResult,
         "CounterfactualObservation": sleep_mod.CounterfactualObservation,
+        "DEFAULT_KIND_HALF_LIVES_DAYS": retrieval_mod.DEFAULT_KIND_HALF_LIVES_DAYS,
+        "DEFAULT_MAX_PINNED_BYTES": cache_context_mod.DEFAULT_MAX_PINNED_BYTES,
+        "DEFAULT_MAX_PINNED_LINES": cache_context_mod.DEFAULT_MAX_PINNED_LINES,
         "DecayConfig": retrieval_mod.DecayConfig,
+        "DownstreamBlastRadius": provenance_mod.DownstreamBlastRadius,
         "ErasureReceipt": erasure_mod.ErasureReceipt,
         "ExactScopeError": contracts_mod.ExactScopeError,
         "HybridMemoryRuntime": runtime_mod.HybridMemoryRuntime,
@@ -101,6 +111,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "OutcomeSource": utility_mod.OutcomeSource,
         "PackedContext": packer_mod.PackedContext,
         "ParsedTemporalQuery": query_parser_mod.ParsedTemporalQuery,
+        "Provenance": provenance_mod.Provenance,
         "PrunePolicy": utility_mod.PrunePolicy,
         "ReceiptError": checks_mod.ReceiptError,
         "RelationEdge": associative_mod.RelationEdge,
@@ -116,6 +127,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "ScopedHDVCache": vector_cache_mod.ScopedHDVCache,
         "SleepReport": sleep_mod.SleepReport,
         "SleepTask": sleep_mod.SleepTask,
+        "SourceTrust": provenance_mod.SourceTrust,
         "StorageError": errors_mod.StorageError,
         "StoreManifest": manifest_mod.StoreManifest,
         "SyncAgentMemory": client_mod.SyncAgentMemory,
@@ -131,16 +143,22 @@ def test_top_level_exports_identity_and_all() -> None:
         "canonical_dumps": canonical_mod.canonical_dumps,
         "canonical_loads": canonical_mod.canonical_loads,
         "canonical_sha256": canonical_mod.canonical_sha256,
+        "compile_cache_stable_context": cache_context_mod.compile_cache_stable_context,
         "compile_metadata_filter": query_parser_mod.compile_metadata_filter,
+        "compute_blast_radius": provenance_mod.compute_blast_radius,
         "compute_decay_factor": retrieval_mod.compute_decay_factor,
         "compute_idf_term_weights": packer_mod.compute_idf_term_weights,
+        "derive_provenance": provenance_mod.derive_provenance,
         "evaluate_packed_utility": packer_mod.evaluate_packed_utility,
         "export_bundle": portable_mod.export_bundle,
         "extract_entities": graph_builder_mod.extract_entities,
+        "extract_provenance": provenance_mod.extract_provenance,
+        "extract_trust": provenance_mod.extract_trust,
         "import_bundle": portable_mod.import_bundle,
         "infer_associative_edges": graph_builder_mod.infer_associative_edges,
         "matches_metadata": query_parser_mod.matches_metadata,
         "matches_tags": query_parser_mod.matches_tags,
+        "measure_prefix_stability": cache_context_mod.measure_prefix_stability,
         "pack_context": packer_mod.pack_context,
         "parse_temporal_query": query_parser_mod.parse_temporal_query,
         "render_blocks_prompt": blocks_mod.render_blocks_prompt,
@@ -152,7 +170,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "verify_manifest": manifest_mod.verify_manifest,
     }
 
-    assert __version__ == "5.0.0"
+    assert __version__ == "6.0.0"
     for name, target in expected.items():
         assert name in mnemocore.__all__
         assert getattr(mnemocore, name) is target
@@ -161,6 +179,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "ConformalCalibrationSample",
         "ConformalThresholdResult",
         "CounterfactualObservation",
+        "DEFAULT_KIND_HALF_LIVES_DAYS",
         "DecayConfig",
         "ParsedTemporalQuery",
         "RelationEdge",
@@ -187,12 +206,20 @@ def test_top_level_exports_identity_and_all() -> None:
     for name in (
         "BUNDLE_FORMAT",
         "BundleError",
+        "CACHE_BREAKPOINT_MARKER",
+        "CacheStableContextCompiler",
+        "CacheStableContextConfig",
+        "CacheStableContextResult",
         "ChainVerificationResult",
         "CheckVerdict",
+        "DEFAULT_MAX_PINNED_BYTES",
+        "DEFAULT_MAX_PINNED_LINES",
+        "DownstreamBlastRadius",
         "ImportReport",
         "MemoryBlock",
         "MemoryReviewSession",
         "OutcomeSource",
+        "Provenance",
         "PrunePolicy",
         "ReceiptError",
         "ReviewBatch",
@@ -201,6 +228,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "ReviewItem",
         "ReviewPolicy",
         "ReviewSubmissionResult",
+        "SourceTrust",
         "StoreManifest",
         "UtilityLedger",
         "UtilityStats",
@@ -208,8 +236,14 @@ def test_top_level_exports_identity_and_all() -> None:
         "canonical_dumps",
         "canonical_loads",
         "canonical_sha256",
+        "compile_cache_stable_context",
+        "compute_blast_radius",
+        "derive_provenance",
         "export_bundle",
+        "extract_provenance",
+        "extract_trust",
         "import_bundle",
+        "measure_prefix_stability",
         "render_blocks_prompt",
         "verdict_from_checks",
         "verdict_from_tests",

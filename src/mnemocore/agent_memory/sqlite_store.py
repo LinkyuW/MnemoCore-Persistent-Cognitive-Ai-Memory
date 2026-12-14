@@ -20,7 +20,7 @@ from .blocks import list_blocks as _list_blocks
 from .blocks import replace_block as _replace_block
 from .blocks import upsert_block as _upsert_block
 from .erasure import ErasureReceipt, database_operation_lock, physically_erase
-from .errors import ClosedStoreError
+from .errors import ClosedStoreError, MemoryNotFoundError
 from .fingerprint import fingerprint_similarity
 from .hashchain import ChainVerificationResult
 from .hashchain import verify_chain as _verify_chain
@@ -34,6 +34,14 @@ from .models import (
     MemoryScope,
     MemoryStatus,
     RecallResult,
+)
+from .provenance import (
+    DownstreamBlastRadius,
+    SourceTrust,
+    _quarantine,
+    _remember_derived_sqlite,
+    _restore,
+    _trace_downstream_sqlite,
 )
 from .sqlite_codecs import _row_to_lifecycle_record
 from .sqlite_explain import _explain
@@ -207,13 +215,19 @@ class SQLiteMemoryStore:
         memory_id: str,
         *,
         include_forgotten: bool = False,
+        include_quarantined: bool = False,
     ) -> MemoryRecord:
-        return await self._run(
+        record = await self._run(
             _get,
             scope,
             memory_id,
             include_forgotten=include_forgotten,
         )
+        if not include_quarantined and record.status is MemoryStatus.QUARANTINED:
+            raise MemoryNotFoundError(
+                f"Memory {memory_id!r} was not found in this scope"
+            )
+        return record
 
     async def list(
         self,
@@ -253,6 +267,69 @@ class SQLiteMemoryStore:
             memory_id,
             reason=reason,
         )
+
+    async def quarantine(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        *,
+        reason: str,
+    ) -> MemoryRecord:
+        return await self._run(
+            _quarantine,
+            scope,
+            memory_id,
+            reason=reason,
+        )
+
+    async def restore(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        *,
+        reason: Optional[str] = None,
+    ) -> MemoryRecord:
+        return await self._run(
+            _restore,
+            scope,
+            memory_id,
+            reason=reason,
+        )
+
+    async def remember_derived(
+        self,
+        scope: MemoryScope,
+        content: str,
+        *,
+        source_memory_ids: Sequence[str],
+        kind: MemoryKind = MemoryKind.SUMMARY,
+        requested_trust: SourceTrust = SourceTrust.DERIVED_SUMMARY,
+        origin: str | None = None,
+        caveats: Sequence[str] = (),
+        metadata: Optional[Mapping[str, Any]] = None,
+        confidence: float = 1.0,
+        idempotency_key: Optional[str] = None,
+    ) -> MemoryRecord:
+        return await self._run(
+            _remember_derived_sqlite,
+            scope,
+            content,
+            source_memory_ids=source_memory_ids,
+            kind=kind,
+            requested_trust=requested_trust,
+            origin=origin,
+            caveats=caveats,
+            metadata=metadata,
+            confidence=confidence,
+            idempotency_key=idempotency_key,
+        )
+
+    async def trace_downstream(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+    ) -> DownstreamBlastRadius:
+        return await self._run(_trace_downstream_sqlite, scope, memory_id)
 
     async def supersede(
         self,
@@ -348,6 +425,8 @@ class SQLiteMemoryStore:
         description: str = "",
         char_limit: int = 4000,
         read_only: bool = False,
+        owner_agent_id: str | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         return await self._run(
             _with_conn,
@@ -359,6 +438,8 @@ class SQLiteMemoryStore:
                 description=description,
                 char_limit=char_limit,
                 read_only=read_only,
+                owner_agent_id=owner_agent_id,
+                caller_agent_id=caller_agent_id,
             ),
         )
 
@@ -389,6 +470,7 @@ class SQLiteMemoryStore:
         *,
         separator: str = "\n",
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         return await self._run(
             _with_conn,
@@ -399,6 +481,7 @@ class SQLiteMemoryStore:
                 text,
                 separator=separator,
                 expected_version=expected_version,
+                caller_agent_id=caller_agent_id,
             ),
         )
 
@@ -410,6 +493,7 @@ class SQLiteMemoryStore:
         new_text: str,
         *,
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock:
         return await self._run(
             _with_conn,
@@ -420,6 +504,7 @@ class SQLiteMemoryStore:
                 old_text,
                 new_text,
                 expected_version=expected_version,
+                caller_agent_id=caller_agent_id,
             ),
         )
 
@@ -427,10 +512,14 @@ class SQLiteMemoryStore:
         self,
         scope: MemoryScope,
         label: str,
+        *,
+        caller_agent_id: str | None = None,
     ) -> bool:
         return await self._run(
             _with_conn,
-            lambda conn: _delete_block(conn, scope, label),
+            lambda conn: _delete_block(
+                conn, scope, label, caller_agent_id=caller_agent_id
+            ),
         )
 
     async def verify_chain(

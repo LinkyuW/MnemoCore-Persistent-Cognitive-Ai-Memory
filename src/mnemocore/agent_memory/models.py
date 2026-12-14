@@ -113,6 +113,7 @@ class MemoryStatus(str, Enum):
     ACTIVE = "active"
     SUPERSEDED = "superseded"
     CONTRADICTED = "contradicted"
+    QUARANTINED = "quarantined"
     FORGOTTEN = "forgotten"
 
 
@@ -121,6 +122,7 @@ class MemoryEventType(str, Enum):
     REINFORCED = "reinforced"
     SUPERSEDED = "superseded"
     CONTRADICTED = "contradicted"
+    QUARANTINED = "quarantined"
     FORGOTTEN = "forgotten"
     RESTORED = "restored"
 

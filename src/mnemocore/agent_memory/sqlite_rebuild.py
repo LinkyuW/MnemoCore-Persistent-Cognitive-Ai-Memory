@@ -18,6 +18,7 @@ from .models import (
     MemoryScope,
     MemoryStatus,
 )
+from .provenance import extract_provenance
 from .sqlite_codecs import (
     _row_to_event,
     _timestamp_from_storage,
@@ -90,6 +91,8 @@ def _build_rebuild_plan(
     evidence: list[tuple[Any, ...]] = []
     relations: list[tuple[Any, ...]] = []
     active_lifecycle_positions: dict[str, int] = {}
+    quarantined_lifecycle_positions: dict[str, int] = {}
+    pending_derived_edges: list[tuple[MemoryRecord, str, str, tuple[str, ...]]] = []
     memory_ids: set[str] = set()
     relation_ids: set[str] = set()
     event_ids: set[str] = set()
@@ -105,6 +108,8 @@ def _build_rebuild_plan(
             in {
                 MemoryEventType.REMEMBERED,
                 MemoryEventType.FORGOTTEN,
+                MemoryEventType.QUARANTINED,
+                MemoryEventType.RESTORED,
             }
             and event.payload.get("memory_id") != event.memory_id
         ):
@@ -122,6 +127,11 @@ def _build_rebuild_plan(
                 )
             records[record.id] = record
             memory_ids.add(record.id)
+            prov = extract_provenance(record)
+            if prov is not None and prov.derived_from:
+                pending_derived_edges.append(
+                    (record, event.id, created_at, prov.derived_from)
+                )
             active_lifecycle_positions[record.id] = len(lifecycles)
             lifecycles.append(
                 [
@@ -208,6 +218,122 @@ def _build_rebuild_plan(
                     event.id,
                     event.event_type.value,
                     MemoryStatus.FORGOTTEN.value,
+                    _canonical_json({"reason": event.payload.get("reason")}),
+                    created_at,
+                )
+            )
+            continue
+
+        if event.event_type is MemoryEventType.QUARANTINED:
+            if (
+                event.memory_id is None
+                or event.memory_id not in records
+                or records[event.memory_id].status is not MemoryStatus.ACTIVE
+            ):
+                raise StorageError(
+                    f"Quarantined event {event.id!r} has no active source in {path}"
+                )
+            previous = records[event.memory_id]
+            active_position = active_lifecycle_positions[event.memory_id]
+            known_from = lifecycles[active_position][3]
+            if timestamp <= known_from:
+                raise StorageError(
+                    f"Quarantined event {event.id!r} is out of order in {path}"
+                )
+            lifecycles[active_position][4] = timestamp
+            quarantined_lifecycle_positions[event.memory_id] = len(lifecycles)
+            lifecycles.append(
+                [
+                    event.memory_id,
+                    scope.scope_key,
+                    MemoryStatus.QUARANTINED.value,
+                    timestamp,
+                    None,
+                    (
+                        _timestamp_to_storage(previous.valid_from)
+                        if previous.valid_from is not None
+                        else None
+                    ),
+                    (
+                        _timestamp_to_storage(previous.valid_to)
+                        if previous.valid_to is not None
+                        else None
+                    ),
+                    event.id,
+                    created_at,
+                ]
+            )
+            records[event.memory_id] = replace(
+                previous,
+                status=MemoryStatus.QUARANTINED,
+                updated_at=event.occurred_at,
+            )
+            del active_lifecycle_positions[event.memory_id]
+            histories.append(
+                (
+                    f"{event.id}:history",
+                    event.memory_id,
+                    event.id,
+                    event.event_type.value,
+                    MemoryStatus.QUARANTINED.value,
+                    _canonical_json({"reason": event.payload.get("reason")}),
+                    created_at,
+                )
+            )
+            continue
+
+        if event.event_type is MemoryEventType.RESTORED:
+            if (
+                event.memory_id is None
+                or event.memory_id not in records
+                or records[event.memory_id].status is not MemoryStatus.QUARANTINED
+            ):
+                raise StorageError(
+                    f"Restored event {event.id!r} has no quarantined source in {path}"
+                )
+            previous = records[event.memory_id]
+            quarantined_position = quarantined_lifecycle_positions[event.memory_id]
+            known_from = lifecycles[quarantined_position][3]
+            if timestamp <= known_from:
+                raise StorageError(
+                    f"Restored event {event.id!r} is out of order in {path}"
+                )
+            lifecycles[quarantined_position][4] = timestamp
+            active_lifecycle_positions[event.memory_id] = len(lifecycles)
+            lifecycles.append(
+                [
+                    event.memory_id,
+                    scope.scope_key,
+                    MemoryStatus.ACTIVE.value,
+                    timestamp,
+                    None,
+                    (
+                        _timestamp_to_storage(previous.valid_from)
+                        if previous.valid_from is not None
+                        else None
+                    ),
+                    (
+                        _timestamp_to_storage(previous.valid_to)
+                        if previous.valid_to is not None
+                        else None
+                    ),
+                    event.id,
+                    created_at,
+                ]
+            )
+            records[event.memory_id] = replace(
+                previous,
+                status=MemoryStatus.ACTIVE,
+                updated_at=event.occurred_at,
+            )
+            del quarantined_lifecycle_positions[event.memory_id]
+            histories.append(
+                (
+                    f"{event.id}:history",
+                    event.memory_id,
+                    event.id,
+                    event.event_type.value,
+                    MemoryStatus.ACTIVE.value,
                     _canonical_json({"reason": event.payload.get("reason")}),
                     created_at,
                 )
@@ -356,6 +482,33 @@ def _build_rebuild_plan(
         raise StorageError(
             f"Unsupported event {event.event_type.value!r} while rebuilding {path}"
         )
+
+    for rec, ev_id, ev_created_at, source_ids in pending_derived_edges:
+        valid_from_ts = (
+            _timestamp_to_storage(rec.valid_from)
+            if rec.valid_from is not None
+            else None
+        )
+        for src_id in source_ids:
+            if src_id not in records:
+                continue
+            rel_id = f"{rec.id}:derived_from:{src_id}"
+            if rel_id not in relation_ids:
+                relation_ids.add(rel_id)
+                relations.append(
+                    (
+                        rel_id,
+                        scope.scope_key,
+                        rec.id,
+                        src_id,
+                        "derived_from",
+                        valid_from_ts,
+                        None,
+                        rec.confidence,
+                        ev_id,
+                        ev_created_at,
+                    )
+                )
 
     return _RebuildPlan(
         records=records,
@@ -638,7 +791,10 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
                             _timestamp_to_storage(record.updated_at),
                         ),
                     )
-                    if record.status is not MemoryStatus.FORGOTTEN:
+                    if record.status not in (
+                        MemoryStatus.FORGOTTEN,
+                        MemoryStatus.QUARANTINED,
+                    ):
                         connection.execute(
                             "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
                             (record.id, record.content),

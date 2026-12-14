@@ -45,6 +45,7 @@ from .query_parser import (
     parse_temporal_query,
 )
 from .retrieval import (
+    DEFAULT_KIND_HALF_LIVES_DAYS,
     AbstentionConfig,
     AbstentionDecision,
     BinaryHDV,
@@ -78,6 +79,7 @@ __all__ = [
     "ConformalThresholdResult",
     "CounterfactualObservation",
     "DEFAULT_EXCLUDED_RELATION_TYPES",
+    "DEFAULT_KIND_HALF_LIVES_DAYS",
     "DEFAULT_STOPWORDS",
     "DEFAULT_THRESHOLD_GRID",
     "DecayConfig",

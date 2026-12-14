@@ -156,6 +156,7 @@ def test_enum_values_are_stable():
         "active",
         "superseded",
         "contradicted",
+        "quarantined",
         "forgotten",
     ]
     assert [event_type.value for event_type in MemoryEventType] == [
@@ -163,6 +164,7 @@ def test_enum_values_are_stable():
         "reinforced",
         "superseded",
         "contradicted",
+        "quarantined",
         "forgotten",
         "restored",
     ]

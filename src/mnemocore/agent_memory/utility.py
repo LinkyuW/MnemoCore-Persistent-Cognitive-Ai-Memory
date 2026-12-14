@@ -436,6 +436,22 @@ class UtilityLedger:
         active_policy = PrunePolicy() if policy is None else policy
 
         with self._write_tx():
+            has_memories = (
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'memories'"
+                ).fetchone()
+                is not None
+            )
+            if has_memories:
+                mem_row = self._conn.execute(
+                    "SELECT scope_key FROM memories WHERE id = ?",
+                    (mid,),
+                ).fetchone()
+                if mem_row is None or str(mem_row[0]) != scope_key:
+                    raise MemoryNotFoundError(
+                        f"memory {mid!r} does not exist in scope {scope_key!r}"
+                    )
             owner_row = self._conn.execute(
                 "SELECT scope_key FROM memory_utility WHERE memory_id = ?",
                 (mid,),
@@ -969,6 +985,12 @@ class UtilityLedger:
                     )
                     retired_out.append(mid)
                 elif action == "dormant":
+                    self._conn.execute(
+                        "UPDATE memory_utility "
+                        "SET dormant = 1, updated_at = ? "
+                        "WHERE scope_key = ? AND memory_id = ?",
+                        (now, scope_key, mid),
+                    )
                     dormant_out.append(mid)
 
         return {"retire": retired_out, "dormant": dormant_out}
@@ -1247,6 +1269,21 @@ class UtilityLedger:
                     raise ValidationError(
                         f"memory {mid!r} belongs to a different scope"
                     )
+
+                has_native_observations = (
+                    self._conn.execute(
+                        "SELECT 1 FROM memory_outcome_observations "
+                        "WHERE scope_key = ? AND memory_id = ? AND model_id = ? "
+                        "AND source IN (?, ?) "
+                        "AND (idempotency_key IS NULL "
+                        "OR idempotency_key NOT LIKE 'imported_decision:%') "
+                        "LIMIT 1",
+                        (scope_key, mid, mod, _RANKING_SOURCES[0], _RANKING_SOURCES[1]),
+                    ).fetchone()
+                    is not None
+                )
+                if has_native_observations:
+                    continue
 
                 self._conn.execute(
                     "INSERT OR IGNORE INTO memory_utility("

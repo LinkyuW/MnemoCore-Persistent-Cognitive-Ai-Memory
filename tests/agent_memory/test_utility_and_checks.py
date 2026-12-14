@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import math
 import sqlite3
+from contextlib import closing
+from pathlib import Path
 
 import pytest
 
@@ -531,3 +533,57 @@ def test_checks_passed_zero_tests_nonzero_exit_raises_receipt_error() -> None:
             [{"check_id": "unit", "status": "passed", "test_count": 0, "exit_code": 1}],
             required=["unit"],
         )
+
+
+@pytest.mark.asyncio
+async def test_record_outcome_missing_or_foreign_memory_raises_not_found(
+    tmp_path: Path,
+) -> None:
+    """HIGH #3: Missing or foreign-scope ID raises MemoryNotFoundError, not IntegrityError."""
+    from mnemocore.agent_memory import AgentMemory
+
+    db_path = tmp_path / "utility-precheck.db"
+    scope_a = _scope(user="alice", project="alpha")
+    scope_b = _scope(user="bob", project="alpha")
+
+    async with await AgentMemory.open(db_path, scope=scope_a) as mem_a:
+        rec_a = await mem_a.remember("Owned by alice")
+
+    with closing(sqlite3.connect(db_path, isolation_level=None)) as conn:
+        ledger = UtilityLedger(conn, ensure_schema=False)
+        with pytest.raises(MemoryNotFoundError):
+            ledger.record_outcome(scope_a, "nonexistent-memory-id", "t1", -1.0)
+        with pytest.raises(MemoryNotFoundError):
+            ledger.record_outcome(scope_b, rec_a.id, "t1", -1.0)
+        assert ledger.record_outcome(scope_a, rec_a.id, "t1", 1.0) is True
+
+
+def test_prune_persists_dormant_flag_and_self_import_is_idempotent() -> None:
+    """prune() persists dormant=1 and self-import never duplicates observations."""
+    conn = _memory_db()
+    ledger = UtilityLedger(conn)
+    scope = _scope()
+
+    for idx in range(30):
+        ledger.record_outcome(scope, "inert-mem", f"neutral-{idx}", 0.0)
+    assert ledger.prune(scope) == {"retire": [], "dormant": ["inert-mem"]}
+    dormant_val = conn.execute(
+        "SELECT dormant FROM memory_utility WHERE scope_key = ? AND memory_id = ?",
+        (scope.scope_key, "inert-mem"),
+    ).fetchone()[0]
+    assert dormant_val == 1
+
+    # Record 2 harmful counterfactual outcomes and self-import exported decisions twice.
+    ledger.record_outcome(scope, "memH", "harm-1", -1.0, model_id="modelX")
+    ledger.record_outcome(scope, "memH", "harm-2", -1.0, model_id="modelX")
+    decisions = ledger.export_model_decisions(scope, ["memH"])
+    assert ledger.import_model_decisions(scope, decisions) == 0
+    assert ledger.import_model_decisions(scope, decisions) == 0
+
+    obs_count = conn.execute(
+        "SELECT count(*) FROM memory_outcome_observations "
+        "WHERE scope_key = ? AND memory_id = ? AND model_id = ?",
+        (scope.scope_key, "memH", "modelX"),
+    ).fetchone()[0]
+    assert obs_count == 2
+    assert ledger.hidden_for(scope, "modelX", ["memH"]) == {"memH"}

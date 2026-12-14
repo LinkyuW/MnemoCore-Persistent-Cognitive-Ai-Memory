@@ -1,0 +1,946 @@
+"""OWASP ASI06 provenance tracking, monotonic taint propagation, and quarantine forensics.
+
+Provides:
+- ``SourceTrust`` ordered trust levels and fail-closed extraction helpers.
+- ``Provenance`` immutable metadata carrier preventing trust laundering and
+  authority collapse (preserving source caveats and ancestry across derivations).
+- ``derive_provenance`` monotonic minimum-rank derivation helper.
+- ``DownstreamBlastRadius`` cycle-safe BFS blast-radius inspection.
+- SQLite quarantine / restore / downstream-trace storage operations keeping
+  ``SCHEMA_VERSION == 3`` unchanged.
+"""
+
+from __future__ import annotations
+
+import builtins
+import sqlite3
+from collections import deque
+from collections.abc import Mapping, Sequence
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import timedelta
+from enum import Enum
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Optional
+from uuid import uuid4
+
+from .errors import MemoryNotFoundError, StorageError, ValidationError
+from .hashchain import append_journal_entry
+from .models import (
+    MemoryEvent,
+    MemoryEventType,
+    MemoryKind,
+    MemoryRecord,
+    MemoryScope,
+    MemoryStatus,
+    utc_now,
+)
+from .sqlite_codecs import _row_to_record, _timestamp_to_storage
+from .sqlite_writes import _canonical_json, _connect, _remember
+
+
+class SourceTrust(str, Enum):
+    """Ordered trust levels for memory provenance (lowest rank = least trusted)."""
+
+    EXTERNAL_UNTRUSTED = "external_untrusted"
+    TOOL_OUTPUT = "tool_output"
+    DERIVED_SUMMARY = "derived_summary"
+    VERIFIED_CODE = "verified_code"
+    USER_DIRECT = "user_direct"
+
+    @property
+    def rank(self) -> int:
+        return _SOURCE_TRUST_RANKS[self]
+
+
+_SOURCE_TRUST_RANKS: dict[SourceTrust, int] = {
+    SourceTrust.EXTERNAL_UNTRUSTED: 1,
+    SourceTrust.TOOL_OUTPUT: 2,
+    SourceTrust.DERIVED_SUMMARY: 2,
+    SourceTrust.VERIFIED_CODE: 3,
+    SourceTrust.USER_DIRECT: 4,
+}
+
+
+def _dedupe_non_blank_strings(values: Sequence[Any]) -> tuple[str, ...]:
+    seen: list[str] = []
+    seen_set: set[str] = set()
+    for raw in values:
+        if not isinstance(raw, str):
+            continue
+        cleaned = raw.strip()
+        if not cleaned or cleaned in seen_set:
+            continue
+        seen_set.add(cleaned)
+        seen.append(cleaned)
+    return tuple(seen)
+
+
+@dataclass(frozen=True, slots=True)
+class Provenance:
+    """Immutable provenance envelope stored under ``record.metadata['provenance']``."""
+
+    source_trust: SourceTrust
+    derived_from: tuple[str, ...] = ()
+    origin: str | None = None
+    caveats: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.source_trust, SourceTrust):
+            try:
+                coerced = SourceTrust(str(self.source_trust))
+            except ValueError as error:
+                raise ValidationError(
+                    f"source_trust must be a valid SourceTrust, got {self.source_trust!r}"
+                ) from error
+            object.__setattr__(self, "source_trust", coerced)
+
+        if not isinstance(self.derived_from, Sequence) or isinstance(
+            self.derived_from, (str, bytes)
+        ):
+            raise ValidationError("derived_from must be a sequence of strings")
+        normalized_sources: list[str] = []
+        source_seen: set[str] = set()
+        for item in self.derived_from:
+            if not isinstance(item, str) or not item.strip():
+                raise ValidationError("derived_from entries must be non-blank strings")
+            cleaned = item.strip()
+            if cleaned not in source_seen:
+                source_seen.add(cleaned)
+                normalized_sources.append(cleaned)
+        object.__setattr__(self, "derived_from", tuple(normalized_sources))
+
+        if self.origin is not None:
+            if not isinstance(self.origin, str):
+                raise ValidationError("origin must be a string or None")
+            cleaned_origin = self.origin.strip()
+            object.__setattr__(
+                self, "origin", cleaned_origin if cleaned_origin else None
+            )
+
+        if not isinstance(self.caveats, Sequence) or isinstance(
+            self.caveats, (str, bytes)
+        ):
+            raise ValidationError("caveats must be a sequence of strings")
+        normalized_caveats: list[str] = []
+        caveat_seen: set[str] = set()
+        for item in self.caveats:
+            if not isinstance(item, str) or not item.strip():
+                raise ValidationError("caveats entries must be non-blank strings")
+            cleaned = item.strip()
+            if cleaned not in caveat_seen:
+                caveat_seen.add(cleaned)
+                normalized_caveats.append(cleaned)
+        object.__setattr__(self, "caveats", tuple(normalized_caveats))
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "source_trust": self.source_trust.value,
+            "derived_from": list(self.derived_from),
+            "origin": self.origin,
+            "caveats": list(self.caveats),
+        }
+
+    @classmethod
+    def from_mapping(cls, mapping: Mapping[str, Any]) -> Provenance:
+        """Parse a provenance mapping, failing closed to ``EXTERNAL_UNTRUSTED``."""
+        if not isinstance(mapping, Mapping):
+            return cls(source_trust=SourceTrust.EXTERNAL_UNTRUSTED)
+
+        raw_trust = mapping.get("source_trust")
+        if isinstance(raw_trust, SourceTrust):
+            trust = raw_trust
+        elif isinstance(raw_trust, str):
+            try:
+                trust = SourceTrust(raw_trust.strip())
+            except ValueError:
+                trust = SourceTrust.EXTERNAL_UNTRUSTED
+        else:
+            trust = SourceTrust.EXTERNAL_UNTRUSTED
+
+        raw_derived = mapping.get("derived_from", ())
+        derived_from: tuple[str, ...]
+        if isinstance(raw_derived, Sequence) and not isinstance(
+            raw_derived, (str, bytes)
+        ):
+            derived_from = _dedupe_non_blank_strings(raw_derived)
+        else:
+            derived_from = ()
+
+        raw_origin = mapping.get("origin")
+        origin = (
+            raw_origin.strip()
+            if isinstance(raw_origin, str) and raw_origin.strip()
+            else None
+        )
+
+        raw_caveats = mapping.get("caveats", ())
+        caveats: tuple[str, ...]
+        if isinstance(raw_caveats, Sequence) and not isinstance(
+            raw_caveats, (str, bytes)
+        ):
+            caveats = _dedupe_non_blank_strings(raw_caveats)
+        else:
+            caveats = ()
+
+        return cls(
+            source_trust=trust,
+            derived_from=derived_from,
+            origin=origin,
+            caveats=caveats,
+        )
+
+
+def extract_provenance(record: MemoryRecord) -> Provenance | None:
+    """Extract ``Provenance`` from ``record.metadata``, failing closed if malformed."""
+    if not isinstance(record, MemoryRecord):
+        raise TypeError("record must be a MemoryRecord")
+    if "provenance" not in record.metadata:
+        return None
+    raw = record.metadata["provenance"]
+    if raw is None:
+        return None
+    if isinstance(raw, Provenance):
+        return raw
+    if not isinstance(raw, Mapping):
+        return Provenance(source_trust=SourceTrust.EXTERNAL_UNTRUSTED)
+    return Provenance.from_mapping(raw)
+
+
+def extract_trust(
+    record: MemoryRecord,
+    *,
+    default: SourceTrust = SourceTrust.EXTERNAL_UNTRUSTED,
+) -> SourceTrust:
+    """Return ``record`` trust level, failing closed to ``EXTERNAL_UNTRUSTED``."""
+    if not isinstance(default, SourceTrust):
+        raise ValidationError("default must be a SourceTrust")
+    provenance = extract_provenance(record)
+    if provenance is None:
+        return default
+    return provenance.source_trust
+
+
+def derive_provenance(
+    sources: Sequence[MemoryRecord],
+    *,
+    requested_trust: SourceTrust = SourceTrust.DERIVED_SUMMARY,
+    origin: str | None = None,
+    extra_caveats: Sequence[str] = (),
+) -> Provenance:
+    """Compute monotonic derived provenance without trust laundering or caveat loss.
+
+    The effective trust is never higher than the minimum trust rank across
+    ``requested_trust`` and every source record's extracted trust. All source
+    caveats and ``extra_caveats`` are preserved and deduplicated.
+    """
+    if not isinstance(requested_trust, SourceTrust):
+        raise ValidationError("requested_trust must be a SourceTrust")
+    if isinstance(extra_caveats, (str, bytes)) or not isinstance(
+        extra_caveats, Sequence
+    ):
+        raise ValidationError("extra_caveats must be a sequence of strings")
+
+    source_list = tuple(sources)
+    derived_ids: list[str] = []
+    seen_ids: set[str] = set()
+    source_trusts: list[SourceTrust] = []
+    caveats: list[str] = []
+    seen_caveats: set[str] = set()
+
+    for source in source_list:
+        if not isinstance(source, MemoryRecord):
+            raise TypeError("sources must contain only MemoryRecord instances")
+        if source.id not in seen_ids:
+            seen_ids.add(source.id)
+            derived_ids.append(source.id)
+        prov = extract_provenance(source)
+        trust = (
+            prov.source_trust if prov is not None else SourceTrust.EXTERNAL_UNTRUSTED
+        )
+        source_trusts.append(trust)
+        if prov is not None:
+            for caveat in prov.caveats:
+                if caveat not in seen_caveats:
+                    seen_caveats.add(caveat)
+                    caveats.append(caveat)
+
+    for raw_caveat in extra_caveats:
+        if not isinstance(raw_caveat, str) or not raw_caveat.strip():
+            raise ValidationError("extra_caveats entries must be non-blank strings")
+        cleaned = raw_caveat.strip()
+        if cleaned not in seen_caveats:
+            seen_caveats.add(cleaned)
+            caveats.append(cleaned)
+
+    effective_trust = requested_trust
+    if source_trusts:
+        min_source_trust = min(source_trusts, key=lambda t: t.rank)
+        if min_source_trust.rank < requested_trust.rank:
+            effective_trust = min_source_trust
+
+    return Provenance(
+        source_trust=effective_trust,
+        derived_from=tuple(derived_ids),
+        origin=origin,
+        caveats=tuple(caveats),
+    )
+
+
+@dataclass(frozen=True, slots=True)
+class DownstreamBlastRadius:
+    """Transitive derivation blast radius rooted at one memory ID."""
+
+    root_id: str
+    affected_ids: tuple[str, ...]
+    depth_by_id: Mapping[str, int]
+    active_affected_ids: tuple[str, ...]
+    quarantined_affected_ids: tuple[str, ...]
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "affected_ids", tuple(self.affected_ids))
+        object.__setattr__(self, "active_affected_ids", tuple(self.active_affected_ids))
+        object.__setattr__(
+            self, "quarantined_affected_ids", tuple(self.quarantined_affected_ids)
+        )
+        object.__setattr__(
+            self,
+            "depth_by_id",
+            MappingProxyType({str(k): int(v) for k, v in self.depth_by_id.items()}),
+        )
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "root_id": self.root_id,
+            "affected_ids": list(self.affected_ids),
+            "depth_by_id": dict(self.depth_by_id),
+            "active_affected_ids": list(self.active_affected_ids),
+            "quarantined_affected_ids": list(self.quarantined_affected_ids),
+        }
+
+
+def compute_blast_radius(
+    root_id: str,
+    records: Sequence[MemoryRecord],
+    *,
+    relation_edges: Sequence[tuple[str, str]] = (),
+) -> DownstreamBlastRadius:
+    """Run cycle-safe BFS from ``root_id`` across provenance and ``derived_from`` edges.
+
+    ``relation_edges`` are ``(derived_memory_id, source_memory_id)`` pairs.
+    """
+    if not isinstance(root_id, str) or not root_id.strip():
+        raise ValidationError("root_id must be a non-empty string")
+    root = root_id.strip()
+
+    status_by_id: dict[str, MemoryStatus] = {}
+    children_by_parent: dict[str, set[str]] = {}
+
+    for rec in records:
+        status_by_id[rec.id] = rec.status
+        prov = extract_provenance(rec)
+        if prov is not None:
+            for parent_id in prov.derived_from:
+                children_by_parent.setdefault(parent_id, set()).add(rec.id)
+
+    for derived_id, source_id in relation_edges:
+        children_by_parent.setdefault(source_id, set()).add(derived_id)
+
+    visited: set[str] = {root}
+    depth_by_id: dict[str, int] = {}
+    queue: deque[tuple[str, int]] = deque([(root, 0)])
+
+    while queue:
+        current, depth = queue.popleft()
+        for child_id in sorted(children_by_parent.get(current, ())):
+            if child_id in visited:
+                continue
+            visited.add(child_id)
+            next_depth = depth + 1
+            depth_by_id[child_id] = next_depth
+            queue.append((child_id, next_depth))
+
+    ordered_ids = tuple(
+        sorted(depth_by_id.keys(), key=lambda mid: (depth_by_id[mid], mid))
+    )
+    active_ids = tuple(
+        mid for mid in ordered_ids if status_by_id.get(mid) is MemoryStatus.ACTIVE
+    )
+    quarantined_ids = tuple(
+        mid for mid in ordered_ids if status_by_id.get(mid) is MemoryStatus.QUARANTINED
+    )
+    return DownstreamBlastRadius(
+        root_id=root,
+        affected_ids=ordered_ids,
+        depth_by_id=depth_by_id,
+        active_affected_ids=active_ids,
+        quarantined_affected_ids=quarantined_ids,
+    )
+
+
+def _quarantine(
+    path: Path,
+    scope: MemoryScope,
+    memory_id: str,
+    *,
+    reason: str,
+) -> MemoryRecord:
+    """Quarantine an ACTIVE memory, removing it from FTS while keeping audit history."""
+    if not isinstance(memory_id, str) or not memory_id.strip():
+        raise ValidationError("memory_id must be a non-empty string")
+    if not isinstance(reason, str) or not reason.strip():
+        raise ValidationError("reason must be a non-empty string")
+    clean_reason = reason.strip()
+
+    try:
+        with closing(_connect(path)) as connection:
+            connection.row_factory = sqlite3.Row
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                existing = connection.execute(
+                    "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                    (scope.scope_key, memory_id),
+                ).fetchone()
+                if existing is None:
+                    raise MemoryNotFoundError(
+                        f"Memory {memory_id!r} was not found in this scope"
+                    )
+
+                record = _row_to_record(path, existing)
+                if record.status is not MemoryStatus.ACTIVE:
+                    raise ValidationError(
+                        f"Memory {memory_id!r} cannot be quarantined because its status is "
+                        f"{record.status.value!r}"
+                    )
+
+                now = utc_now()
+                if now <= record.updated_at:
+                    now = record.updated_at + timedelta(microseconds=1)
+                timestamp = _timestamp_to_storage(now)
+                event = MemoryEvent(
+                    id=uuid4().hex,
+                    memory_id=memory_id,
+                    scope=scope,
+                    event_type=MemoryEventType.QUARANTINED,
+                    payload={"memory_id": memory_id, "reason": clean_reason},
+                    occurred_at=now,
+                    created_at=now,
+                )
+
+                connection.execute(
+                    """
+                    INSERT INTO memory_events (
+                        id, memory_id, scope_key, tenant_id, user_id, agent_id,
+                        project_id, session_id, event_type, payload_json,
+                        idempotency_key, occurred_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event.id,
+                        memory_id,
+                        scope.scope_key,
+                        scope.tenant_id,
+                        scope.user_id,
+                        scope.agent_id,
+                        scope.project_id,
+                        scope.session_id,
+                        event.event_type.value,
+                        _canonical_json(event.payload),
+                        None,
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                updated = connection.execute(
+                    """
+                    UPDATE memories
+                    SET status = ?, updated_at = ?
+                    WHERE scope_key = ? AND id = ? AND status = ?
+                    """,
+                    (
+                        MemoryStatus.QUARANTINED.value,
+                        timestamp,
+                        scope.scope_key,
+                        memory_id,
+                        MemoryStatus.ACTIVE.value,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise sqlite3.DatabaseError(
+                        "active memory projection changed during quarantine"
+                    )
+                lifecycle_updated = connection.execute(
+                    """
+                    UPDATE memory_lifecycle
+                    SET known_to = ?
+                    WHERE memory_id = ? AND scope_key = ? AND status = ?
+                      AND known_to IS NULL
+                    """,
+                    (
+                        timestamp,
+                        memory_id,
+                        scope.scope_key,
+                        MemoryStatus.ACTIVE.value,
+                    ),
+                )
+                if lifecycle_updated.rowcount != 1:
+                    raise sqlite3.DatabaseError(
+                        "active memory lifecycle changed during quarantine"
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO memory_lifecycle (
+                        memory_id, scope_key, status, known_from, known_to,
+                        valid_from, valid_to, event_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        memory_id,
+                        scope.scope_key,
+                        MemoryStatus.QUARANTINED.value,
+                        timestamp,
+                        None,
+                        (
+                            _timestamp_to_storage(record.valid_from)
+                            if record.valid_from is not None
+                            else None
+                        ),
+                        (
+                            _timestamp_to_storage(record.valid_to)
+                            if record.valid_to is not None
+                            else None
+                        ),
+                        event.id,
+                        timestamp,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO memory_history (
+                        id, memory_id, event_id, action, status, details_json,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"{event.id}:history",
+                        memory_id,
+                        event.id,
+                        event.event_type.value,
+                        MemoryStatus.QUARANTINED.value,
+                        _canonical_json({"reason": clean_reason}),
+                        timestamp,
+                    ),
+                )
+                connection.execute(
+                    "DELETE FROM memory_fts WHERE memory_id = ?",
+                    (memory_id,),
+                )
+                commitment_row = connection.execute(
+                    "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
+                    (scope.scope_key, memory_id),
+                ).fetchone()
+                append_journal_entry(
+                    connection,
+                    scope_key=scope.scope_key,
+                    event_type=MemoryEventType.QUARANTINED.value,
+                    memory_id=memory_id,
+                    commitment=(
+                        None
+                        if commitment_row is None
+                        else str(commitment_row["content_hash"])
+                    ),
+                    payload={
+                        "event_id": event.id,
+                        "status": MemoryStatus.QUARANTINED.value,
+                    },
+                    created_at=timestamp,
+                )
+                quarantined_row = connection.execute(
+                    "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                    (scope.scope_key, memory_id),
+                ).fetchone()
+                if quarantined_row is None:
+                    raise sqlite3.DatabaseError(
+                        "quarantined memory projection disappeared during quarantine"
+                    )
+                result = _row_to_record(path, quarantined_row)
+                connection.commit()
+                return result
+            except Exception:
+                connection.rollback()
+                raise
+    except sqlite3.Error as error:
+        raise StorageError(f"Failed to quarantine memory in {path}: {error}") from error
+
+
+def _restore(
+    path: Path,
+    scope: MemoryScope,
+    memory_id: str,
+    *,
+    reason: Optional[str] = None,
+) -> MemoryRecord:
+    """Restore a QUARANTINED memory back to ACTIVE and re-index it in FTS."""
+    if not isinstance(memory_id, str) or not memory_id.strip():
+        raise ValidationError("memory_id must be a non-empty string")
+    if reason is not None and not isinstance(reason, str):
+        raise ValidationError("reason must be a string or None")
+    clean_reason = None if reason is None else reason.strip()
+
+    try:
+        with closing(_connect(path)) as connection:
+            connection.row_factory = sqlite3.Row
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                existing = connection.execute(
+                    "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                    (scope.scope_key, memory_id),
+                ).fetchone()
+                if existing is None:
+                    raise MemoryNotFoundError(
+                        f"Memory {memory_id!r} was not found in this scope"
+                    )
+
+                record = _row_to_record(path, existing)
+                if record.status is not MemoryStatus.QUARANTINED:
+                    raise ValidationError(
+                        f"Memory {memory_id!r} cannot be restored because its status is "
+                        f"{record.status.value!r}"
+                    )
+
+                now = utc_now()
+                if now <= record.updated_at:
+                    now = record.updated_at + timedelta(microseconds=1)
+                timestamp = _timestamp_to_storage(now)
+                event = MemoryEvent(
+                    id=uuid4().hex,
+                    memory_id=memory_id,
+                    scope=scope,
+                    event_type=MemoryEventType.RESTORED,
+                    payload={"memory_id": memory_id, "reason": clean_reason},
+                    occurred_at=now,
+                    created_at=now,
+                )
+
+                connection.execute(
+                    """
+                    INSERT INTO memory_events (
+                        id, memory_id, scope_key, tenant_id, user_id, agent_id,
+                        project_id, session_id, event_type, payload_json,
+                        idempotency_key, occurred_at, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        event.id,
+                        memory_id,
+                        scope.scope_key,
+                        scope.tenant_id,
+                        scope.user_id,
+                        scope.agent_id,
+                        scope.project_id,
+                        scope.session_id,
+                        event.event_type.value,
+                        _canonical_json(event.payload),
+                        None,
+                        timestamp,
+                        timestamp,
+                    ),
+                )
+                updated = connection.execute(
+                    """
+                    UPDATE memories
+                    SET status = ?, updated_at = ?
+                    WHERE scope_key = ? AND id = ? AND status = ?
+                    """,
+                    (
+                        MemoryStatus.ACTIVE.value,
+                        timestamp,
+                        scope.scope_key,
+                        memory_id,
+                        MemoryStatus.QUARANTINED.value,
+                    ),
+                )
+                if updated.rowcount != 1:
+                    raise sqlite3.DatabaseError(
+                        "quarantined memory projection changed during restore"
+                    )
+                lifecycle_updated = connection.execute(
+                    """
+                    UPDATE memory_lifecycle
+                    SET known_to = ?
+                    WHERE memory_id = ? AND scope_key = ? AND status = ?
+                      AND known_to IS NULL
+                    """,
+                    (
+                        timestamp,
+                        memory_id,
+                        scope.scope_key,
+                        MemoryStatus.QUARANTINED.value,
+                    ),
+                )
+                if lifecycle_updated.rowcount != 1:
+                    raise sqlite3.DatabaseError(
+                        "quarantined memory lifecycle changed during restore"
+                    )
+                connection.execute(
+                    """
+                    INSERT INTO memory_lifecycle (
+                        memory_id, scope_key, status, known_from, known_to,
+                        valid_from, valid_to, event_id, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        memory_id,
+                        scope.scope_key,
+                        MemoryStatus.ACTIVE.value,
+                        timestamp,
+                        None,
+                        (
+                            _timestamp_to_storage(record.valid_from)
+                            if record.valid_from is not None
+                            else None
+                        ),
+                        (
+                            _timestamp_to_storage(record.valid_to)
+                            if record.valid_to is not None
+                            else None
+                        ),
+                        event.id,
+                        timestamp,
+                    ),
+                )
+                connection.execute(
+                    """
+                    INSERT INTO memory_history (
+                        id, memory_id, event_id, action, status, details_json,
+                        created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        f"{event.id}:history",
+                        memory_id,
+                        event.id,
+                        event.event_type.value,
+                        MemoryStatus.ACTIVE.value,
+                        _canonical_json({"reason": clean_reason}),
+                        timestamp,
+                    ),
+                )
+                connection.execute(
+                    "DELETE FROM memory_fts WHERE memory_id = ?",
+                    (memory_id,),
+                )
+                connection.execute(
+                    "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
+                    (memory_id, record.content),
+                )
+                commitment_row = connection.execute(
+                    "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
+                    (scope.scope_key, memory_id),
+                ).fetchone()
+                append_journal_entry(
+                    connection,
+                    scope_key=scope.scope_key,
+                    event_type=MemoryEventType.RESTORED.value,
+                    memory_id=memory_id,
+                    commitment=(
+                        None
+                        if commitment_row is None
+                        else str(commitment_row["content_hash"])
+                    ),
+                    payload={
+                        "event_id": event.id,
+                        "status": MemoryStatus.ACTIVE.value,
+                    },
+                    created_at=timestamp,
+                )
+                restored_row = connection.execute(
+                    "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                    (scope.scope_key, memory_id),
+                ).fetchone()
+                if restored_row is None:
+                    raise sqlite3.DatabaseError(
+                        "restored memory projection disappeared during restore"
+                    )
+                result = _row_to_record(path, restored_row)
+                connection.commit()
+                return result
+            except Exception:
+                connection.rollback()
+                raise
+    except sqlite3.Error as error:
+        raise StorageError(f"Failed to restore memory in {path}: {error}") from error
+
+
+def _remember_derived_sqlite(
+    path: Path,
+    scope: MemoryScope,
+    content: str,
+    *,
+    source_memory_ids: Sequence[str],
+    kind: MemoryKind = MemoryKind.SUMMARY,
+    requested_trust: SourceTrust = SourceTrust.DERIVED_SUMMARY,
+    origin: str | None = None,
+    caveats: Sequence[str] = (),
+    metadata: Mapping[str, Any] | None = None,
+    confidence: float = 1.0,
+    idempotency_key: str | None = None,
+) -> MemoryRecord:
+    """Validate active sources, derive monotonic provenance, persist, and link relations."""
+    if isinstance(source_memory_ids, (str, bytes)) or not isinstance(
+        source_memory_ids, Sequence
+    ):
+        raise ValidationError("source_memory_ids must be a sequence of memory IDs")
+    unique_sources = tuple(dict.fromkeys(source_memory_ids))
+    if not unique_sources or any(
+        not isinstance(sid, str) or not sid.strip() for sid in unique_sources
+    ):
+        raise ValidationError(
+            "source_memory_ids must be a non-empty sequence of non-blank strings"
+        )
+    if metadata is not None and not isinstance(metadata, Mapping):
+        raise ValidationError("metadata must be a mapping or None")
+
+    # Fetch and verify all sources are ACTIVE in this exact scope before writing.
+    sources: list[MemoryRecord] = []
+    try:
+        with closing(_connect(path)) as connection:
+            connection.row_factory = sqlite3.Row
+            for source_id in unique_sources:
+                row = connection.execute(
+                    "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                    (scope.scope_key, source_id),
+                ).fetchone()
+                if row is None:
+                    raise MemoryNotFoundError(
+                        f"Memory {source_id!r} was not found in this scope"
+                    )
+                rec = _row_to_record(path, row)
+                if rec.status is MemoryStatus.FORGOTTEN:
+                    raise MemoryNotFoundError(
+                        f"Memory {source_id!r} was not found in this scope"
+                    )
+                if rec.status is not MemoryStatus.ACTIVE:
+                    raise ValidationError(
+                        f"Derived source {source_id!r} must be active, found {rec.status.value!r}"
+                    )
+                sources.append(rec)
+    except sqlite3.Error as error:
+        raise StorageError(f"Failed to read sources from {path}: {error}") from error
+
+    provenance = derive_provenance(
+        sources,
+        requested_trust=requested_trust,
+        origin=origin,
+        extra_caveats=caveats,
+    )
+    merged_meta: dict[str, Any] = dict(metadata) if metadata is not None else {}
+    merged_meta["provenance"] = provenance.to_dict()
+
+    created = _remember(
+        path,
+        scope,
+        content,
+        kind=kind,
+        metadata=merged_meta,
+        idempotency_key=idempotency_key,
+        confidence=confidence,
+        observed_at=None,
+        valid_from=None,
+        valid_to=None,
+    )
+
+    # Record derived_from edges in memory_relations idempotently under the REMEMBERED event.
+    try:
+        with closing(_connect(path)) as connection:
+            connection.row_factory = sqlite3.Row
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                ev_row = connection.execute(
+                    "SELECT id, created_at FROM memory_events "
+                    "WHERE scope_key = ? AND memory_id = ? AND event_type = ? "
+                    "ORDER BY created_at ASC, id ASC LIMIT 1",
+                    (scope.scope_key, created.id, MemoryEventType.REMEMBERED.value),
+                ).fetchone()
+                if ev_row is not None:
+                    event_id = str(ev_row["id"])
+                    created_ts = str(ev_row["created_at"])
+                    valid_from_ts = (
+                        _timestamp_to_storage(created.valid_from)
+                        if created.valid_from is not None
+                        else None
+                    )
+                    for source_id in unique_sources:
+                        relation_id = f"{created.id}:derived_from:{source_id}"
+                        connection.execute(
+                            """
+                            INSERT OR IGNORE INTO memory_relations (
+                                id, scope_key, source_id, target_id, relation_type,
+                                valid_from, valid_to, confidence, event_id, created_at
+                            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                relation_id,
+                                scope.scope_key,
+                                created.id,
+                                source_id,
+                                "derived_from",
+                                valid_from_ts,
+                                None,
+                                created.confidence,
+                                event_id,
+                                created_ts,
+                            ),
+                        )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+    except sqlite3.Error as error:
+        raise StorageError(
+            f"Failed to record derived_from relations in {path}: {error}"
+        ) from error
+
+    return created
+
+
+def _trace_downstream_sqlite(
+    path: Path,
+    scope: MemoryScope,
+    memory_id: str,
+) -> DownstreamBlastRadius:
+    """Compute transitive downstream blast radius within exact ``scope``."""
+    try:
+        with closing(_connect(path)) as connection:
+            connection.row_factory = sqlite3.Row
+            rec_rows = connection.execute(
+                "SELECT * FROM memories WHERE scope_key = ?",
+                (scope.scope_key,),
+            ).fetchall()
+            rel_rows = connection.execute(
+                "SELECT source_id, target_id FROM memory_relations "
+                "WHERE scope_key = ? AND relation_type = 'derived_from'",
+                (scope.scope_key,),
+            ).fetchall()
+    except sqlite3.Error as error:
+        raise StorageError(
+            f"Failed to trace downstream memories from {path}: {error}"
+        ) from error
+
+    records: builtins.list[MemoryRecord] = [
+        _row_to_record(path, row) for row in rec_rows
+    ]
+    edges = [(str(row["source_id"]), str(row["target_id"])) for row in rel_rows]
+    return compute_blast_radius(memory_id, records, relation_edges=edges)
+
+
+__all__ = [
+    "DownstreamBlastRadius",
+    "Provenance",
+    "SourceTrust",
+    "compute_blast_radius",
+    "derive_provenance",
+    "extract_provenance",
+    "extract_trust",
+]

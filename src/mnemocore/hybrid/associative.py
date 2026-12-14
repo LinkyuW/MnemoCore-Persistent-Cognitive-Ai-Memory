@@ -29,6 +29,8 @@ from mnemocore.agent_memory import (
     utc_now,
 )
 
+from .eligibility import is_retrievable
+
 DEFAULT_EXCLUDED_RELATION_TYPES: frozenset[str] = frozenset(
     {"supersedes", "contradicts"}
 )
@@ -142,7 +144,7 @@ def _record_is_active_at(
 ) -> bool:
     if record.scope != scope:
         return False
-    if record.status in (MemoryStatus.FORGOTTEN, MemoryStatus.CONTRADICTED):
+    if not is_retrievable(record, historical=True):
         return False
     valid_to = record.valid_to
     if record.status == MemoryStatus.SUPERSEDED:

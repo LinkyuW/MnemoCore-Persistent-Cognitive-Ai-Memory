@@ -33,7 +33,9 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     ),
     (
         "uri_credential",
-        re.compile(r"[a-zA-Z][a-zA-Z0-9+.-]*://[^\s:@/]*:[^\s@/]+@[^\s/]+"),
+        re.compile(
+            r"[a-zA-Z][a-zA-Z0-9+.-]{0,31}://[^\s:/@]{0,128}:[^\s/@]{1,128}@[^\s/]{1,253}"
+        ),
     ),
     (
         "aws_access_key",
@@ -343,11 +345,84 @@ def _has_high_entropy_token(text: str) -> bool:
     return False
 
 
+_SPLIT_AWS_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])(AKIA|ASIA)((?:\s+[0-9A-Z]{2,16}){1,8})"
+)
+_SPLIT_TOKEN_PREFIX_RE = re.compile(
+    r"(?<![A-Za-z0-9])"
+    r"(sk-ant-(?:api\d+-)?|sk-proj-|sk-live-|sk-test-|gh[pousr]_|github_pat_|"
+    r"xox[a-zA-Z]-|AIza|hf_|pypi-|npm_)"
+    r"((?:\s+[A-Za-z0-9_-]{2,64}){1,8})"
+)
+
+
+def _collapse_split_provider_tokens(sanitized: str) -> str:
+    """Rejoin provider secret prefixes separated from token chunks by whitespace."""
+    if not any(
+        hint in sanitized
+        for hint in (
+            "sk-",
+            "ghp_",
+            "gho_",
+            "ghu_",
+            "ghs_",
+            "ghr_",
+            "github_pat_",
+            "AKIA",
+            "ASIA",
+            "xox",
+            "AIza",
+            "hf_",
+            "pypi-",
+            "npm_",
+        )
+    ):
+        return sanitized
+
+    def _join_aws(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        body = re.sub(r"\s+", "", match.group(2))
+        if len(body) >= 16:
+            return f"{prefix}{body}"
+        return match.group(0)
+
+    def _join_provider(match: re.Match[str]) -> str:
+        prefix = match.group(1)
+        raw_rest = match.group(2)
+        chunks = raw_rest.split()
+        collapsed = "".join(chunks)
+        if len(collapsed) < 10:
+            return match.group(0)
+        has_digit = any("0" <= ch <= "9" for ch in collapsed)
+        has_upper = any("A" <= ch <= "Z" for ch in collapsed)
+        has_lower = any("a" <= ch <= "z" for ch in collapsed)
+        # Require non-prose token shape when collapsing multi-word gaps so phrases
+        # like "ghp_ my personal access token" do not false-positive.
+        if len(chunks) >= 2 and not (has_digit or (has_upper and has_lower)):
+            return match.group(0)
+        if len(chunks) == 1 and not (
+            has_digit
+            or (has_upper and has_lower)
+            or "_" in collapsed
+            or "-" in collapsed
+        ):
+            return match.group(0)
+        return f"{prefix}{collapsed}"
+
+    collapsed = _SPLIT_AWS_PREFIX_RE.sub(_join_aws, sanitized)
+    return _SPLIT_TOKEN_PREFIX_RE.sub(_join_provider, collapsed)
+
+
 def _detect_secret(text: str) -> str | None:
     sanitized = _sanitize_for_secret_scan(text)
     for label, pattern in _SECRET_PATTERNS:
         if pattern.search(sanitized):
             return label
+    rejoined = _collapse_split_provider_tokens(sanitized)
+    if rejoined != sanitized:
+        for label, pattern in _SECRET_PATTERNS:
+            if pattern.search(rejoined):
+                return label
     return None
 
 

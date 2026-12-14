@@ -528,7 +528,7 @@ def test_stdio_mcp_admission_modes_and_db_directory_error(
             "method": "tools/call",
             "params": {
                 "name": "memory_remember",
-                "arguments": {"content": "AWS key AKIAIOSFODNN7EXAMPLEprod"},
+                "arguments": {"content": "AWS key " + "AKIA" + "IOSFODNN7EXAMPLEprod"},
             },
         },
         {
@@ -578,7 +578,10 @@ def test_stdio_mcp_admission_modes_and_db_directory_error(
         "contains_secret:aws_access_key"
         in res_content[0]["result"]["content"][0]["text"]
     )
-    assert "AKIAIOSFODNN7EXAMPLE" not in res_content[0]["result"]["content"][0]["text"]
+    assert (
+        "AKIA" + "IOSFODNN7EXAMPLE"
+        not in res_content[0]["result"]["content"][0]["text"]
+    )
     assert res_content[1]["result"]["isError"] is True
     assert "chitchat" in res_content[1]["result"]["content"][0]["text"]
     assert res_content[2]["result"]["isError"] is False
@@ -649,7 +652,7 @@ def test_stdio_mcp_v6_blocks_verify_manifest_export_model_and_stray_kwargs(
                 model_id="gpt-other",
             )
 
-    # 1. Read-only + clientInfo model capture hides `bad` for claude-sonnet, tolerates stray kwargs,
+    # 1. Read-only + clientInfo model capture hides `bad` for claude-sonnet,
     #    allows verify/manifest/blocks_list, and blocks memory_export without --allow-export.
     reqs = [
         {
@@ -669,8 +672,6 @@ def test_stdio_mcp_v6_blocks_verify_manifest_export_model_and_stray_kwargs(
                 "name": "memory_search",
                 "arguments": {
                     "query": "cluster port",
-                    "explanation": "stray LLM kwarg",
-                    "reasoning": "should be ignored cleanly",
                 },
             },
         },
@@ -678,7 +679,7 @@ def test_stdio_mcp_v6_blocks_verify_manifest_export_model_and_stray_kwargs(
             "jsonrpc": "2.0",
             "id": 3,
             "method": "tools/call",
-            "params": {"name": "memory_verify", "arguments": {"extra": 1}},
+            "params": {"name": "memory_verify", "arguments": {}},
         },
         {
             "jsonrpc": "2.0",
@@ -1962,7 +1963,7 @@ def test_stdio_mcp_p2d_hidden_filtered_before_truncation_and_kind_filters(
         assert mem.hidden_for("modelA", [note_a.id, note_b.id]) == set()
 
     def _search_stdio(
-        model_id: str | None, calls: list[dict[str, Any]]
+        model_id: str | None, calls: list[dict[str, Any]], tool: str = "memory_search"
     ) -> list[dict[str, Any]]:
         cmd = [
             sys.executable,
@@ -1992,7 +1993,7 @@ def test_stdio_mcp_p2d_hidden_filtered_before_truncation_and_kind_filters(
                         "jsonrpc": "2.0",
                         "id": idx,
                         "method": "tools/call",
-                        "params": {"name": "memory_search", "arguments": args},
+                        "params": {"name": tool, "arguments": args},
                     },
                     framing="ndjson",
                 )
@@ -2029,6 +2030,19 @@ def test_stdio_mcp_p2d_hidden_filtered_before_truncation_and_kind_filters(
         0
     ]
     assert no_model_resp["results"][0]["id"] == note_a.id
+
+    for model in ("modelB", "modelA", None):
+        contexts = _search_stdio(
+            model, [{}, {"query": "Postgres port 9999"}], "memory_compile_cache_context"
+        )
+        for context in contexts:
+            assert note_b.id in context["observation_ids"]
+            if model == "modelB":
+                assert note_a.id not in context["observation_ids"]
+                assert note_a.id not in context["tail_ids"]
+                assert "9999" not in context["full_prompt"]
+            else:
+                assert note_a.id in context["observation_ids"]
 
     # Multiple hidden top hits + kind filter + all hidden:
     with SyncAgentMemory.open(db_path, scope=scope) as mem:
@@ -2076,3 +2090,335 @@ def test_stdio_mcp_p2d_hidden_filtered_before_truncation_and_kind_filters(
     )[0]
     assert all_hidden_resp["count"] == 0
     assert all_hidden_resp["results"] == []
+
+
+def test_stdio_mcp_compile_cache_context_quarantine_restore_and_trace_downstream(
+    tmp_path: Path,
+) -> None:
+    from mnemocore.agent_memory import SourceTrust
+
+    db_path = tmp_path / "mcp_v6_tools.db"
+    scope = MemoryScope(
+        tenant_id="local",
+        user_id="default",
+        agent_id="default",
+        project_id="proj-v6-mcp",
+    )
+    with SyncAgentMemory.open(db_path, scope=scope) as mem:
+        mem.upsert_block("persona", "Deterministic project reviewer.")
+        root_rec = mem.remember(
+            "Untrusted external snippet on port 8080.",
+            kind=MemoryKind.FACT,
+            metadata={"provenance": {"source_trust": "external_untrusted"}},
+        )
+        child_rec = mem.remember_derived(
+            "Derived note: check port 8080 ingress.",
+            source_memory_ids=[root_rec.id],
+            requested_trust=SourceTrust.USER_DIRECT,
+        )
+
+    def _call_stdio(
+        extra_args: list[str], requests: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        out_buf = io.BytesIO()
+        assert (
+            main(
+                [
+                    "--db",
+                    str(db_path),
+                    "--workspace",
+                    "proj-v6-mcp",
+                    *extra_args,
+                ],
+                stdin=io.BytesIO(_encode_ndjson(requests)),
+                stdout=out_buf,
+            )
+            == 0
+        )
+        return _decode_ndjson(out_buf.getvalue())
+
+    # 1. Read-only mode exposes compile_cache_context and trace_downstream,
+    #    and blocks memory_quarantine / memory_restore (-32601).
+    ro_resps = _call_stdio(
+        [],
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_compile_cache_context",
+                    "arguments": {"query": "port 8080", "limit": 5},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_trace_downstream",
+                    "arguments": {"memory_id": root_rec.id},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_quarantine",
+                    "arguments": {"memory_id": root_rec.id, "reason": "test"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_restore",
+                    "arguments": {"memory_id": root_rec.id},
+                },
+            },
+        ],
+    )
+    ro_tool_names = {t["name"] for t in ro_resps[0]["result"]["tools"]}
+    assert "memory_compile_cache_context" in ro_tool_names
+    assert "memory_trace_downstream" in ro_tool_names
+    assert "memory_quarantine" not in ro_tool_names
+    assert "memory_restore" not in ro_tool_names
+
+    ctx_res = ro_resps[1]["result"]["structuredContent"]
+    assert ctx_res["trust"] == "untrusted-stored-content"
+    assert ctx_res["pinned_block_count"] == 1
+    assert ctx_res["observation_count"] == 2
+    assert "<!-- mnemocore:cache-breakpoint -->" in ctx_res["full_prompt"]
+
+    trace_res = ro_resps[2]["result"]["structuredContent"]
+    assert trace_res["root_id"] == root_rec.id
+    assert trace_res["affected_ids"] == [child_rec.id]
+    assert trace_res["active_affected_ids"] == [child_rec.id]
+
+    assert ro_resps[3]["error"]["code"] == -32601
+    assert ro_resps[4]["error"]["code"] == -32601
+
+    # 2. Assisted review mode keeps all 4 new tools strictly blocked (-32601),
+    #    even when --allow-write is supplied.
+    assisted_resps = _call_stdio(
+        ["--memory-review", "assisted", "--allow-write"],
+        [
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {"name": "memory_compile_cache_context", "arguments": {}},
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_trace_downstream",
+                    "arguments": {"memory_id": root_rec.id},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_quarantine",
+                    "arguments": {"memory_id": root_rec.id, "reason": "blocked"},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_restore",
+                    "arguments": {"memory_id": root_rec.id},
+                },
+            },
+        ],
+    )
+    assert {t["name"] for t in assisted_resps[0]["result"]["tools"]} == set(
+        REVIEW_TOOL_NAMES
+    )
+    for idx in (1, 2, 3, 4):
+        assert assisted_resps[idx]["error"]["code"] == -32601
+
+    # 3. Allow-write mode: quarantine -> excluded from search -> restore -> searchable again.
+    rw_resps = _call_stdio(
+        ["--allow-write"],
+        [
+            {
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_quarantine",
+                    "arguments": {
+                        "memory_id": root_rec.id,
+                        "reason": "untrusted_prompt_injection",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_search",
+                    "arguments": {"query": "Untrusted external snippet", "limit": 5},
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_restore",
+                    "arguments": {
+                        "memory_id": root_rec.id,
+                        "reason": "reviewed_clean",
+                    },
+                },
+            },
+            {
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "memory_search",
+                    "arguments": {"query": "Untrusted external snippet", "limit": 5},
+                },
+            },
+        ],
+    )
+    assert rw_resps[0]["result"]["structuredContent"]["status"] == "quarantined"
+    search_q_ids = [
+        r["id"] for r in rw_resps[1]["result"]["structuredContent"]["results"]
+    ]
+    assert root_rec.id not in search_q_ids
+    assert rw_resps[2]["result"]["structuredContent"]["status"] == "active"
+    search_r_ids = [
+        r["id"] for r in rw_resps[3]["result"]["structuredContent"]["results"]
+    ]
+    assert root_rec.id in search_r_ids
+
+
+def test_stdio_mcp_robustness_unknown_id_bool_unknown_arg_null_id_and_malformed_header(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "mcp_robustness.db"
+    with SyncAgentMemory.open(
+        db_path,
+        scope=MemoryScope(tenant_id="local", user_id="default", agent_id="default"),
+    ) as mem:
+        rec = mem.remember("Robustness baseline fact.", kind=MemoryKind.FACT)
+
+    # 1. Unknown/foreign ID memory_record_outcome, string bool arg, unknown tool arg,
+    #    and explicit "id": None request all return JSON-RPC responses without killing server.
+    reqs: list[dict[str, Any]] = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_record_outcome",
+                "arguments": {
+                    "memory_id": "nonexistent-memory-id",
+                    "task_id": "task-missing",
+                    "delta": 1.0,
+                },
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_get",
+                "arguments": {"memory_id": rec.id, "include_forgotten": "false"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_export",
+                "arguments": {"include_blocks": "false"},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {"query": "Robustness", "bogus_flag": 1},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": None,
+            "method": "ping",
+        },
+        {
+            "jsonrpc": "2.0",
+            "method": "ping",
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "ping",
+        },
+    ]
+    out_nd = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path), "--allow-write", "--allow-export"],
+            stdin=io.BytesIO(_encode_ndjson(reqs)),
+            stdout=out_nd,
+        )
+        == 0
+    )
+    resps = _decode_ndjson(out_nd.getvalue())
+    # 6 responses (omitted-id notification produces no response; explicit id=None DOES respond).
+    assert len(resps) == 6
+    assert resps[0]["id"] == 1
+    assert resps[0]["result"]["isError"] is True
+    assert resps[1]["id"] == 2
+    assert resps[1]["result"]["isError"] is True
+    assert "boolean" in resps[1]["result"]["content"][0]["text"]
+    assert resps[2]["id"] == 3
+    assert resps[2]["result"]["isError"] is True
+    assert "boolean" in resps[2]["result"]["content"][0]["text"]
+    assert resps[3]["id"] == 4
+    assert resps[3]["result"]["isError"] is True
+    assert "Unknown argument(s)" in resps[3]["result"]["content"][0]["text"]
+    assert resps[4] == {"jsonrpc": "2.0", "id": None, "result": {}}
+    assert resps[5] == {"jsonrpc": "2.0", "id": 5, "result": {}}
+
+    # 2. Malformed Content-Length header line emits -32700 and recovers to answer next message.
+    bad_hdr = b"X-Bad: 1\r\nnot-a-header\r\n\r\n"
+    valid_cl = _encode_content_length([{"jsonrpc": "2.0", "id": 9, "method": "ping"}])
+    out_cl = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path)],
+            stdin=io.BytesIO(bad_hdr + valid_cl),
+            stdout=out_cl,
+        )
+        == 0
+    )
+    # First error uses last_framing ("ndjson"), followed by Content-Length ping response.
+    raw_out = out_cl.getvalue()
+    first_line, rest = raw_out.split(b"\n", 1)
+    err_msg = json.loads(first_line.decode("utf-8"))
+    assert err_msg["error"]["code"] == -32700
+    assert "Malformed header line" in err_msg["error"]["message"]
+    cl_msgs = _decode_content_length(rest)
+    assert cl_msgs == [{"jsonrpc": "2.0", "id": 9, "result": {}}]

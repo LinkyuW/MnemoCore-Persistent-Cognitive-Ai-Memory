@@ -248,6 +248,53 @@ def test_max_promotion_candidates_caps_promotion_probes_on_large_pool() -> None:
     assert len(promo_obs) == 4
 
 
+def test_continue_on_error_records_failed_task_and_preserves_partial_progress() -> None:
+    scope = MemoryScope(user_id="u1", agent_id="a1", project_id="p1")
+    pool = [
+        MemoryRecord(
+            id="good",
+            scope=scope,
+            kind=MemoryKind.FACT,
+            content="service timeout is 30 seconds",
+        ),
+        MemoryRecord(
+            id="bad",
+            scope=scope,
+            kind=MemoryKind.FACT,
+            content="service timeout is 999 seconds",
+        ),
+    ]
+    tasks = [
+        SleepTask(task_id="t-ok-1", prompt="service timeout seconds"),
+        SleepTask(task_id="t-boom", prompt="service timeout seconds"),
+        SleepTask(task_id="t-ok-2", prompt="service timeout seconds"),
+    ]
+
+    def flaky_runner(task: SleepTask, ctx: Sequence[MemoryRecord]) -> RunResult:
+        if task.task_id == "t-boom":
+            raise RuntimeError("transient verifier crash")
+        return RunResult(1 if any(r.id == "good" for r in ctx) else 0, 1)
+
+    # Default continue_on_error=False propagates runner exceptions immediately.
+    with pytest.raises(RuntimeError, match="transient verifier crash"):
+        run_sleep_cycle(tasks, pool, flaky_runner, context_size=1)
+
+    # With continue_on_error=True, failed task is recorded and valid tasks still succeed.
+    emitted: list[str] = []
+    report = run_sleep_cycle(
+        tasks,
+        pool,
+        flaky_runner,
+        context_size=1,
+        continue_on_error=True,
+        on_observation=lambda obs: emitted.append(obs.task_id),
+    )
+    assert report.failed_task_ids == ("t-boom",)
+    assert report.tasks_evaluated == 2
+    assert set(emitted) == {"t-ok-1", "t-ok-2"}
+    assert all(obs.task_id != "t-boom" for obs in report.observations)
+
+
 def test_consequence_eval_benchmark_smoke(capsys: pytest.CaptureFixture[str]) -> None:
     """Verify disjoint train/held-out splits, equal budgets, and synthetic metrics."""
     repo_root = Path(__file__).resolve().parents[2]

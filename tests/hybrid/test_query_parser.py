@@ -183,6 +183,46 @@ class TestParseTemporalQuery:
         assert q_multi.cleaned_query == "Outages"
         assert len(q_multi.matched_phrases) == 2
 
+    def test_equal_between_and_disjoint_multi_phrase_never_produce_empty_window(
+        self,
+    ) -> None:
+        # Equal date-only between -> inclusive single-day window [start, start + 1 day)
+        q_day = parse_temporal_query(
+            "Audit between 2026-03-10 and 2026-03-10", reference_time=_REF
+        )
+        assert q_day.window_start == datetime(2026, 3, 10, 0, 0, tzinfo=timezone.utc)
+        assert q_day.window_end == datetime(2026, 3, 11, 0, 0, tzinfo=timezone.utc)
+        assert q_day.window_start < q_day.window_end
+        assert q_day.cleaned_query == "Audit"
+
+        # Equal timestamp between -> non-empty inclusive point window (window_end > window_start)
+        q_ts = parse_temporal_query(
+            "Trace between 2026-03-10T12:00:00Z and 2026-03-10T12:00:00Z",
+            reference_time=_REF,
+        )
+        assert q_ts.window_start == datetime(2026, 3, 10, 12, 0, 0, tzinfo=timezone.utc)
+        assert q_ts.window_end is not None
+        assert q_ts.window_start < q_ts.window_end
+        assert q_ts.valid_at == q_ts.window_start
+
+        # Disjoint relative/bounded phrases keep primary valid window (never empty/inverted)
+        q_disjoint_bounds = parse_temporal_query(
+            "Incidents since 2026-06-01 and before 2026-01-01", reference_time=_REF
+        )
+        assert q_disjoint_bounds.window_start == datetime(
+            2026, 6, 1, 0, 0, tzinfo=timezone.utc
+        )
+        assert q_disjoint_bounds.window_end is None
+        assert q_disjoint_bounds.cleaned_query == "Incidents"
+
+        q_disjoint_months = parse_temporal_query(
+            "Deploys in January 2026 and in May 2026", reference_time=_REF
+        )
+        assert q_disjoint_months.window_start is not None
+        assert q_disjoint_months.window_end is not None
+        assert q_disjoint_months.window_start < q_disjoint_months.window_end
+        assert q_disjoint_months.cleaned_query == "Deploys"
+
 
 class TestMatchesTags:
     def test_all_five_tag_match_modes(self) -> None:
