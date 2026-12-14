@@ -2,11 +2,11 @@
 title: MnemoCore Interactive Demo
 emoji: 🧠
 colorFrom: indigo
-colorTo: cyan
+colorTo: blue
 sdk: static
 pinned: false
 license: mit
-short_description: Interactive playground for MnemoCore v6.1 zero-dep SQLite AI agent memory
+short_description: Interactive demo for MnemoCore v6.1 zero-dep SQLite memory
 ---
 
 # MnemoCore Interactive Playground (`v6.1.0`)
