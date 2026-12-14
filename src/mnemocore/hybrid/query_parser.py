@@ -575,7 +575,7 @@ def parse_temporal_query(
     # [window_start, window_end) whenever both bounds exist.
     accepted.sort(key=lambda item: (-item[0], -item[1], item[2][0]))
     primary = accepted[0]
-    _prio, conf, _span, _phrase, valid_at, win_start, win_end = primary
+    _prio, conf, _span, _phrase, sel_valid_at, win_start, win_end = primary
     for extra in accepted[1:]:
         _ep, _ec, _es, _ephrase, e_valid, e_start, e_end = extra
         cand_start = (
@@ -600,21 +600,21 @@ def parse_temporal_query(
         if (
             win_end is None
             and e_end is not None
-            and valid_at == ref
+            and sel_valid_at == ref
             and e_valid is not None
         ):
-            valid_at = e_valid
+            sel_valid_at = e_valid
         win_start, win_end = cand_start, cand_end
 
     if (
         win_start is not None
         and win_end is not None
-        and valid_at is not None
+        and sel_valid_at is not None
         and win_start < win_end
     ):
         # Keep the anchor point inside the half-open valid window.
-        valid_at = min(
-            max(valid_at, win_start),
+        sel_valid_at = min(
+            max(sel_valid_at, win_start),
             _safe_subtract_timedelta(win_end, timedelta(microseconds=1)),
         )
 
@@ -625,7 +625,7 @@ def parse_temporal_query(
     return ParsedTemporalQuery(
         original_query=query,
         cleaned_query=cleaned,
-        valid_at=valid_at,
+        valid_at=sel_valid_at,
         window_start=win_start,
         window_end=win_end,
         matched_phrases=phrases,

@@ -920,3 +920,30 @@ def test_verify_chain_tail_truncation_and_anchor_detection():
             verify_chain(conn, "scope-trunc", expected_head_seq=-1)
         with pytest.raises(ValidationError, match="expected_head_seq"):
             verify_chain(conn, "scope-trunc", expected_head_seq=True)
+
+
+@pytest.mark.asyncio
+async def test_keyed_store_chain_stays_valid_across_provenance_paths(tmp_path):
+    """Regression: quarantine/restore/remember_derived wrote unkeyed entries."""
+    key = b"store-chain-key"
+    scope = MemoryScope(user_id="alice", agent_id="planner", project_id="keyed")
+    store = await SQLiteMemoryStore.open(tmp_path / "keyed.db", hmac_key=key)
+    try:
+        source = await store.remember(scope, "Deploy freeze starts Friday")
+        await store.quarantine(scope, source.id, reason="suspicious origin")
+        await store.restore(scope, source.id, reason="verified by operator")
+        await store.remember_derived(
+            scope,
+            "Summary: deploy freeze on Friday",
+            source_memory_ids=[source.id],
+        )
+
+        keyed = await store.verify_chain(scope)
+        assert keyed.keyed is True
+        assert keyed.valid is True, keyed
+        assert keyed.entry_count >= 4
+
+        unkeyed_view = await store.verify_chain(scope, hmac_key=b"wrong-key")
+        assert unkeyed_view.valid is False
+    finally:
+        await store.close()

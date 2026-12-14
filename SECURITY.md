@@ -51,15 +51,81 @@ by mode, and `verify_chain()` reports which mode it ran in via the result's
   then reports `truncated=True` (verified count below the anchored head seq)
   or a head-hash mismatch.
 
+## Content commitments (`verify_commitments()`)
+
+- `verify_commitments()` (store, `AgentMemory`, `SyncAgentMemory`, and
+  `mnemocore-v3 verify`) recomputes every memory's salted `content_hash` and
+  `metadata_hash` from the stored salt and row, and compares the commitment with
+  the earliest journal entry that minted it since the memory's last erasure
+  (only `remembered`/`superseded` entries anchor; forget, quarantine and
+  restore entries never do, and an `erased` entry resets the anchor). Edits to `memories.content` or
+  `memories.metadata_json` (including `provenance.source_trust` / `attested`)
+  are reported in `mismatched_ids`; memories without a commitment row are
+  reported in `missing_ids`.
+- **Unanchored memories are not invalid.** Memories migrated from schema v2
+  (no per-memory journal entry) and memories imported from a bundle (anchored
+  only by the bundle-level journal entry) are listed in `unanchored_ids`: their
+  row is checked against its commitment row, but there is no per-memory journal
+  anchor to compare against.
+- `mnemocore-v3 verify` prints `{"chain": ..., "commitments": ...}` and exits
+  `0` only if both the chain and the commitments are valid.
+- **Same limit as the unkeyed chain.** Without `hmac_key`, the chain and the
+  commitments protect against accidents and corruption, not against an attacker
+  with database write access, who can rewrite rows, commitments and journal
+  consistently. Defending against that needs `hmac_key` plus an external head
+  anchor (`expected_head_seq` / `expected_head_hash`).
+
+## Provenance trust on supersede and import
+
+- **`supersede` does not launder trust.** The replacement memory is always
+  `external_untrusted` with `attested=False`, exactly like a plain `remember`,
+  because its content is new and caller-supplied. `derived_from=(source.id,)`
+  and the source's caveats are still carried.
+- **Unsigned bundles are capped.** Without a verified `signing_key`, imported
+  memories are capped at `derived_summary` trust, marked with the
+  `imported-untrusted` caveat and `attested=False`; a record whose caveats would
+  overflow the cap raises `BundleError`.
+- **Unsigned bundles cannot overwrite existing blocks or create `read_only=True` blocks.** Blocks are rendered as
+  trusted frames, so an unsigned bundle may create new mutable (`read_only=False`) blocks,
+  cannot create `read_only=True` blocks, and never
+  overwrites an existing block whose content differs unless the caller passes
+  `overwrite_blocks=True`. Skipped blocks are counted in
+  `ImportReport.blocks_skipped`; an identical block is a no-op, not a skip.
+- **Import-time knowledge time.** Unsigned bundle imports clamp SQLite
+  `memory_lifecycle.known_from` and `memory_events.occurred_at` to
+  the import time, so an untrusted bundle cannot backdate when the SQLite store
+  learned a fact. `memories.created_at` preserves the original creation timestamp
+  from the bundle; note that associative `bitemporal_ppr` filters on
+  `record.created_at` rather than `memory_lifecycle.known_from`.
+- **`trust_ledger=True` trusts the bundle's utility data.** It works without a
+  signature (it is an explicit opt-in), so use it only for bundles you trust:
+  imported utility aggregates and per-model decisions influence ranking and
+  hiding.
+
 ## Physical erasure (`erase()`) — coverage and limits
 
 - `erase()` rewrites the database without the selected exact-scope memories
-  (plus the supersession component when `cascade=True`), rebuilds and optimizes
+  (plus the bidirectional `supersedes` component and all transitively derived
+  descendants when `cascade=True`), rebuilds and optimizes
   the FTS5 index, runs `VACUUM`, checks `integrity_check`/`foreign_key_check`,
-  fsyncs, atomically replaces the file, and removes stale `-wal`/`-shm`
-  sidecars. Regression tests scan the **raw file bytes**: a unique marker is
-  present before `erase()` and absent after `erase()` + `VACUUM`, including in
-  the FTS5 shadow tables (no erased content leaks through `VACUUM`).
+  fsyncs, scrubs the `<db>.hybrid.db` projection sidecar atomically before
+  committing the main database swap, atomically replaces the file, and removes
+  stale `-wal`/`-shm` sidecars. Regression tests scan the **raw file bytes**:
+  a unique marker is present before `erase()` and absent after `erase()` +
+  `VACUUM`, including in the FTS5 shadow tables (no erased content leaks
+  through `VACUUM`).
+- **Bidirectional `supersedes` and derived memories are part of the cascade.**
+  With `cascade=True`, `erase()` removes the full bidirectional `supersedes`
+  connected component **and** follows all transitively derived descendants
+  downstream (both explicit `derived_from` relations in `memory_relations` and
+  metadata-only `provenance.derived_from` links), so `remember_derived`
+  summaries of erased content are not left behind. It refuses with "Erasure
+  would leave dependent memories (supersession or derived); pass cascade=True"
+  when supersession or derived dependents exist and `cascade=True` was not
+  given. Erasing a derived summary does not pull in its sources.
+- **`os.replace` does not wipe old disk blocks.** The atomic swap replaces the
+  file, but the filesystem may keep the old file's blocks until they are
+  overwritten; see `docs/FORGETTING.md`.
 - **Memory blocks are scope-level and not covered by per-memory erasure.**
   `memory_blocks` / `memory_block_owners` are shared scope-wide prompt blocks,
   not per-memory records. They are intentionally **not** redacted by a
@@ -72,6 +138,13 @@ by mode, and `verify_chain()` reports which mode it ran in via the result's
   erasure. On Windows, lock acquisition retries `EDEADLK` with exponential
   backoff from 50 ms up to 2 s plus jitter, for a bounded number of attempts;
   on POSIX it uses `fcntl.flock` and is unchanged.
+
+## MCP outcome attribution
+
+`memory_record_outcome` binds `model_id` to the session model identity (the
+pinned `--model`, otherwise `clientInfo.name` from `initialize`). A `model_id`
+that differs from it is rejected, and any `model_id` is rejected when the
+session has no identity; omitting `model_id` records under the session model (empty if the session has no identity).
 
 ## Security Best Practices for Users
 

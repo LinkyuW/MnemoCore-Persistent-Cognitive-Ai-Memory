@@ -373,7 +373,9 @@ def test_cli_verify_manifest_blocks_export_import(tmp_path: Path) -> None:
         )
         == 0
     )
-    assert json.loads(out_verify.getvalue())["valid"] is True
+    verify_payload = json.loads(out_verify.getvalue())
+    assert verify_payload["chain"]["valid"] is True
+    assert verify_payload["commitments"]["valid"] is True
 
     out_manifest = io.StringIO()
     assert (

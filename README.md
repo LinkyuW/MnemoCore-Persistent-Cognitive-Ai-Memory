@@ -23,11 +23,11 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
 - **Pinned Core Memory Blocks**: Always-in-context named blocks (`upsert_block`, `append_block`, `replace_block`) with `char_limit`, `read_only` immutable directives, optional `owner_agent_id` single-writer locks, and optimistic CAS `expected_version` concurrency control.
 - **Prompt-Cache-Stable Context Compiler**: `compile_cache_stable_context()` / `CacheStableContextCompiler` pair `<25 KB / 200-line` pinned boot blocks with an append-only active observation log, explicit `CACHE_BREAKPOINT_MARKER`, and a `pack_context()` dynamic per-turn tail (`measure_prefix_stability()`).
 - **OWASP ASI06 Provenance Anti-Laundering & Quarantine Forensics**: Monotonic taint propagation (`remember_derived()`, `SourceTrust`, `derive_provenance()`), caveat preservation, and reversible `quarantine()` / `restore()` / `trace_downstream()` blast-radius inspection (`MemoryStatus.QUARANTINED`).
-- **Provable Forgetting & Hash-Chained Audit Journal**: Every scope maintains an immutable, content-free SHA-256 hash chain (`verify_chain()`) and self-hashing `StoreManifest` (`manifest()`) backed by 256-bit salted content commitments—`erase()` physically destroys salts and utility rows while keeping `verify_chain()` valid.
-- **Portable Hash-Verified Bundles (`mnemocore.portable/1`)**: Export and verify canonical JSON bundles (`export_bundle` / `verify_bundle` / `import_bundle`) with atomic `AdmissionFilter` secret scanning across all fields and `trust_ledger=False` anti-poisoning defaults.
+- **Provable Forgetting & Hash-Chained Audit Journal**: Every scope maintains an immutable, content-free SHA-256 hash chain (`verify_chain()`) and self-hashing `StoreManifest` (`manifest()`) backed by 256-bit salted content commitments—`erase()` physically destroys salts and utility rows while keeping `verify_chain()` valid; `verify_commitments()` recomputes every salted commitment against the stored rows, and against per-memory journal anchors where they exist.
+- **Portable Hash-Verified Bundles (`mnemocore.portable/1`)**: Export and verify canonical JSON bundles (`export_bundle` / `verify_bundle` / `import_bundle`) with atomic `AdmissionFilter` secret scanning across all fields and `trust_ledger=False` anti-poisoning defaults; unsigned bundles cannot overwrite existing pinned blocks (`overwrite_blocks=False`) or backdate knowledge time.
 - **Counterfactual Utility Ledger & Sleep-with-Ground-Truth**: `UtilityLedger` tracks Beta posteriors across global, situation, and per-`(model, agent)` contexts (online outcomes carry zero ranking weight), while `run_sleep_cycle()` runs deterministic leave-one-out, add-one, and promotion probes to retire poisoned memories and hide model-harmful notes per model (`hidden_for`).
 - **Bitemporal truth & Zero-LLM Hybrid Retrieval**:
-  - **FTS5 availability note**: Core SQLite `AgentMemory` recall requires SQLite builds compiled with `fts5`; standalone `hybrid.ScopedFTSIndex` automatically falls back to a pure-Python BM25 scorer when `fts5` is unavailable.
+  - **FTS5 availability note**: Core SQLite `AgentMemory` recall requires SQLite builds compiled with `fts5`; standalone `hybrid.ScopedFTSIndex` automatically falls back to a pure-Python BM25 scorer when `fts5` is unavailable. The fallback gives the same exact-scope isolation, but its scores are not identical to FTS5 (different IDF formula, stopword removal, and no diacritic folding).
   - **`ScopedHDVCache` & 10k+ scale retrieval (v6.1.0)**: Bounded exact-scope LRU BinaryHDV cache paired with bit-parallel `BinaryHDV.encode()` (`0.20 ms/record`, **31.5× faster**), 2-stage FTS5 candidate prefiltering above `1,000` records (`16.2×` cold / `5.9×` warm speedup at `10k`), opt-in `SemanticEmbedder` / `ScopedEmbeddingCache` / `FastEmbedAdapter` (`mnemocore[semantic]`), kind-aware `DecayConfig.kind_aware()`, rank-space RRF boosting, score-shape abstention, and conformal risk control.
   - **Order-invariant submodular packing**: `pack_context()` with `compute_idf_term_weights()` and `evaluate_packed_utility()` selects diverse memories within strict token budgets.
   - **Zero-LLM Associative Graph & NL Temporal Parsing**: `extract_entities()` + `infer_associative_edges()` automatically link `co_entity`, session `follows`, and BinaryHDV `similar_to` edges for `bitemporal_ppr()`, while `parse_temporal_query()`, `matches_tags()` (5 modes), and `compile_metadata_filter()` power natural-language temporal and structured queries.
@@ -70,7 +70,7 @@ with SyncAgentMemory.open("demo.db", scope=MemoryScope(user_id="dev", agent_id="
 ```
 
 Explore more:
-- **Interactive Browser Demo**: [Hugging Face Space (`Granis87/MnemoCore-Demo`)](https://huggingface.co/spaces/Granis87/MnemoCore-Demo) ([source](spaces/hf_demo/app.py))
+- **Interactive Browser Demo**: [Hugging Face Space (`Granis87/MnemoCore-Demo`)](https://huggingface.co/spaces/Granis87/MnemoCore-Demo) ([source](spaces/hf_static/index.html))
 - **Runnable Synthetic MCP Review Demo**: `PYTHONIOENCODING=cp1252 PYTHONPATH=src python examples/assisted_memory_review_demo.py`
 - **Benchmarks & Guides**: [Reproducible Benchmarks](#reproducible-benchmarks) · [Documentation](#documentation--optional-http-api)
 
@@ -245,7 +245,7 @@ mnemocore-v3 --db ./memory.db --tenant local --user default --agent default mcp 
 
 ### 1. Retrieval & Abstention Benchmark (`benchmarks/retrieval_eval.py`)
 
-Run the pure-stdlib synthetic benchmark locally (~17 s, zero external services required):
+Run the pure-stdlib synthetic benchmark locally (`< 1 s`, zero external services required):
 
 ```bash
 PYTHONPATH=src python benchmarks/retrieval_eval.py

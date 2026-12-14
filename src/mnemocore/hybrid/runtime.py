@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import sqlite3
+import statistics
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
@@ -23,7 +24,7 @@ from mnemocore.agent_memory import (
 )
 from mnemocore.agent_memory.sqlite_writes import _connection_scope
 
-from .associative import AssociativeHit, RelationEdge, bitemporal_ppr
+from .associative import AssociativeHit, bitemporal_ppr
 from .contracts import (
     SCORING_VERSION,
     ExactScopeError,
@@ -32,7 +33,7 @@ from .contracts import (
     RetrievalRequest,
 )
 from .fts_index import ScopedFTSIndex
-from .graph_builder import infer_associative_edges
+from .graph_builder import ScopedGraphIndex, infer_associative_edges
 from .planner import (
     RetrievalPlan,
     filter_records_by_temporal_plan,
@@ -45,6 +46,7 @@ from .plans import (
     ValidatedPlan,
     validate_plan,
 )
+from .projection_store import ScopedProjectionStore
 from .retrieval import (
     AbstentionConfig,
     AbstentionDecision,
@@ -52,6 +54,8 @@ from .retrieval import (
     DecayConfig,
     FusionMode,
     HybridRetriever,
+    evaluate_abstention,
+    informative_query_coverage,
     lexical_similarity,
 )
 from .semantic import ScopedEmbeddingCache, SemanticEmbedder
@@ -351,6 +355,7 @@ def _execute_planned_retrieval(
     kind_filter: MemoryKind | None,
     candidate_budget: int,
     active_records: tuple[MemoryRecord, ...],
+    graph_active_records: tuple[MemoryRecord, ...],
     superseded_records: tuple[MemoryRecord, ...],
     fts_index: ScopedFTSIndex,
     vector_cache: ScopedHDVCache,
@@ -360,12 +365,13 @@ def _execute_planned_retrieval(
     enable_planning: bool,
     enable_ppr: bool,
     ppr_weight: float,
-    cached_edges: tuple[RelationEdge, ...] | None,
+    graph_index: ScopedGraphIndex,
+    watermark: tuple[int, int, str] | None,
     reference_time: datetime | None,
     utility_scores: Mapping[str, float] | None,
     utility_weight: float,
     abstention_override: AbstentionConfig | None,
-) -> tuple[PlannedRetrievalResponse, tuple[RelationEdge, ...] | None]:
+) -> PlannedRetrievalResponse:
     plan = plan_retrieval(
         query,
         reference_time=reference_time,
@@ -404,9 +410,24 @@ def _execute_planned_retrieval(
     stage1_limit = max(limit * 3, 20) if (enable_ppr and plan.use_ppr) else limit
     request = RetrievalRequest(scope=scope, query=effective_query, limit=stage1_limit)
 
+    effective_abstention = (
+        retriever._abstention if abstention_override is None else abstention_override
+    )
+    defer_abstention = bool(
+        effective_abstention.enabled
+        and enable_planning
+        and enable_ppr
+        and plan.use_ppr
+        and ppr_weight > 0.0
+        and len(visible_records) >= 2
+    )
+    stage1_abstention = (
+        AbstentionConfig(enabled=False) if defer_abstention else abstention_override
+    )
+
     active_retriever = (
         retriever
-        if abstention_override is None
+        if stage1_abstention is None
         else HybridRetriever(
             fusion_mode=retriever._fusion_mode,
             fts_weight=retriever._fts_weight,
@@ -415,12 +436,13 @@ def _execute_planned_retrieval(
             rrf_k=retriever._rrf_k,
             hdv_min_similarity=retriever._hdv_min_similarity,
             use_fts5=retriever._use_fts5,
-            abstention=abstention_override,
+            abstention=stage1_abstention,
             prefilter_threshold=retriever._prefilter_threshold,
             prefilter_max_candidates=retriever._prefilter_max_candidates,
             prefilter_recent_fallback=retriever._prefilter_recent_fallback,
             embedder=retriever._embedder,
             semantic_weight=retriever._semantic_weight,
+            semantic_screen_k=retriever._semantic_screen_k,
         )
     )
 
@@ -448,7 +470,6 @@ def _execute_planned_retrieval(
 
     ppr_hits: tuple[AssociativeHit, ...] = ()
     final_results = response.results
-    updated_edges = cached_edges
 
     if (
         not response.abstained
@@ -459,14 +480,27 @@ def _execute_planned_retrieval(
         and len(visible_records) >= 2
         and response.results
     ):
-        if temporal_active or kind_filter is not None or hidden_set:
-            edges = infer_associative_edges(visible_records, hdv_cache=vector_cache)
-        else:
-            if updated_edges is None:
-                updated_edges = infer_associative_edges(
-                    active_records, hdv_cache=vector_cache
-                )
-            edges = updated_edges
+        edges = graph_index.sync_records(
+            graph_active_records,
+            hdv_cache=vector_cache,
+            watermark=watermark,
+        )
+        if temporal_active and superseded_records:
+            # Ephemeral historical overlay: avoid thrashing persistent active-only
+            # graph_index state when alternating temporal and normal queries.
+            overlay_pool = tuple(
+                {r.id: r for r in (*visible_records, *superseded_records)}.values()
+            )
+            overlay_edges = infer_associative_edges(
+                overlay_pool, hdv_cache=vector_cache
+            )
+            if overlay_edges:
+                edge_map = {
+                    (e.source_id, e.target_id, e.relation_type): e for e in edges
+                }
+                for e in overlay_edges:
+                    edge_map.setdefault((e.source_id, e.target_id, e.relation_type), e)
+                edges = tuple(edge_map.values())
 
         if edges:
             seed_scores = {
@@ -495,17 +529,126 @@ def _execute_planned_retrieval(
                 )
 
     final_results = tuple(final_results[:limit])
-    return (
-        PlannedRetrievalResponse(
-            results=final_results,
-            plan=plan,
-            abstained=response.abstained,
-            abstention=response.abstention,
-            fts_backend=response.fts_backend,
-            candidate_count=candidate_count,
-            ppr_hits=ppr_hits,
-        ),
-        updated_edges,
+    final_abstained = response.abstained
+    final_abstention = response.abstention
+
+    if defer_abstention:
+        if not final_results:
+            final_abstention = AbstentionDecision(
+                abstained=True,
+                reason="no_candidates",
+                top_score=0.0,
+                margin=0.0,
+            )
+            final_abstained = True
+        else:
+            top = final_results[0]
+            second_score = final_results[1].score if len(final_results) > 1 else 0.0
+            margin = round(max(0.0, top.score - second_score), 6)
+            if top.lexical_score > 0.0:
+                if top.score < effective_abstention.min_top_score:
+                    final_abstention = AbstentionDecision(
+                        abstained=True,
+                        reason="below_score_floor",
+                        top_score=top.score,
+                        margin=margin,
+                    )
+                    final_abstained = True
+                else:
+                    combined_evidence = (
+                        " ".join(r.memory.content for r in final_results)
+                        if bool(ppr_hits)
+                        else top.memory.content
+                    )
+                    matched, total, coverage = informative_query_coverage(
+                        effective_query, combined_evidence
+                    )
+                    if (
+                        total >= 2
+                        and effective_abstention.require_multi_term_match
+                        and matched < 2
+                    ) or (
+                        total >= 1
+                        and coverage < effective_abstention.min_query_term_coverage
+                    ):
+                        final_abstention = AbstentionDecision(
+                            abstained=True,
+                            reason="insufficient_query_coverage",
+                            top_score=top.score,
+                            margin=margin,
+                        )
+                        final_abstained = True
+                    else:
+                        final_abstention = AbstentionDecision(
+                            abstained=False,
+                            reason="confident",
+                            top_score=top.score,
+                            margin=margin,
+                        )
+                        final_abstained = False
+            else:
+                # Non-lexical (semantic/HDV-only) multi-hop query: rely on stage-1
+                # raw semantic/HDV confidence gate.
+                sem_check = evaluate_abstention(
+                    response.results,
+                    effective_abstention,
+                    has_lexical_evidence=False,
+                    query=effective_query,
+                )
+                # Note: if semantic embedder backed stage-1, check if stage-1
+                # would have passed with semantic_scores by inspecting score floor.
+                if (
+                    retriever._embedder is not None
+                    and retriever._semantic_weight > 0.0
+                    and response.results
+                    and response.results[0].score
+                    >= effective_abstention.min_hdv_only_score
+                    * retriever._semantic_weight
+                ):
+                    if (
+                        len(response.results)
+                        >= effective_abstention.min_flat_candidates
+                    ):
+                        med_score = statistics.median(r.score for r in response.results)
+                        spread = response.results[0].score - med_score
+                        if spread < effective_abstention.min_spread:
+                            final_abstention = AbstentionDecision(
+                                abstained=True,
+                                reason="flat_score_distribution",
+                                top_score=top.score,
+                                margin=round(max(0.0, spread), 6),
+                            )
+                            final_abstained = True
+                        else:
+                            final_abstention = AbstentionDecision(
+                                abstained=False,
+                                reason="confident",
+                                top_score=top.score,
+                                margin=margin,
+                            )
+                            final_abstained = False
+                    else:
+                        final_abstention = AbstentionDecision(
+                            abstained=False,
+                            reason="confident",
+                            top_score=top.score,
+                            margin=margin,
+                        )
+                        final_abstained = False
+                else:
+                    final_abstention = sem_check
+                    final_abstained = sem_check.abstained
+        if final_abstained:
+            final_results = ()
+
+    return PlannedRetrievalResponse(
+        results=final_results,
+        plan=plan,
+        abstained=final_abstained,
+        abstention=final_abstention,
+        fts_backend=response.fts_backend,
+        candidate_count=candidate_count,
+        ppr_hits=ppr_hits,
     )
 
 
@@ -527,39 +670,78 @@ class HybridMemoryRuntime:
         prefilter_threshold: int = DEFAULT_RUNTIME_PREFILTER_THRESHOLD,
         embedder: SemanticEmbedder | None = None,
         semantic_weight: float = 0.0,
+        projection_store: ScopedProjectionStore | None = None,
+        persist_projections: bool = False,
+        owns_projection_store: bool = False,
     ) -> None:
         if not isinstance(memory, AgentMemory):
             raise TypeError("memory must be an AgentMemory")
         if not isinstance(scope, MemoryScope):
             raise TypeError("scope must be a MemoryScope")
+        if not isinstance(owns_projection_store, bool):
+            raise TypeError("owns_projection_store must be a bool")
         _require_client_scope(memory, scope)
-        self._memory = memory
-        self._scope = scope
-        self._candidate_budget = _validate_candidate_budget(candidate_budget)
-        self._enable_planning = bool(enable_planning)
-        self._enable_ppr = bool(enable_ppr)
-        self._ppr_weight = _validate_ppr_weight(ppr_weight)
-        self._decay = decay
-        self._vector_cache = ScopedHDVCache(scope)
-        self._embedding_cache = (
-            ScopedEmbeddingCache(scope) if embedder is not None else None
-        )
-        self._fts_index = ScopedFTSIndex(scope)
-        self._retriever = HybridRetriever(
-            fusion_mode=fusion_mode,
-            abstention=(
-                AbstentionConfig(enabled=False) if abstention is None else abstention
-            ),
-            prefilter_threshold=prefilter_threshold,
-            embedder=embedder,
-            semantic_weight=semantic_weight,
-        )
-        self._cached_watermark: tuple[int, int, str] | None = None
-        self._cached_active_records: tuple[MemoryRecord, ...] = ()
-        self._cached_superseded_records: tuple[MemoryRecord, ...] = ()
-        self._superseded_loaded: bool = False
-        self._cached_edges: tuple[RelationEdge, ...] | None = None
-        self._last_retrieval_observability = RetrievalObservability(candidate_count=0)
+        if projection_store is not None:
+            if not isinstance(projection_store, ScopedProjectionStore):
+                raise TypeError("projection_store must be a ScopedProjectionStore")
+            if projection_store.scope != scope:
+                raise ExactScopeError(
+                    "projection_store scope does not match the runtime scope"
+                )
+        owned_projection_store: ScopedProjectionStore | None = None
+        active_projection_store = projection_store
+        if active_projection_store is None and persist_projections:
+            store_path = getattr(memory._store, "_path", None)
+            if isinstance(store_path, Path) and str(store_path) != ":memory:":
+                owned_projection_store = ScopedProjectionStore.for_main_db(
+                    store_path, scope=scope
+                )
+                active_projection_store = owned_projection_store
+
+        try:
+            self._memory = memory
+            self._scope = scope
+            self._candidate_budget = _validate_candidate_budget(candidate_budget)
+            self._enable_planning = bool(enable_planning)
+            self._enable_ppr = bool(enable_ppr)
+            self._ppr_weight = _validate_ppr_weight(ppr_weight)
+            self._decay = decay
+            self._projection_store = active_projection_store
+            self._owns_projection_store = owned_projection_store is not None or (
+                active_projection_store is not None and owns_projection_store
+            )
+            self._vector_cache = ScopedHDVCache(scope)
+            self._embedding_cache = (
+                ScopedEmbeddingCache(scope, projection_store=active_projection_store)
+                if embedder is not None
+                else None
+            )
+            self._fts_index = ScopedFTSIndex(scope)
+            self._graph_index = ScopedGraphIndex(
+                scope, projection_store=active_projection_store
+            )
+            self._retriever = HybridRetriever(
+                fusion_mode=fusion_mode,
+                abstention=(
+                    AbstentionConfig(enabled=False)
+                    if abstention is None
+                    else abstention
+                ),
+                prefilter_threshold=prefilter_threshold,
+                embedder=embedder,
+                semantic_weight=semantic_weight,
+            )
+            self._cached_watermark: tuple[int, int, str] | None = None
+            self._cached_active_records: tuple[MemoryRecord, ...] = ()
+            self._cached_superseded_records: tuple[MemoryRecord, ...] = ()
+            self._superseded_loaded: bool = False
+            self._last_retrieval_observability = RetrievalObservability(
+                candidate_count=0
+            )
+        except BaseException:
+            if owned_projection_store is not None:
+                owned_projection_store.close()
+            raise
 
     @classmethod
     async def open(
@@ -577,22 +759,33 @@ class HybridMemoryRuntime:
         prefilter_threshold: int = DEFAULT_RUNTIME_PREFILTER_THRESHOLD,
         embedder: SemanticEmbedder | None = None,
         semantic_weight: float = 0.0,
+        projection_store: ScopedProjectionStore | None = None,
+        persist_projections: bool = False,
+        owns_projection_store: bool = False,
     ) -> "HybridMemoryRuntime":
         """Open a runtime around a single scope-bound AgentMemory client."""
-        return cls(
-            await AgentMemory.open(path, scope=scope),
-            scope=scope,
-            candidate_budget=candidate_budget,
-            fusion_mode=fusion_mode,
-            abstention=abstention,
-            decay=decay,
-            enable_planning=enable_planning,
-            enable_ppr=enable_ppr,
-            ppr_weight=ppr_weight,
-            prefilter_threshold=prefilter_threshold,
-            embedder=embedder,
-            semantic_weight=semantic_weight,
-        )
+        memory = await AgentMemory.open(path, scope=scope)
+        try:
+            return cls(
+                memory,
+                scope=scope,
+                candidate_budget=candidate_budget,
+                fusion_mode=fusion_mode,
+                abstention=abstention,
+                decay=decay,
+                enable_planning=enable_planning,
+                enable_ppr=enable_ppr,
+                ppr_weight=ppr_weight,
+                prefilter_threshold=prefilter_threshold,
+                embedder=embedder,
+                semantic_weight=semantic_weight,
+                projection_store=projection_store,
+                persist_projections=persist_projections,
+                owns_projection_store=owns_projection_store,
+            )
+        except BaseException:
+            await memory.close()
+            raise
 
     @property
     def last_retrieval_observability(self) -> RetrievalObservability:
@@ -609,10 +802,19 @@ class HybridMemoryRuntime:
         """Return this runtime's ephemeral exact-scope FTS5/BM25 projection."""
         return self._fts_index
 
+    @property
+    def graph_index(self) -> ScopedGraphIndex:
+        """Return this runtime's incremental exact-scope associative graph index."""
+        return self._graph_index
+
+    @property
+    def projection_store(self) -> ScopedProjectionStore | None:
+        """Return this runtime's optional sidecar projection store."""
+        return self._projection_store
+
     def _invalidate_projections(self) -> None:
         self._cached_watermark = None
         self._superseded_loaded = False
-        self._cached_edges = None
 
     async def _page_records(
         self,
@@ -655,11 +857,11 @@ class HybridMemoryRuntime:
         self._cached_active_records = active_records
         self._cached_superseded_records = ()
         self._superseded_loaded = False
-        self._cached_edges = None
         self._fts_index.rebuild(active_records)
         self._vector_cache.sync_with(active_records)
         if self._embedding_cache is not None:
             self._embedding_cache.sync_with(active_records)
+        self._graph_index.prune_missing({rec.id for rec in active_records})
         self._cached_watermark = current_watermark
 
     async def active_records_snapshot(self) -> tuple[MemoryRecord, ...]:
@@ -714,7 +916,7 @@ class HybridMemoryRuntime:
             )
             self._superseded_loaded = True
 
-        planned_response, updated_edges = _execute_planned_retrieval(
+        planned_response = _execute_planned_retrieval(
             scope=request.scope,
             query=request.query,
             limit=request.limit,
@@ -722,6 +924,7 @@ class HybridMemoryRuntime:
             kind_filter=kind_filter,
             candidate_budget=self._candidate_budget,
             active_records=active_pool,
+            graph_active_records=self._cached_active_records,
             superseded_records=self._cached_superseded_records,
             fts_index=self._fts_index,
             vector_cache=self._vector_cache,
@@ -731,14 +934,13 @@ class HybridMemoryRuntime:
             enable_planning=self._enable_planning,
             enable_ppr=self._enable_ppr,
             ppr_weight=self._ppr_weight,
-            cached_edges=self._cached_edges,
+            graph_index=self._graph_index,
+            watermark=self._cached_watermark,
             reference_time=reference_time,
             utility_scores=utility_scores,
             utility_weight=utility_weight,
             abstention_override=abstention,
         )
-        if updated_edges is not None:
-            self._cached_edges = updated_edges
 
         self._last_retrieval_observability = RetrievalObservability(
             candidate_count=planned_response.candidate_count,
@@ -788,7 +990,24 @@ class HybridMemoryRuntime:
         record = await self._memory.remember(
             content, kind=kind, metadata=metadata, confidence=confidence
         )
-        self._invalidate_projections()
+        watermark_fn = getattr(self._memory._store, "scope_watermark", None)
+        if (
+            self._cached_watermark is not None
+            and len(self._cached_active_records) < self._candidate_budget
+            and callable(watermark_fn)
+        ):
+            post_wm = await watermark_fn(self._scope)
+            if (
+                post_wm[0] == self._cached_watermark[0] + 1
+                and post_wm[1] == self._cached_watermark[1] + 1
+            ):
+                self._cached_active_records = (record, *self._cached_active_records)
+                self._fts_index.upsert(record)
+                self._cached_watermark = post_wm
+            else:
+                self._invalidate_projections()
+        else:
+            self._invalidate_projections()
         return record
 
     async def get(self, memory_id: str) -> MemoryRecord:
@@ -803,7 +1022,26 @@ class HybridMemoryRuntime:
         self._vector_cache.invalidate(memory_id)
         if self._embedding_cache is not None:
             self._embedding_cache.invalidate(memory_id)
-        self._invalidate_projections()
+        self._graph_index.invalidate(memory_id)
+        watermark_fn = getattr(self._memory._store, "scope_watermark", None)
+        if (
+            self._cached_watermark is not None
+            and len(self._cached_active_records) < self._candidate_budget
+            and callable(watermark_fn)
+        ):
+            post_wm = await watermark_fn(self._scope)
+            if post_wm[0] == self._cached_watermark[0] + 1 and post_wm[1] == max(
+                0, self._cached_watermark[1] - 1
+            ):
+                self._cached_active_records = tuple(
+                    r for r in self._cached_active_records if r.id != memory_id
+                )
+                self._fts_index.delete(memory_id)
+                self._cached_watermark = post_wm
+            else:
+                self._invalidate_projections()
+        else:
+            self._invalidate_projections()
         return record
 
     async def apply(self, plan: CognitivePlan | ValidatedPlan) -> PlanApplyReceipt:
@@ -831,6 +1069,8 @@ class HybridMemoryRuntime:
         if self._embedding_cache is not None:
             self._embedding_cache.clear()
         self._fts_index.close()
+        if self._owns_projection_store and self._projection_store is not None:
+            self._projection_store.close()
         await self._memory.close()
 
     async def __aenter__(self) -> "HybridMemoryRuntime":
@@ -858,39 +1098,78 @@ class SyncHybridMemoryRuntime:
         prefilter_threshold: int = DEFAULT_RUNTIME_PREFILTER_THRESHOLD,
         embedder: SemanticEmbedder | None = None,
         semantic_weight: float = 0.0,
+        projection_store: ScopedProjectionStore | None = None,
+        persist_projections: bool = False,
+        owns_projection_store: bool = False,
     ) -> None:
         if not isinstance(memory, SyncAgentMemory):
             raise TypeError("memory must be a SyncAgentMemory")
         if not isinstance(scope, MemoryScope):
             raise TypeError("scope must be a MemoryScope")
+        if not isinstance(owns_projection_store, bool):
+            raise TypeError("owns_projection_store must be a bool")
         _require_client_scope(memory._client, scope)
-        self._memory = memory
-        self._scope = scope
-        self._candidate_budget = _validate_candidate_budget(candidate_budget)
-        self._enable_planning = bool(enable_planning)
-        self._enable_ppr = bool(enable_ppr)
-        self._ppr_weight = _validate_ppr_weight(ppr_weight)
-        self._decay = decay
-        self._vector_cache = ScopedHDVCache(scope)
-        self._embedding_cache = (
-            ScopedEmbeddingCache(scope) if embedder is not None else None
-        )
-        self._fts_index = ScopedFTSIndex(scope)
-        self._retriever = HybridRetriever(
-            fusion_mode=fusion_mode,
-            abstention=(
-                AbstentionConfig(enabled=False) if abstention is None else abstention
-            ),
-            prefilter_threshold=prefilter_threshold,
-            embedder=embedder,
-            semantic_weight=semantic_weight,
-        )
-        self._cached_watermark: tuple[int, int, str] | None = None
-        self._cached_active_records: tuple[MemoryRecord, ...] = ()
-        self._cached_superseded_records: tuple[MemoryRecord, ...] = ()
-        self._superseded_loaded: bool = False
-        self._cached_edges: tuple[RelationEdge, ...] | None = None
-        self._last_retrieval_observability = RetrievalObservability(candidate_count=0)
+        if projection_store is not None:
+            if not isinstance(projection_store, ScopedProjectionStore):
+                raise TypeError("projection_store must be a ScopedProjectionStore")
+            if projection_store.scope != scope:
+                raise ExactScopeError(
+                    "projection_store scope does not match the runtime scope"
+                )
+        owned_projection_store: ScopedProjectionStore | None = None
+        active_projection_store = projection_store
+        if active_projection_store is None and persist_projections:
+            store_path = getattr(memory._client._store, "_path", None)
+            if isinstance(store_path, Path) and str(store_path) != ":memory:":
+                owned_projection_store = ScopedProjectionStore.for_main_db(
+                    store_path, scope=scope
+                )
+                active_projection_store = owned_projection_store
+
+        try:
+            self._memory = memory
+            self._scope = scope
+            self._candidate_budget = _validate_candidate_budget(candidate_budget)
+            self._enable_planning = bool(enable_planning)
+            self._enable_ppr = bool(enable_ppr)
+            self._ppr_weight = _validate_ppr_weight(ppr_weight)
+            self._decay = decay
+            self._projection_store = active_projection_store
+            self._owns_projection_store = owned_projection_store is not None or (
+                active_projection_store is not None and owns_projection_store
+            )
+            self._vector_cache = ScopedHDVCache(scope)
+            self._embedding_cache = (
+                ScopedEmbeddingCache(scope, projection_store=active_projection_store)
+                if embedder is not None
+                else None
+            )
+            self._fts_index = ScopedFTSIndex(scope)
+            self._graph_index = ScopedGraphIndex(
+                scope, projection_store=active_projection_store
+            )
+            self._retriever = HybridRetriever(
+                fusion_mode=fusion_mode,
+                abstention=(
+                    AbstentionConfig(enabled=False)
+                    if abstention is None
+                    else abstention
+                ),
+                prefilter_threshold=prefilter_threshold,
+                embedder=embedder,
+                semantic_weight=semantic_weight,
+            )
+            self._cached_watermark: tuple[int, int, str] | None = None
+            self._cached_active_records: tuple[MemoryRecord, ...] = ()
+            self._cached_superseded_records: tuple[MemoryRecord, ...] = ()
+            self._superseded_loaded: bool = False
+            self._last_retrieval_observability = RetrievalObservability(
+                candidate_count=0
+            )
+        except BaseException:
+            if owned_projection_store is not None:
+                owned_projection_store.close()
+            raise
 
     @classmethod
     def open(
@@ -908,21 +1187,32 @@ class SyncHybridMemoryRuntime:
         prefilter_threshold: int = DEFAULT_RUNTIME_PREFILTER_THRESHOLD,
         embedder: SemanticEmbedder | None = None,
         semantic_weight: float = 0.0,
+        projection_store: ScopedProjectionStore | None = None,
+        persist_projections: bool = False,
+        owns_projection_store: bool = False,
     ) -> "SyncHybridMemoryRuntime":
-        return cls(
-            SyncAgentMemory.open(path, scope=scope),
-            scope=scope,
-            candidate_budget=candidate_budget,
-            fusion_mode=fusion_mode,
-            abstention=abstention,
-            decay=decay,
-            enable_planning=enable_planning,
-            enable_ppr=enable_ppr,
-            ppr_weight=ppr_weight,
-            prefilter_threshold=prefilter_threshold,
-            embedder=embedder,
-            semantic_weight=semantic_weight,
-        )
+        memory = SyncAgentMemory.open(path, scope=scope)
+        try:
+            return cls(
+                memory,
+                scope=scope,
+                candidate_budget=candidate_budget,
+                fusion_mode=fusion_mode,
+                abstention=abstention,
+                decay=decay,
+                enable_planning=enable_planning,
+                enable_ppr=enable_ppr,
+                ppr_weight=ppr_weight,
+                prefilter_threshold=prefilter_threshold,
+                embedder=embedder,
+                semantic_weight=semantic_weight,
+                projection_store=projection_store,
+                persist_projections=persist_projections,
+                owns_projection_store=owns_projection_store,
+            )
+        except BaseException:
+            memory.close()
+            raise
 
     @property
     def last_retrieval_observability(self) -> RetrievalObservability:
@@ -939,10 +1229,19 @@ class SyncHybridMemoryRuntime:
         """Return this runtime's ephemeral exact-scope FTS5/BM25 projection."""
         return self._fts_index
 
+    @property
+    def graph_index(self) -> ScopedGraphIndex:
+        """Return this runtime's incremental exact-scope associative graph index."""
+        return self._graph_index
+
+    @property
+    def projection_store(self) -> ScopedProjectionStore | None:
+        """Return this runtime's optional sidecar projection store."""
+        return self._projection_store
+
     def _invalidate_projections(self) -> None:
         self._cached_watermark = None
         self._superseded_loaded = False
-        self._cached_edges = None
 
     def _page_records(
         self,
@@ -985,11 +1284,11 @@ class SyncHybridMemoryRuntime:
         self._cached_active_records = active_records
         self._cached_superseded_records = ()
         self._superseded_loaded = False
-        self._cached_edges = None
         self._fts_index.rebuild(active_records)
         self._vector_cache.sync_with(active_records)
         if self._embedding_cache is not None:
             self._embedding_cache.sync_with(active_records)
+        self._graph_index.prune_missing({rec.id for rec in active_records})
         self._cached_watermark = current_watermark
 
     def active_records_snapshot(self) -> tuple[MemoryRecord, ...]:
@@ -1044,7 +1343,7 @@ class SyncHybridMemoryRuntime:
             )
             self._superseded_loaded = True
 
-        planned_response, updated_edges = _execute_planned_retrieval(
+        planned_response = _execute_planned_retrieval(
             scope=request.scope,
             query=request.query,
             limit=request.limit,
@@ -1052,6 +1351,7 @@ class SyncHybridMemoryRuntime:
             kind_filter=kind_filter,
             candidate_budget=self._candidate_budget,
             active_records=active_pool,
+            graph_active_records=self._cached_active_records,
             superseded_records=self._cached_superseded_records,
             fts_index=self._fts_index,
             vector_cache=self._vector_cache,
@@ -1061,14 +1361,13 @@ class SyncHybridMemoryRuntime:
             enable_planning=self._enable_planning,
             enable_ppr=self._enable_ppr,
             ppr_weight=self._ppr_weight,
-            cached_edges=self._cached_edges,
+            graph_index=self._graph_index,
+            watermark=self._cached_watermark,
             reference_time=reference_time,
             utility_scores=utility_scores,
             utility_weight=utility_weight,
             abstention_override=abstention,
         )
-        if updated_edges is not None:
-            self._cached_edges = updated_edges
 
         self._last_retrieval_observability = RetrievalObservability(
             candidate_count=planned_response.candidate_count,
@@ -1117,7 +1416,24 @@ class SyncHybridMemoryRuntime:
         record = self._memory.remember(
             content, kind=kind, metadata=metadata, confidence=confidence
         )
-        self._invalidate_projections()
+        watermark_fn = getattr(self._memory._client._store, "scope_watermark", None)
+        if (
+            self._cached_watermark is not None
+            and len(self._cached_active_records) < self._candidate_budget
+            and callable(watermark_fn)
+        ):
+            post_wm = self._memory._run(lambda: watermark_fn(self._scope))
+            if (
+                post_wm[0] == self._cached_watermark[0] + 1
+                and post_wm[1] == self._cached_watermark[1] + 1
+            ):
+                self._cached_active_records = (record, *self._cached_active_records)
+                self._fts_index.upsert(record)
+                self._cached_watermark = post_wm
+            else:
+                self._invalidate_projections()
+        else:
+            self._invalidate_projections()
         return record
 
     def get(self, memory_id: str) -> MemoryRecord:
@@ -1130,7 +1446,26 @@ class SyncHybridMemoryRuntime:
         self._vector_cache.invalidate(memory_id)
         if self._embedding_cache is not None:
             self._embedding_cache.invalidate(memory_id)
-        self._invalidate_projections()
+        self._graph_index.invalidate(memory_id)
+        watermark_fn = getattr(self._memory._client._store, "scope_watermark", None)
+        if (
+            self._cached_watermark is not None
+            and len(self._cached_active_records) < self._candidate_budget
+            and callable(watermark_fn)
+        ):
+            post_wm = self._memory._run(lambda: watermark_fn(self._scope))
+            if post_wm[0] == self._cached_watermark[0] + 1 and post_wm[1] == max(
+                0, self._cached_watermark[1] - 1
+            ):
+                self._cached_active_records = tuple(
+                    r for r in self._cached_active_records if r.id != memory_id
+                )
+                self._fts_index.delete(memory_id)
+                self._cached_watermark = post_wm
+            else:
+                self._invalidate_projections()
+        else:
+            self._invalidate_projections()
         return record
 
     def apply(self, plan: CognitivePlan | ValidatedPlan) -> PlanApplyReceipt:
@@ -1163,6 +1498,8 @@ class SyncHybridMemoryRuntime:
         if self._embedding_cache is not None:
             self._embedding_cache.clear()
         self._fts_index.close()
+        if self._owns_projection_store and self._projection_store is not None:
+            self._projection_store.close()
         self._memory.close()
 
     def __enter__(self) -> "SyncHybridMemoryRuntime":

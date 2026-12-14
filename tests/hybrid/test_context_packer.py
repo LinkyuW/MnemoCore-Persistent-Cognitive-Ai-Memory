@@ -353,3 +353,34 @@ def test_compute_idf_term_weights_normalizes_and_boosts_query_terms() -> None:
     weights = compute_idf_term_weights(pool, query="raresignal")
     assert math.isclose(sum(weights.values()) / len(weights), 1.0, rel_tol=1e-9)
     assert weights["raresignal"] > weights["alpha"] > weights["common"]
+
+
+_NEAR_DUP_ITEMS = (
+    PackableItem(
+        "A", "alpha beta gamma delta epsilon zeta eta", score=0.9, token_cost=7
+    ),
+    PackableItem("X", "redis cache eviction ttl policy", score=0.8, token_cost=5),
+    PackableItem(
+        "A2", "alpha beta gamma delta epsilon zeta eta theta", score=0.7, token_cost=8
+    ),
+)
+
+
+def test_near_duplicate_of_earlier_selection_is_excluded() -> None:
+    packed = pack_context(list(_NEAR_DUP_ITEMS), token_budget=100)
+
+    ids = {item.item_id for item in packed.items}
+    assert {"A", "X"} <= ids
+    assert "A2" not in ids
+    assert packed.skipped_redundant == 1
+
+
+def test_pack_result_is_invariant_to_input_order() -> None:
+    results = {
+        frozenset(
+            item.item_id for item in pack_context(list(perm), token_budget=100).items
+        )
+        for perm in itertools.permutations(_NEAR_DUP_ITEMS)
+    }
+
+    assert results == {frozenset({"A", "X"})}

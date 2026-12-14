@@ -90,6 +90,4 @@ build/
 *.zip
 
 # Miscellaneous
-scripts/debug_*.py
-scripts/bisect_*.py
-scripts/verify_*.py
+*.log

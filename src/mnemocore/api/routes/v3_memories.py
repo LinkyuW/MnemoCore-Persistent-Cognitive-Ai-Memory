@@ -3,9 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
-import math
-import re
 import sqlite3
 import unicodedata
 from contextlib import closing
@@ -24,6 +21,7 @@ from mnemocore.agent_memory import (
     ValidationError,
 )
 from mnemocore.agent_memory.erasure import database_operation_lock
+from mnemocore.agent_memory.metadata_validation import validate_bounded_metadata
 from mnemocore.agent_memory.models import (
     MAX_CONTENT_LENGTH,
     MAX_IDENTIFIER_LENGTH,
@@ -35,106 +33,6 @@ from mnemocore.api.scope_authorization import ScopeAuthorizer
 from mnemocore.hybrid import HybridMemoryRuntime, RuntimeFactory
 
 router = APIRouter(prefix="/v3/memories", tags=["v3 memories"])
-
-_METADATA_MAX_DEPTH = 3
-_METADATA_MAX_ITEMS = 50
-_METADATA_MAX_KEY_LENGTH = 64
-_METADATA_MAX_STRING_LENGTH = 1000
-_METADATA_MAX_TOTAL_BYTES = 16_384
-_METADATA_MAX_TOTAL_NODES = 200
-_METADATA_INT_MIN = -(1 << 63)
-_METADATA_INT_MAX = (1 << 63) - 1
-_METADATA_KEY_PATTERN = re.compile(r"\A[a-zA-Z0-9_.-]+\Z")
-
-
-class _MetadataBudget:
-    __slots__ = ("nodes", "estimated_bytes")
-
-    def __init__(self) -> None:
-        self.nodes = 0
-        self.estimated_bytes = 0
-
-    def consume(self, *, approx_bytes: int) -> None:
-        self.nodes += 1
-        if self.nodes > _METADATA_MAX_TOTAL_NODES:
-            raise ValueError(
-                f"Metadata exceeds maximum element count of {_METADATA_MAX_TOTAL_NODES}"
-            )
-        self.estimated_bytes += approx_bytes
-        if self.estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
-            raise ValueError(
-                f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
-            )
-
-
-def _validate_metadata_value(
-    value: Any,
-    *,
-    path: str,
-    depth: int,
-    budget: _MetadataBudget | None = None,
-) -> None:
-    """Validate bounded JSON metadata accepted from the public v3 API."""
-    if budget is None:
-        budget = _MetadataBudget()
-    if depth > _METADATA_MAX_DEPTH:
-        raise ValueError(f"Metadata at '{path}' exceeds maximum nesting depth")
-    if isinstance(value, str):
-        if len(value) > _METADATA_MAX_STRING_LENGTH:
-            raise ValueError(f"Metadata value at '{path}' is too long")
-        budget.consume(approx_bytes=len(value.encode("utf-8")) + 2)
-        return
-    if value is None or isinstance(value, bool):
-        budget.consume(approx_bytes=5)
-        return
-    if isinstance(value, int):
-        if value < _METADATA_INT_MIN or value > _METADATA_INT_MAX:
-            raise ValueError(
-                f"Metadata integer at '{path}' is outside 64-bit signed integer range"
-            )
-        budget.consume(approx_bytes=len(str(value)))
-        return
-    if isinstance(value, float):
-        if not math.isfinite(value):
-            raise ValueError(f"Metadata value at '{path}' must be finite")
-        budget.consume(approx_bytes=len(repr(value)))
-        return
-    if isinstance(value, list):
-        if len(value) > _METADATA_MAX_ITEMS:
-            raise ValueError(f"Metadata list at '{path}' is too large")
-        budget.consume(approx_bytes=2 + len(value))
-        for index, item in enumerate(value):
-            _validate_metadata_value(
-                item, path=f"{path}[{index}]", depth=depth + 1, budget=budget
-            )
-        return
-    if isinstance(value, dict):
-        if len(value) > _METADATA_MAX_ITEMS:
-            raise ValueError(f"Metadata object at '{path}' is too large")
-        budget.consume(approx_bytes=2 + len(value) * 2)
-        for key, item in value.items():
-            _validate_metadata_key(key, path=path)
-            budget.estimated_bytes += len(key.encode("utf-8")) + 3
-            if budget.estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
-                raise ValueError(
-                    f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
-                )
-            _validate_metadata_value(
-                item, path=f"{path}.{key}", depth=depth + 1, budget=budget
-            )
-        return
-    raise ValueError(f"Metadata value at '{path}' must be JSON-compatible")
-
-
-def _validate_metadata_key(key: Any, *, path: str) -> None:
-    if not isinstance(key, str):
-        raise ValueError(f"Metadata key at '{path}' must be a string")
-    if len(key) > _METADATA_MAX_KEY_LENGTH:
-        raise ValueError(f"Metadata key '{key[:20]}...' is too long")
-    if _METADATA_KEY_PATTERN.fullmatch(key) is None:
-        raise ValueError(f"Metadata key '{key}' contains invalid characters")
-    if key.startswith("_") or key.casefold().startswith("internal_"):
-        raise ValueError(f"Metadata key '{key}' is reserved for internal use")
 
 
 def _validate_memory_id(memory_id: str) -> str:
@@ -210,28 +108,7 @@ class V3RememberRequest(V3ScopeRequest):
     ) -> dict[str, Any] | None:
         if metadata is None:
             return metadata
-        if len(metadata) > _METADATA_MAX_ITEMS:
-            raise ValueError("Metadata object is too large")
-        budget = _MetadataBudget()
-        budget.consume(approx_bytes=2 + len(metadata) * 2)
-        for key, value in metadata.items():
-            _validate_metadata_key(key, path="metadata")
-            budget.estimated_bytes += len(key.encode("utf-8")) + 3
-            if budget.estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
-                raise ValueError(
-                    f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
-                )
-            _validate_metadata_value(value, path=key, depth=1, budget=budget)
-        serialized_size = len(
-            json.dumps(
-                metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-            ).encode("utf-8")
-        )
-        if serialized_size > _METADATA_MAX_TOTAL_BYTES:
-            raise ValueError(
-                f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
-            )
-        return metadata
+        return validate_bounded_metadata(metadata)
 
 
 class V3RecallRequest(V3ScopeRequest):

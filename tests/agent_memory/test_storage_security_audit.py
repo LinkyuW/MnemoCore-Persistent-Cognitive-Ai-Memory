@@ -1134,11 +1134,19 @@ async def test_portable_security_audit_fixes(
             }
         ]
         blk_bundle["body_sha256"] = canonical_sha256(blk_bundle["body"])
+        # F1.3: an unsigned bundle never overwrites an existing differing block.
+        skipped_rep = import_bundle(conn, scope, blk_bundle)
+        assert skipped_rep.blocks_skipped == 1
+        # overwrite_blocks bypasses only the unsigned gate; owner check still applies.
         with pytest.raises(BundleError, match="owner-protected"):
-            import_bundle(conn, scope, blk_bundle)
+            import_bundle(conn, scope, blk_bundle, overwrite_blocks=True)
         # Matching caller_agent_id succeeds.
         ok_blk_rep = import_bundle(
-            conn, scope, blk_bundle, caller_agent_id="agent-owner"
+            conn,
+            scope,
+            blk_bundle,
+            caller_agent_id="agent-owner",
+            overwrite_blocks=True,
         )
         assert ok_blk_rep.blocks_imported == 1
 

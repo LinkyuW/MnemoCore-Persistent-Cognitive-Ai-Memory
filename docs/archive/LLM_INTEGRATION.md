@@ -356,4 +356,4 @@ integrator = HAIMLLMIntegrator.from_config(engine, config)
 
 ---
 
-*See [SUBCONSCIOUS_AI.md](SUBCONSCIOUS_AI.md) for detailed subconscious worker setup. See [CONFIGURATION.md](CONFIGURATION.md) for all config options.*
+*See [SUBCONSCIOUS_AI.md](SUBCONSCIOUS_AI.md) for detailed subconscious worker setup. See [CONFIGURATION.md](../CONFIGURATION.md) for all config options.*

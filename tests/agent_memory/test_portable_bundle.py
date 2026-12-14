@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 import json
 import sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -125,7 +126,8 @@ def test_export_verify_import_roundtrip_and_rebuild(tmp_path: Path) -> None:
             "Never leak credentials.",
             read_only=True,
         )
-        bundle = export_bundle(src_conn, src_scope)
+        signing_key = b"roundtrip-test-signing-key"
+        bundle = export_bundle(src_conn, src_scope, signing_key=signing_key)
         src_salt_row = src_conn.execute(
             "SELECT content_salt FROM memory_commitments WHERE memory_id = ?",
             (r1.id,),
@@ -139,7 +141,7 @@ def test_export_verify_import_roundtrip_and_rebuild(tmp_path: Path) -> None:
     if src_salt_row is not None:
         assert str(src_salt_row[0]) not in json.dumps(bundle)
 
-    verified = verify_bundle(bundle)
+    verified = verify_bundle(bundle, signing_key=signing_key)
     assert len(verified["memories"]) == 2
     assert len(verified["relations"]) == 1
     assert len(verified["blocks"]) == 2
@@ -151,10 +153,12 @@ def test_export_verify_import_roundtrip_and_rebuild(tmp_path: Path) -> None:
     with sqlite3.connect(dst_path) as dst_conn:
         # Cross-scope import is rejected by default unless allow_rescope=True.
         with pytest.raises(BundleError, match="scope does not match"):
-            import_bundle(dst_conn, dst_scope, bundle)
+            import_bundle(dst_conn, dst_scope, bundle, signing_key=signing_key)
         assert dst_conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
 
-        report = import_bundle(dst_conn, dst_scope, bundle, allow_rescope=True)
+        report = import_bundle(
+            dst_conn, dst_scope, bundle, allow_rescope=True, signing_key=signing_key
+        )
         assert report.imported == 2
         assert report.skipped_existing == 0
         assert report.blocks_imported == 2
@@ -994,3 +998,194 @@ def test_p1_9_utility_skipped_count_timestamp_parity_recursion_and_self_import(
     with closing(sqlite3.connect(dst_trusted)) as conn_t:
         with pytest.raises(BundleError, match="not valid canonical JSON"):
             import_bundle(conn_t, scope, bundle_a)
+
+
+def _persona_bundle(tmp_path: Path, scope: MemoryScope, text: str) -> dict[str, Any]:
+    src_path = tmp_path / f"src_{abs(hash(text))}.db"
+    with SyncAgentMemory.open(src_path, scope=scope):
+        pass
+    with closing(sqlite3.connect(src_path)) as conn:
+        upsert_block(conn, scope, "persona", text)
+        return export_bundle(conn, scope)
+
+
+def test_unsigned_import_does_not_overwrite_existing_block(tmp_path: Path) -> None:
+    scope = _scope()
+    bundle = _persona_bundle(tmp_path, scope, "attacker text")
+    dst_path = tmp_path / "dst_blocks.db"
+    with SyncAgentMemory.open(dst_path, scope=scope):
+        pass
+    with closing(sqlite3.connect(dst_path)) as conn:
+        upsert_block(conn, scope, "persona", "operator text")
+        report = import_bundle(conn, scope, bundle)
+        assert report.blocks_skipped == 1
+        assert report.blocks_imported == 0
+        assert report.to_dict()["blocks_skipped"] == 1
+        assert list_blocks(conn, scope)[0].value == "operator text"
+
+        report = import_bundle(conn, scope, bundle, overwrite_blocks=True)
+        assert report.blocks_skipped == 0
+        assert report.blocks_imported == 1
+        assert list_blocks(conn, scope)[0].value == "attacker text"
+
+
+def test_unsigned_import_skips_differing_read_only_block_without_raising(
+    tmp_path: Path,
+) -> None:
+    scope = _scope()
+    bundle = _persona_bundle(tmp_path, scope, "attacker text")
+    dst_path = tmp_path / "dst_readonly.db"
+    with SyncAgentMemory.open(dst_path, scope=scope):
+        pass
+    with closing(sqlite3.connect(dst_path)) as conn:
+        upsert_block(conn, scope, "persona", "operator text", read_only=True)
+        report = import_bundle(conn, scope, bundle)
+        assert report.blocks_skipped == 1
+        assert report.blocks_imported == 0
+        block = list_blocks(conn, scope)[0]
+        assert block.value == "operator text"
+        assert block.read_only is True
+
+
+async def test_async_client_import_bundle_overwrite_blocks_overwrites_unsigned_block(
+    tmp_path: Path,
+) -> None:
+    import asyncio
+
+    from mnemocore.agent_memory.client import AgentMemory
+
+    scope = _scope()
+    bundle = await asyncio.to_thread(_persona_bundle, tmp_path, scope, "attacker text")
+    async with await AgentMemory.open(tmp_path / "async_dst.db", scope=scope) as mem:
+        await mem.upsert_block("persona", "operator text")
+        skipped = await mem.import_bundle(bundle)
+        assert skipped.blocks_skipped == 1
+        assert (await mem.get_block("persona")).value == "operator text"
+        report = await mem.import_bundle(bundle, overwrite_blocks=True)
+        assert report.blocks_imported == 1
+        assert report.blocks_skipped == 0
+        assert (await mem.get_block("persona")).value == "attacker text"
+
+
+def test_sync_client_import_bundle_overwrite_blocks_overwrites_unsigned_block(
+    tmp_path: Path,
+) -> None:
+    scope = _scope()
+    bundle = _persona_bundle(tmp_path, scope, "attacker text")
+    with SyncAgentMemory.open(tmp_path / "sync_dst.db", scope=scope) as mem:
+        mem.upsert_block("persona", "operator text")
+        skipped = mem.import_bundle(bundle)
+        assert skipped.blocks_skipped == 1
+        assert mem.get_block("persona").value == "operator text"
+        report = mem.import_bundle(bundle, overwrite_blocks=True)
+        assert report.blocks_imported == 1
+        assert report.blocks_skipped == 0
+        assert mem.get_block("persona").value == "attacker text"
+
+
+def test_bundle_imported_journal_payload_records_blocks_skipped(
+    tmp_path: Path,
+) -> None:
+    scope = _scope()
+    bundle = _persona_bundle(tmp_path, scope, "attacker text")
+    dst_path = tmp_path / "dst_journal.db"
+    with SyncAgentMemory.open(dst_path, scope=scope):
+        pass
+    with closing(sqlite3.connect(dst_path)) as conn:
+        upsert_block(conn, scope, "persona", "operator text")
+        import_bundle(conn, scope, bundle)
+        payload = json.loads(
+            conn.execute(
+                "SELECT payload_json FROM audit_journal "
+                "WHERE scope_key = ? AND event_type = 'bundle_imported' "
+                "ORDER BY seq DESC LIMIT 1",
+                (scope.scope_key,),
+            ).fetchone()[0]
+        )
+        assert payload["blocks_skipped"] == 1
+        assert verify_chain(conn, scope.scope_key).valid is True
+
+
+def test_identical_block_reimport_is_not_counted_as_skipped(tmp_path: Path) -> None:
+    scope = _scope()
+    bundle = _persona_bundle(tmp_path, scope, "same text")
+    dst_path = tmp_path / "dst_same.db"
+    with SyncAgentMemory.open(dst_path, scope=scope):
+        pass
+    with closing(sqlite3.connect(dst_path)) as conn:
+        first = import_bundle(conn, scope, bundle)
+        assert first.blocks_imported == 1
+        again = import_bundle(conn, scope, bundle)
+        assert again.blocks_imported == 0
+        assert again.blocks_skipped == 0
+
+
+def test_import_sets_known_from_to_import_time(tmp_path: Path) -> None:
+    from datetime import datetime, timezone
+
+    scope = _scope()
+    bundle = _provenance_bundle(scope, {})
+    mem = bundle["body"]["memories"][0]
+    for key in ("observed_at", "created_at", "updated_at"):
+        mem[key] = "2020-01-01T00:00:00.000000Z"
+    bundle["body_sha256"] = canonical_sha256(bundle["body"])
+    dst_path = tmp_path / "dst_known.db"
+    with SyncAgentMemory.open(dst_path, scope=scope):
+        pass
+    started = datetime.now(timezone.utc)
+    with closing(sqlite3.connect(dst_path)) as conn:
+        import_bundle(conn, scope, bundle)
+        known_from = conn.execute(
+            "SELECT known_from FROM memory_lifecycle WHERE memory_id = ?",
+            ("prov-1",),
+        ).fetchone()[0]
+        occurred_at = conn.execute(
+            "SELECT occurred_at FROM memory_events WHERE memory_id = ?",
+            ("prov-1",),
+        ).fetchone()[0]
+        created_at = conn.execute(
+            "SELECT created_at FROM memories WHERE id = ?", ("prov-1",)
+        ).fetchone()[0]
+
+    def _parse(value: str) -> datetime:
+        return datetime.fromisoformat(value.replace("Z", "+00:00"))
+
+    assert _parse(known_from) >= started
+    assert _parse(occurred_at) >= started
+    assert created_at.startswith("2020-01-01")
+
+
+def test_caveat_overflow_raises_bundle_error(tmp_path: Path) -> None:
+    scope = _scope()
+    bundle = _provenance_bundle(
+        scope,
+        {
+            "source_trust": "external_untrusted",
+            "caveats": [f"caveat-{i}" for i in range(64)],
+        },
+    )
+    dst_path = tmp_path / "dst_caveats.db"
+    with SyncAgentMemory.open(dst_path, scope=scope):
+        pass
+    with closing(sqlite3.connect(dst_path)) as conn:
+        with pytest.raises(BundleError, match="too many caveats"):
+            import_bundle(conn, scope, bundle)
+        assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
+
+
+async def test_client_import_fallback_keeps_keyed_chain_valid(tmp_path: Path) -> None:
+    from mnemocore.agent_memory.client import AgentMemory
+    from mnemocore.agent_memory.sqlite_store import SQLiteMemoryStore
+
+    scope = _scope()
+    bundle = _provenance_bundle(scope, {})
+    store = await SQLiteMemoryStore.open(tmp_path / "keyed.db", hmac_key=b"k" * 16)
+    try:
+        memory = AgentMemory(store, scope)
+        memory._store_import_bundle_supports_extended = False
+        report = await memory.import_bundle(bundle, allow_rescope=True)
+        assert report.imported == 1
+        result = await memory.verify_chain()
+        assert result.valid is True, result
+    finally:
+        await store.close()

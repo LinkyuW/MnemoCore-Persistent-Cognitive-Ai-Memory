@@ -2,10 +2,19 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from typing import Any, Optional
 
-from ..agent_memory import AgentMemory, MemoryKind, MemorySession, ValidationError
+from ..agent_memory import (
+    AgentMemory,
+    MemoryKind,
+    MemorySession,
+    StorageError,
+    ValidationError,
+)
+
+logger = logging.getLogger(__name__)
 
 
 class IntegrationError(ValidationError):
@@ -73,11 +82,17 @@ class AgentMemoryBridge:
             if include_ancestors is None
             else include_ancestors
         )
-        return await self.memory.compile_context(
-            query,
-            token_budget=budget,
-            include_ancestors=effective_include_ancestors,
-        )
+        try:
+            return await self.memory.compile_context(
+                query,
+                token_budget=budget,
+                include_ancestors=effective_include_ancestors,
+            )
+        except StorageError as exc:
+            logger.error(
+                "StorageError in AgentMemoryBridge.context: %s", exc, exc_info=exc
+            )
+            raise StorageError("storage backend unavailable") from None
 
     async def remember(
         self,
@@ -91,7 +106,13 @@ class AgentMemoryBridge:
         kwargs: dict[str, Any] = {"kind": normalized_kind}
         if metadata is not None:
             kwargs["metadata"] = metadata
-        return await self.memory.remember(content, **kwargs)
+        try:
+            return await self.memory.remember(content, **kwargs)
+        except StorageError as exc:
+            logger.error(
+                "StorageError in AgentMemoryBridge.remember: %s", exc, exc_info=exc
+            )
+            raise StorageError("storage backend unavailable") from None
 
     async def observe(
         self, content: str, *, metadata: Optional[dict[str, Any]] = None
@@ -131,7 +152,13 @@ class AgentMemoryBridge:
             raise IntegrationError(
                 "session scope does not match this bridge's memory scope"
             )
-        return await session.finish(outcome=outcome, reward=reward, notes=notes)
+        try:
+            return await session.finish(outcome=outcome, reward=reward, notes=notes)
+        except StorageError as exc:
+            logger.error(
+                "StorageError in AgentMemoryBridge.finish: %s", exc, exc_info=exc
+            )
+            raise StorageError("storage backend unavailable") from None
 
     def _ensure_writes(self) -> None:
         if not self.policy.allow_writes:

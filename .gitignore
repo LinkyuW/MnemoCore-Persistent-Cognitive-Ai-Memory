@@ -116,9 +116,9 @@ data/dream_reports/
 # Phase planning scratchpads
 phase*.md.md
 
-# Misc debug scripts
-demo_wow.py
-mnemocore_verify.py
-sync_qdrant.py
-test_qdrant_scores.py
-upload_hf.py
+# Local benchmark and test artefacts
+/benchmark_results/
+/test_baselines/
+/test_benchmark_results/
+.pytest_cache/
+pytest-tmp*/

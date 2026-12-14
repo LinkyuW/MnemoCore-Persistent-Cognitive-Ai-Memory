@@ -22,8 +22,13 @@ from .blocks import upsert_block as _upsert_block
 from .erasure import ErasureReceipt, database_operation_lock, physically_erase
 from .errors import ClosedStoreError, MemoryNotFoundError, ValidationError
 from .fingerprint import fingerprint_similarity
-from .hashchain import ChainVerificationResult, _normalize_hmac_key
+from .hashchain import (
+    ChainVerificationResult,
+    CommitmentVerificationResult,
+    _normalize_hmac_key,
+)
 from .hashchain import verify_chain as _verify_chain
+from .hashchain import verify_commitments as _verify_commitments
 from .manifest import StoreManifest
 from .manifest import build_manifest as _build_manifest
 from .models import (
@@ -347,6 +352,7 @@ class SQLiteMemoryStore:
             scope,
             memory_id,
             reason=reason,
+            hmac_key=self._hmac_key,
         )
 
     async def restore(
@@ -361,6 +367,7 @@ class SQLiteMemoryStore:
             scope,
             memory_id,
             reason=reason,
+            hmac_key=self._hmac_key,
         )
 
     async def remember_derived(
@@ -389,6 +396,7 @@ class SQLiteMemoryStore:
             metadata=metadata,
             confidence=confidence,
             idempotency_key=idempotency_key,
+            hmac_key=self._hmac_key,
         )
 
     async def trace_downstream(
@@ -637,6 +645,14 @@ class SQLiteMemoryStore:
             ),
         )
 
+    async def verify_commitments(
+        self, scope: MemoryScope
+    ) -> CommitmentVerificationResult:
+        return await self._run(
+            _with_conn,
+            lambda conn: _verify_commitments(conn, scope.scope_key),
+        )
+
     async def manifest(
         self,
         scope: MemoryScope,
@@ -682,6 +698,7 @@ class SQLiteMemoryStore:
         allow_rescope: bool = False,
         allow_secrets: bool = False,
         signing_key: bytes | str | None = None,
+        overwrite_blocks: bool = False,
     ) -> ImportReport:
         from .portable import import_bundle as _import_bundle
 
@@ -697,6 +714,7 @@ class SQLiteMemoryStore:
                 allow_secrets=allow_secrets,
                 signing_key=signing_key,
                 journal_hmac_key=self._hmac_key,
+                overwrite_blocks=overwrite_blocks,
             ),
         )
 

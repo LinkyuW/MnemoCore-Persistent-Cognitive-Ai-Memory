@@ -37,7 +37,7 @@ Key runtime guarantees:
 
 `HybridRetriever` combines `ScopedFTSIndex` (SQLite FTS5 BM25 with automatic pure-Python Okapi BM25 fallback) and bit-parallel `BinaryHDV` (`0.20 ms/record`) via calibrated `"convex"` (recommended default) or `"rrf"` fusion, followed by channel-specific score-shape abstention (`evaluate_abstention`).
 
-- **2-Stage FTS5 Candidate Prefiltering (1k–10k+ scale)**: Controlled via `prefilter_threshold=1_000`, `prefilter_max_candidates=300`, and `prefilter_recent_fallback=64`. Corpora at or below `1,000` records evaluate every scoped candidate identically to v6.0.0; larger scopes narrow scoring to top FTS5 matches plus the most recently updated records while reporting exact `candidate_count`.
+- **2-Stage FTS5 Candidate Prefiltering (1k–10k+ scale)**: Controlled via `prefilter_threshold=1_000` (the `HybridRetriever` default; `HybridMemoryRuntime` uses `DEFAULT_RUNTIME_PREFILTER_THRESHOLD = 1_500`), `prefilter_max_candidates=300`, and `prefilter_recent_fallback=64`. Corpora at or below `1,000` records evaluate every scoped candidate identically to v6.0.0; larger scopes narrow scoring to top FTS5 matches plus the most recently updated records while reporting exact `candidate_count`.
 - **Optional Pluggable Semantic Embeddings (`mnemocore.hybrid.semantic`)**: Pass any `SemanticEmbedder` (or `CallableEmbedder` / lazy `FastEmbedAdapter` via `pip install "mnemocore[semantic]"`) and optional `ScopedEmbeddingCache` with `semantic_weight in (0.0, 1.0]` on `HybridRetriever` or per-call `retrieve_with_abstention(...)` / `retrieve(...)`. When `embedder is None` or `semantic_weight == 0.0`, behavior is 100% stdlib and zero-overhead. Semantic cosine similarity blends strictly **before** abstention and utility reranking.
 
 ```python
@@ -90,7 +90,7 @@ response = retriever.retrieve_with_abstention(
 | `preference` | `None` (no decay — stays `1.0`) |
 
 ### Rank-Space RRF Strategy Boosting
-In `"rrf"` mode, `strategy_boosts` (`"low"` / `"normal"` / `"high"`) adjusts effective rank via rank-space division (`1.0 / (rrf_k + rank / divisor)`) rather than naive weight multiplication, preventing recall collapse under `k = 60` compression.
+In `"rrf"` mode, `strategy_boosts` (`"low"` / `"normal"` / `"high"`) adjusts effective rank via rank-space division (each arm contributes `divisor / (rrf_k + rank)`, with divisors `low = 0.5`, `normal = 1.0`, `high = 2.0`) rather than naive weight multiplication, preventing recall collapse under `k = 60` compression.
 
 ---
 
@@ -99,8 +99,8 @@ In `"rrf"` mode, `strategy_boosts` (`"low"` / `"normal"` / `"high"`) adjusts eff
 Discover multi-hop supporting facts with zero LLM calls:
 
 1. **`extract_entities(text)`** (`mnemocore.hybrid.graph_builder`): Extracts Unicode identifiers (`CamelCase`, `snake_case`, `kebab-case`), file paths, backticked symbols, issue/PR/CVE tokens, and proper-noun spans.
-2. **`infer_associative_edges(records, *, hdv_cache=None, synonymy_threshold=0.78, duplicate_ceiling=0.95, max_edges_per_node=8, min_shared_entities=1, max_entity_df=50, max_entity_df_ratio=0.15, max_hdv_candidates=256)`**:
-   - Builds IDF-weighted `co_entity` edges (skipping hub entities exceeding `max_entity_df` or `max_entity_df_ratio`), same-session chronological `follows` edges, and `BinaryHDV` `similar_to` synonymy edges.
+2. **`infer_associative_edges(records, *, hdv_cache=None, synonymy_threshold=0.78, duplicate_ceiling=0.95, max_edges_per_node=8, min_shared_entities=1, max_entity_df=50, max_entity_df_ratio=0.5, max_hdv_candidates=256)`**:
+   - Builds IDF-weighted `co_entity` edges (skipping hub entities exceeding `max(max_entity_df, ceil(n_docs * max_entity_df_ratio))`; there is no fixed upper cap), same-session chronological `follows` edges, and `BinaryHDV` `similar_to` synonymy edges.
    - Bounds pairwise HDV comparisons via `max_hdv_candidates` and caps outgoing edges per node at `max_edges_per_node`.
 3. **`bitemporal_ppr(scope, records, relations, seed_ids, *, valid_at=None, known_at=None, ...)`** (`mnemocore.hybrid.associative`):
    - Filters nodes and edges by exact scope, half-open valid-time `[valid_from, valid_to)`, and knowledge-time `created_at <= known_at` (using `superseded_at` / `previous_valid_to` for retroactive supersession time-travel) **before** propagation.

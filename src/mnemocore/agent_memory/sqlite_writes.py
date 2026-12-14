@@ -28,6 +28,7 @@ from .errors import (
     StorageError,
     ValidationError,
 )
+from .fts_rows import delete_fts_rows, insert_fts_row
 from .hashchain import append_journal_entry, generate_salt, salted_commitment
 from .models import (
     MAX_IDENTIFIER_LENGTH,
@@ -659,10 +660,7 @@ def _remember_on_conn(
             timestamp,
         ),
     )
-    connection.execute(
-        "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
-        (memory_id, record.content),
-    )
+    insert_fts_row(connection, memory_id, record.content)
     content_hash, metadata_hash = _record_commitment(
         connection,
         memory_id=memory_id,
@@ -876,10 +874,7 @@ def _remember_many(
                             timestamp,
                         ),
                     )
-                    connection.execute(
-                        "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
-                        (memory_id, record.content),
-                    )
+                    insert_fts_row(connection, memory_id, record.content)
                     content_hash, metadata_hash = _record_commitment(
                         connection,
                         memory_id=memory_id,
@@ -1101,21 +1096,7 @@ def _forget(
                 # memory_fts has no scope_key column (SCHEMA_VERSION 3 is frozen),
                 # so gate the delete on this exact scope and on cross-scope id
                 # uniqueness (defense-in-depth).
-                connection.execute(
-                    """
-                    DELETE FROM memory_fts
-                    WHERE memory_id = ?
-                      AND EXISTS (
-                        SELECT 1 FROM memories AS m
-                        WHERE m.scope_key = ? AND m.id = memory_fts.memory_id
-                      )
-                      AND (
-                        SELECT COUNT(DISTINCT m2.scope_key) FROM memories AS m2
-                        WHERE m2.id = memory_fts.memory_id
-                      ) = 1
-                    """,
-                    (memory_id, scope.scope_key),
-                )
+                delete_fts_rows(connection, memory_id, scope_key=scope.scope_key)
                 commitment_row = connection.execute(
                     "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
                     (scope.scope_key, memory_id),
@@ -1160,26 +1141,22 @@ def _validate_supersede_idempotency_key(value: Any) -> Optional[str]:
 
 
 def _derive_supersede_provenance(source: MemoryRecord) -> "Provenance":
-    """Mint replacement provenance from the superseded source record.
+    """Mint replacement provenance for a superseding memory.
 
-    The replacement inherits the source's trust level as the ceiling
-    (monotonic, never raised), records ``derived_from=(source.id,)``, carries
-    the source caveats, and propagates ``attested`` only when the source
-    provenance was itself attested. Caller-asserted provenance never reaches
-    this path: ``_reject_caller_provenance`` runs first in ``_supersede``.
+    A replacement is new, caller-supplied content, so it never inherits the
+    source's trust or attestation: it is always ``EXTERNAL_UNTRUSTED`` (the
+    same as a plain ``remember``) and ``attested=False``. It still records
+    ``derived_from=(source.id,)`` and carries the source caveats so the
+    lineage stays traceable. Caller-asserted provenance never reaches this
+    path: ``_reject_caller_provenance`` runs first in ``_supersede``.
     """
     # Lazy import: the provenance module imports this module at load time.
-    from .provenance import SourceTrust, derive_provenance, extract_provenance
+    from .provenance import SourceTrust, derive_provenance
 
-    source_prov = extract_provenance(source)
-    requested = (
-        source_prov.source_trust
-        if source_prov is not None
-        else SourceTrust.EXTERNAL_UNTRUSTED
+    provenance = derive_provenance(
+        [source], requested_trust=SourceTrust.EXTERNAL_UNTRUSTED
     )
-    provenance = derive_provenance([source], requested_trust=requested)
-    attested = bool(source_prov.attested) if source_prov is not None else False
-    return replace(provenance, attested=attested)
+    return replace(provenance, attested=False)
 
 
 def _supersede(
@@ -1554,10 +1531,7 @@ def _supersede(
                         timestamp,
                     ),
                 )
-                connection.execute(
-                    "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
-                    (replacement.id, replacement.content),
-                )
+                insert_fts_row(connection, replacement.id, replacement.content)
                 replacement_hash, replacement_meta_hash = _record_commitment(
                     connection,
                     memory_id=replacement.id,

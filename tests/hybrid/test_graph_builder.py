@@ -469,3 +469,61 @@ class TestInferAssociativeEdges:
         # justified solely by the shared repo path or project name.
         hub_only = {(e.source_id, e.target_id) for e in co_edges if e.confidence >= 0.9}
         assert not hub_only
+
+
+class TestSnakeCaseRegexIsLinear:
+    """Regression: the snake_case pattern used to backtrack quadratically."""
+
+    _LEGACY_SNAKE = r"\b[^\W\d_][\w]*(?:_[^\W_]+)+\b"
+
+    def test_adversarial_underscore_run_is_fast(self) -> None:
+        import time
+
+        from mnemocore.hybrid.graph_builder import _SNAKE_CASE_RE
+        from mnemocore.hybrid.planner import _TECH_IDENT_RE
+
+        payload = "a" + "_a" * 20_000 + "_"
+        for pattern in (_SNAKE_CASE_RE, _TECH_IDENT_RE):
+            started = time.perf_counter()
+            list(pattern.finditer(payload))
+            assert time.perf_counter() - started < 0.5
+
+        started = time.perf_counter()
+        extract_entities(payload)
+        assert time.perf_counter() - started < 1.0
+
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "use snake_case and foo__bar or a_b_c here",
+            "x_1 _private trailing_ mid_dle_ Ünï_cödé 9_lives",
+            "a__b___c d_e-f g_h.i j_ k__ __l",
+            "mixed CamelCase_snake and kebab-case_tail",
+        ],
+    )
+    def test_matches_identical_to_legacy_pattern(self, text: str) -> None:
+        import re
+
+        from mnemocore.hybrid.graph_builder import _SNAKE_CASE_RE
+
+        legacy = re.compile(self._LEGACY_SNAKE, re.UNICODE)
+        assert [m.span() for m in _SNAKE_CASE_RE.finditer(text)] == [
+            m.span() for m in legacy.finditer(text)
+        ]
+
+
+class TestHybridQueryLengthCap:
+    def test_plan_retrieval_rejects_oversized_query(self) -> None:
+        from mnemocore.hybrid.contracts import MAX_QUERY_LENGTH
+        from mnemocore.hybrid.planner import plan_retrieval
+
+        with pytest.raises(ValueError, match="at most"):
+            plan_retrieval("a" * (MAX_QUERY_LENGTH + 1))
+
+    def test_retrieval_request_rejects_oversized_query(self) -> None:
+        from mnemocore.hybrid import RetrievalRequest
+        from mnemocore.hybrid.contracts import MAX_QUERY_LENGTH
+
+        with pytest.raises(ValueError, match="at most"):
+            RetrievalRequest(scope=_scope(), query="a" * (MAX_QUERY_LENGTH + 1))
+        RetrievalRequest(scope=_scope(), query="a" * MAX_QUERY_LENGTH)

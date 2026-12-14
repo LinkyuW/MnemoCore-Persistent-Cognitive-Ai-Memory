@@ -101,7 +101,7 @@ async def test_erase_rejects_partial_supersession_component_unless_cascaded(tmp_
         scope, source.id, "new fact", effective_at="2026-07-13T10:00:00Z"
     )
 
-    with pytest.raises(MemoryConflictError, match="component"):
+    with pytest.raises(MemoryConflictError, match="dependent"):
         await store.erase(scope, [source.id])
 
     receipt = await store.erase(scope, [source.id], cascade=True)
@@ -112,6 +112,82 @@ async def test_erase_rejects_partial_supersession_component_unless_cascaded(tmp_
     assert receipt.source_sha256 is not None
     assert receipt.replacement_sha256 is not None
     assert receipt.source_sha256 != receipt.replacement_sha256
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_erase_source_requires_cascade_when_derived_exists(tmp_path):
+    path = tmp_path / "memory.db"
+    scope = MemoryScope(user_id="local", agent_id="codex")
+    store = await SQLiteMemoryStore.open(path)
+    source = await store.remember(scope, "source text alpha-source-marker")
+    derived = await store.remember_derived(
+        scope, "summary of alpha-derived-marker", source_memory_ids=[source.id]
+    )
+
+    with pytest.raises(MemoryConflictError, match="derived"):
+        await store.erase(scope, [source.id])
+
+    receipt = await store.erase(scope, [source.id], cascade=True)
+    assert set(receipt.memory_ids) == {source.id, derived.id}
+    await store.close()
+
+    raw = path.read_bytes()
+    assert b"alpha-source-marker" not in raw
+    assert b"alpha-derived-marker" not in raw
+
+
+@pytest.mark.asyncio
+async def test_erase_derived_only_does_not_pull_sources(tmp_path):
+    path = tmp_path / "memory.db"
+    scope = MemoryScope(user_id="local", agent_id="codex")
+    store = await SQLiteMemoryStore.open(path)
+    source = await store.remember(scope, "source text beta")
+    derived = await store.remember_derived(
+        scope, "summary of beta", source_memory_ids=[source.id]
+    )
+
+    receipt = await store.erase(scope, [derived.id])
+
+    assert set(receipt.memory_ids) == {derived.id}
+    assert (await store.get(scope, source.id)).content == "source text beta"
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_cascade_erases_derived_of_one_source_and_keeps_other_source(tmp_path):
+    path = tmp_path / "memory.db"
+    scope = MemoryScope(user_id="local", agent_id="codex")
+    store = await SQLiteMemoryStore.open(path)
+    a = await store.remember(scope, "source a delta")
+    b = await store.remember(scope, "source b delta")
+    d = await store.remember_derived(
+        scope, "summary of a and b delta", source_memory_ids=[a.id, b.id]
+    )
+
+    receipt = await store.erase(scope, [a.id], cascade=True)
+
+    assert set(receipt.memory_ids) == {a.id, d.id}
+    assert (await store.get(scope, b.id)).content == "source b delta"
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_erase_cascades_transitively_through_derived_chain(tmp_path):
+    path = tmp_path / "memory.db"
+    scope = MemoryScope(user_id="local", agent_id="codex")
+    store = await SQLiteMemoryStore.open(path)
+    a = await store.remember(scope, "chain root gamma")
+    d1 = await store.remember_derived(
+        scope, "first summary gamma", source_memory_ids=[a.id]
+    )
+    d2 = await store.remember_derived(
+        scope, "second summary gamma", source_memory_ids=[d1.id]
+    )
+
+    receipt = await store.erase(scope, [a.id], cascade=True)
+
+    assert set(receipt.memory_ids) == {a.id, d1.id, d2.id}
     await store.close()
 
 

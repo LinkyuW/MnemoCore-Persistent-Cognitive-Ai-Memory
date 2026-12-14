@@ -247,7 +247,7 @@ def test_mcp_model_pinning_initialize_lock_metadata_and_compile_context_caveats(
                 "memory_remember", {"content": "Critical deploy fact."}
             )
             mem_id = created["id"]
-            with pytest.raises(ValueError, match="Conflicting 'model_id'"):
+            with pytest.raises(ValueError, match="does not match"):
                 await server.call_tool(
                     "memory_record_outcome",
                     {

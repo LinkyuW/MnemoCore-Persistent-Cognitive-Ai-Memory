@@ -22,7 +22,7 @@ from .errors import (
     StorageError,
     ValidationError,
 )
-from .hashchain import ChainVerificationResult
+from .hashchain import ChainVerificationResult, CommitmentVerificationResult
 from .manifest import StoreManifest
 from .models import (
     ContextPack,
@@ -596,6 +596,13 @@ class AgentMemory:
         result: ChainVerificationResult = await operation(self._scope)
         return result
 
+    async def verify_commitments(self) -> CommitmentVerificationResult:
+        operation = self._require_store_method(
+            "verify_commitments", "commitment verification"
+        )
+        result: CommitmentVerificationResult = await operation(self._scope)
+        return result
+
     async def manifest(self) -> StoreManifest:
         operation = self._require_store_method("manifest", "store manifests")
         result: StoreManifest = await operation(self._scope)
@@ -655,11 +662,13 @@ class AgentMemory:
         trust_ledger: bool = False,
         allow_rescope: bool = False,
         signing_key: bytes | str | None = None,
+        overwrite_blocks: bool = False,
     ) -> ImportReport:
         operation = self._require_store_method(
             "import_bundle", "portable bundle import"
         )
-        if not allow_rescope and signing_key is None:
+        accepts_overwrite = _callable_accepts_kwarg(operation, "overwrite_blocks")
+        if not allow_rescope and signing_key is None and not overwrite_blocks:
             result: ImportReport = await operation(
                 self._scope,
                 bundle,
@@ -667,14 +676,23 @@ class AgentMemory:
                 trust_ledger=trust_ledger,
             )
             return result
-        if self._store_import_bundle_supports_extended:
+        if (
+            (not allow_rescope and signing_key is None)
+            or self._store_import_bundle_supports_extended
+        ) and (not overwrite_blocks or accepts_overwrite):
+            kwargs: dict[str, Any] = {
+                "admission_filter": admission_filter,
+                "trust_ledger": trust_ledger,
+            }
+            if allow_rescope or signing_key is not None:
+                kwargs["allow_rescope"] = allow_rescope
+                kwargs["signing_key"] = signing_key
+            if overwrite_blocks:
+                kwargs["overwrite_blocks"] = True
             result = await operation(
                 self._scope,
                 bundle,
-                admission_filter=admission_filter,
-                trust_ledger=trust_ledger,
-                allow_rescope=allow_rescope,
-                signing_key=signing_key,
+                **kwargs,
             )
             return result
         if isinstance(self._store, SQLiteMemoryStore):
@@ -690,9 +708,15 @@ class AgentMemory:
                     trust_ledger=trust_ledger,
                     allow_rescope=allow_rescope,
                     signing_key=signing_key,
+                    journal_hmac_key=self._store._hmac_key,
+                    overwrite_blocks=overwrite_blocks,
                 ),
             )
             return result
+        if overwrite_blocks and not accepts_overwrite:
+            raise StorageError(
+                "Configured store does not support overwrite_blocks on import_bundle"
+            )
         raise StorageError(
             "Configured store does not support allow_rescope or signing_key on import_bundle"
         )
@@ -1148,6 +1172,9 @@ class SyncAgentMemory:
     def verify_chain(self) -> ChainVerificationResult:
         return self._run(self._client.verify_chain)
 
+    def verify_commitments(self) -> CommitmentVerificationResult:
+        return self._run(self._client.verify_commitments)
+
     def manifest(self) -> StoreManifest:
         return self._run(self._client.manifest)
 
@@ -1176,6 +1203,7 @@ class SyncAgentMemory:
         trust_ledger: bool = False,
         allow_rescope: bool = False,
         signing_key: bytes | str | None = None,
+        overwrite_blocks: bool = False,
     ) -> ImportReport:
         return self._run(
             lambda: self._client.import_bundle(
@@ -1184,6 +1212,7 @@ class SyncAgentMemory:
                 trust_ledger=trust_ledger,
                 allow_rescope=allow_rescope,
                 signing_key=signing_key,
+                overwrite_blocks=overwrite_blocks,
             )
         )
 

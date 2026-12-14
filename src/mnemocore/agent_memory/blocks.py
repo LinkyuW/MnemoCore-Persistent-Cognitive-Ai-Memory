@@ -75,7 +75,7 @@ def _validate_scope(scope: MemoryScope) -> MemoryScope:
     return scope
 
 
-def _validate_char_limit(char_limit: int) -> int:
+def _validate_char_limit(char_limit: Any) -> int:
     if (
         not isinstance(char_limit, int)
         or isinstance(char_limit, bool)

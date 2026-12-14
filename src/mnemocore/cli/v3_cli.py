@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sqlite3
@@ -10,6 +11,7 @@ import stat
 import sys
 import uuid
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
@@ -27,7 +29,7 @@ from mnemocore.agent_memory import (
     compile_cache_stable_context,
 )
 from mnemocore.agent_memory.erasure import _restrict_file_permissions
-from mnemocore.hybrid import SyncHybridMemoryRuntime
+from mnemocore.hybrid import DreamError, DreamProviderError, SyncHybridMemoryRuntime
 from mnemocore.mcp import v3_stdio
 from mnemocore.mcp.v3_stdio import (
     DEFAULT_DB_PATH,
@@ -39,7 +41,111 @@ from mnemocore.mcp.v3_stdio import (
 )
 
 _MAX_IMPORT_BUNDLE_BYTES = 100 * 1024 * 1024
+_MAX_ONBOARD_ANSWERS_BYTES = 256 * 1024
 _MAX_LIMIT = 1000
+
+
+def _read_bounded_answers_text(answers_arg: str) -> str:
+    if answers_arg == "-":
+        raw = sys.stdin.read(_MAX_ONBOARD_ANSWERS_BYTES + 1)
+        if len(raw.encode("utf-8")) > _MAX_ONBOARD_ANSWERS_BYTES:
+            raise ValueError(
+                f"--answers stdin exceeds maximum size of {_MAX_ONBOARD_ANSWERS_BYTES} bytes"
+            )
+        return raw
+    path = Path(answers_arg)
+    try:
+        lstat_res = path.lstat()
+    except OSError as error:
+        raise FileNotFoundError(f"--answers file not found: {answers_arg}") from error
+    if stat.S_ISLNK(lstat_res.st_mode):
+        raise ValueError(f"--answers path must not be a symlink: {answers_arg}")
+    if not stat.S_ISREG(lstat_res.st_mode):
+        raise ValueError(f"--answers path must be a regular file: {answers_arg}")
+    if lstat_res.st_size > _MAX_ONBOARD_ANSWERS_BYTES:
+        raise ValueError(
+            f"--answers file exceeds maximum size of {_MAX_ONBOARD_ANSWERS_BYTES} bytes"
+        )
+    return path.read_text(encoding="utf-8")
+
+
+def _read_existing_scope_state_readonly(
+    db_path: str, scope: MemoryScope, *, candidate_budget: int = 5_000
+) -> tuple[list[dict[str, Any]], list[str], list[str]]:
+    """Inspect existing blocks & memories strictly read-only without creating/migrating."""
+    path = Path(db_path)
+    if not path.exists():
+        return [], [], []
+    resolved = path.resolve()
+    uri = f"{resolved.as_uri()}?mode=ro"
+    blocks: list[dict[str, Any]] = []
+    active_contents: list[str] = []
+    quarantined_contents: list[str] = []
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=10)) as conn:
+            conn.row_factory = sqlite3.Row
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                ).fetchall()
+            }
+            if "memory_blocks" in tables:
+                if "memory_block_owners" in tables:
+                    block_rows = conn.execute(
+                        """
+                        SELECT b.label, b.value, b.read_only, o.owner_agent_id
+                        FROM memory_blocks AS b
+                        LEFT JOIN memory_block_owners AS o
+                          ON o.scope_key = b.scope_key AND o.label = b.label
+                        WHERE b.scope_key = ?
+                        """,
+                        (scope.scope_key,),
+                    ).fetchall()
+                else:
+                    block_rows = conn.execute(
+                        """
+                        SELECT label, value, read_only, NULL AS owner_agent_id
+                        FROM memory_blocks
+                        WHERE scope_key = ?
+                        """,
+                        (scope.scope_key,),
+                    ).fetchall()
+                for row in block_rows:
+                    blocks.append(
+                        {
+                            "label": row["label"],
+                            "value": row["value"],
+                            "read_only": bool(row["read_only"]),
+                            "owner_agent_id": row["owner_agent_id"],
+                        }
+                    )
+            if "memories" in tables:
+                for row in conn.execute(
+                    """
+                    SELECT content FROM memories
+                    WHERE scope_key = ? AND status = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (scope.scope_key, MemoryStatus.ACTIVE.value, candidate_budget),
+                ).fetchall():
+                    active_contents.append(str(row["content"]))
+                for row in conn.execute(
+                    """
+                    SELECT content FROM memories
+                    WHERE scope_key = ? AND status = ?
+                    ORDER BY created_at DESC, id DESC
+                    LIMIT ?
+                    """,
+                    (scope.scope_key, MemoryStatus.QUARANTINED.value, candidate_budget),
+                ).fetchall():
+                    quarantined_contents.append(str(row["content"]))
+    except sqlite3.Error as error:
+        raise AgentMemoryError(
+            f"failed to inspect existing database read-only: {error}"
+        ) from error
+    return blocks, active_contents, quarantined_contents
 
 
 def _add_common_options(
@@ -174,6 +280,66 @@ def build_parser() -> argparse.ArgumentParser:
         "manifest", help="Emit the content-free self-hashing store manifest."
     )
     _add_common_options(p_manifest, suppress_defaults=True)
+
+    p_dream = subparsers.add_parser(
+        "dream",
+        help="Plan a bounded, offline memory-dreaming pass (no model calls).",
+    )
+    _add_common_options(p_dream, suppress_defaults=True)
+    p_dream.add_argument(
+        "--similarity",
+        type=float,
+        default=None,
+        help=(
+            "Clustering threshold in (0, 1]: both BinaryHDV similarity and "
+            "content-token Jaccard must reach it (default: 0.70 or MNEMOCORE_DREAM_SIMILARITY)."
+        ),
+    )
+    p_dream.add_argument(
+        "--batch-size",
+        type=int,
+        default=None,
+        help="Clusters per dream batch, recorded in the plan (default: 16 or MNEMOCORE_DREAM_BATCH_SIZE).",
+    )
+    p_dream.add_argument(
+        "--max-clusters",
+        type=int,
+        default=None,
+        help="Maximum consolidated clusters per plan (default: 200 or MNEMOCORE_DREAM_MAX_CLUSTERS).",
+    )
+    p_dream.add_argument(
+        "--max-usd",
+        type=float,
+        default=None,
+        help="Budget ceiling for one dream run in USD (default: 0.05 or MNEMOCORE_DREAM_MAX_USD).",
+    )
+    p_dream.add_argument(
+        "--model",
+        default=None,
+        help="Model profile used for cost estimation (default: gpt-4.1-nano or MNEMOCORE_DREAM_MODEL).",
+    )
+    p_dream.add_argument(
+        "--include-superseded",
+        action="store_true",
+        default=None,
+        help="Include SUPERSEDED records as consolidation candidates.",
+    )
+
+    p_onboard = subparsers.add_parser(
+        "onboard",
+        help="Plan or apply guided scope onboarding (dry-run by default).",
+    )
+    _add_common_options(p_onboard, suppress_defaults=True)
+    p_onboard.add_argument(
+        "--answers",
+        required=True,
+        help="Path to a JSON answers document, or '-' to read it from stdin.",
+    )
+    p_onboard.add_argument(
+        "--apply",
+        action="store_true",
+        help="Write the planned pinned blocks and seed facts (default: plan only).",
+    )
 
     p_export = subparsers.add_parser(
         "export", help="Export a portable hash-verified memory bundle."
@@ -537,10 +703,297 @@ def main(
             _emit(out, payload, as_json=as_json, text_lines=lines)
             return 0
 
+        if args.command == "dream":
+            from mnemocore.hybrid.dream import DreamBudget, DreamSettings, plan_dream
+            from mnemocore.hybrid.dream_providers import resolve_model
+
+            settings = DreamSettings.from_env()
+            similarity = (
+                args.similarity
+                if args.similarity is not None
+                else settings.similarity_threshold
+            )
+            batch_size = (
+                args.batch_size if args.batch_size is not None else settings.batch_size
+            )
+            max_clusters = (
+                args.max_clusters
+                if args.max_clusters is not None
+                else settings.max_clusters
+            )
+            include_superseded = (
+                bool(args.include_superseded)
+                if args.include_superseded is not None
+                else settings.include_superseded
+            )
+            model_name = (
+                args.model
+                if args.model is not None
+                else (settings.model or "gpt-4.1-nano")
+            )
+            max_usd = (
+                args.max_usd if args.max_usd is not None else settings.budget.max_usd
+            )
+
+            model_profile = resolve_model(model_name)
+            # Validates --max-usd while preserving env-configured token/call ceilings.
+            budget = DreamBudget(
+                max_input_tokens=settings.budget.max_input_tokens,
+                max_output_tokens=settings.budget.max_output_tokens,
+                max_usd=max_usd,
+                max_calls=settings.budget.max_calls,
+            )
+
+            candidate_budget = 5_000
+            records: list[Any] = []
+            statuses = (
+                (MemoryStatus.ACTIVE, MemoryStatus.SUPERSEDED)
+                if include_superseded
+                else (MemoryStatus.ACTIVE,)
+            )
+            with SyncAgentMemory.open(db_path, scope=scope) as memory:
+                for status in statuses:
+                    offset = 0
+                    while len(records) < candidate_budget:
+                        page_limit = min(500, candidate_budget - len(records))
+                        page = memory.list(
+                            status=status, limit=page_limit, offset=offset
+                        )
+                        records.extend(page)
+                        offset += len(page)
+                        if len(page) < page_limit:
+                            break
+                    if len(records) >= candidate_budget:
+                        break
+
+            plan = plan_dream(
+                records,
+                similarity_threshold=similarity,
+                batch_size=batch_size,
+                max_clusters=max_clusters,
+                include_superseded=include_superseded,
+                model=model_profile,
+                max_records=candidate_budget,
+            )
+            payload = plan.as_dict()
+            estimated_usd = plan.estimated_usd or 0.0
+            # within_budget must reflect every ceiling run_dream enforces, not
+            # only USD: the output-token reservation usually binds first.
+            limits = {
+                "usd": estimated_usd <= budget.max_usd,
+                "input_tokens": plan.estimated_input_tokens <= budget.max_input_tokens,
+                "output_tokens": plan.estimated_output_tokens
+                <= budget.max_output_tokens,
+                "calls": len(plan.clusters) <= budget.max_calls,
+            }
+            payload["budget"] = {
+                "max_usd": budget.max_usd,
+                "max_input_tokens": budget.max_input_tokens,
+                "max_output_tokens": budget.max_output_tokens,
+                "max_calls": budget.max_calls,
+                "within_limits": limits,
+                "within_budget": all(limits.values()),
+            }
+            payload["dreaming"] = {
+                "enabled": settings.enabled,
+                "provider": settings.provider,
+                "note": (
+                    "model-backed dreaming is enabled"
+                    if settings.enabled
+                    else "disabled; planning is offline and read-only"
+                ),
+            }
+            lines = [
+                f"Scope: tenant={scope.tenant_id} user={scope.user_id} "
+                f"agent={scope.agent_id} workspace={scope.project_id or '-'}",
+                f"Records considered: {plan.considered_records} "
+                f"(exact duplicates collapsed: {plan.skipped_exact_duplicates})",
+                f"Consolidatable clusters: {len(plan.clusters)} "
+                f"| conflicts held back: {len(plan.conflicts)}",
+                f"Model: {plan.model_name} | estimated tokens in/out: "
+                f"{plan.estimated_input_tokens}/{plan.estimated_output_tokens} "
+                f"| estimated cost: ${estimated_usd:.4f} "
+                f"(budget ${budget.max_usd:.2f})",
+                "Within budget: "
+                + (
+                    "yes"
+                    if all(limits.values())
+                    else "no (exceeds: "
+                    + ", ".join(name for name, ok in limits.items() if not ok)
+                    + ")"
+                ),
+                "Planning only: no model calls were made and nothing was written.",
+                (
+                    f"Dreaming: enabled (provider={settings.provider})"
+                    if settings.enabled
+                    else "Dreaming: disabled (planning is offline and read-only; "
+                    "set MNEMOCORE_DREAM=1 to opt in)"
+                ),
+            ]
+            for conflict in plan.conflicts[:5]:
+                lines.append(
+                    f"  conflict {conflict.cluster_id} ({conflict.kind.value}): "
+                    f"{conflict.reason} across {len(conflict.member_ids)} records"
+                )
+            _emit(out, payload, as_json=as_json, text_lines=lines)
+            return 0
+
+        if args.command == "onboard":
+            from mnemocore.onboarding import (
+                ONBOARDING_SCHEMA_VERSION,
+                OnboardingAnswers,
+                OnboardingReceipt,
+                apply_onboarding,
+                plan_onboarding,
+            )
+
+            raw_answers = _read_bounded_answers_text(args.answers)
+            try:
+                parsed_answers = json.loads(raw_answers)
+            except (json.JSONDecodeError, RecursionError) as error:
+                raise AgentMemoryError(
+                    f"--answers is not valid JSON: {error}"
+                ) from error
+            answers = OnboardingAnswers.from_mapping(parsed_answers)
+
+            receipt: OnboardingReceipt | None = None
+            verification: Any = None
+            commitments: Any = None
+            candidate_budget = 5_000
+
+            if not args.apply:
+                existing_blocks, existing_contents, quarantined_contents = (
+                    _read_existing_scope_state_readonly(
+                        db_path, scope, candidate_budget=candidate_budget
+                    )
+                )
+                onboarding_plan = plan_onboarding(
+                    answers,
+                    existing_blocks=existing_blocks,
+                    existing_contents=existing_contents,
+                    quarantined_contents=quarantined_contents,
+                    caller_agent_id=scope.agent_id,
+                )
+            else:
+                with SyncAgentMemory.open(db_path, scope=scope) as memory:
+                    existing_blocks_live = memory.list_blocks()
+                    existing_contents = []
+                    quarantined_contents = []
+                    for status_filter, bucket in (
+                        (MemoryStatus.ACTIVE, existing_contents),
+                        (MemoryStatus.QUARANTINED, quarantined_contents),
+                    ):
+                        offset = 0
+                        while len(bucket) < candidate_budget:
+                            page_limit = min(500, candidate_budget - len(bucket))
+                            page = memory.list(
+                                status=status_filter,
+                                limit=page_limit,
+                                offset=offset,
+                            )
+                            bucket.extend(record.content for record in page)
+                            offset += len(page)
+                            if len(page) < page_limit:
+                                break
+                    onboarding_plan = plan_onboarding(
+                        answers,
+                        existing_blocks=existing_blocks_live,
+                        existing_contents=existing_contents,
+                        quarantined_contents=quarantined_contents,
+                        caller_agent_id=scope.agent_id,
+                    )
+                    if onboarding_plan.steps:
+
+                        def _remember_seed_fact(text: str) -> Any:
+                            digest = hashlib.sha256(
+                                text.casefold().encode("utf-8")
+                            ).hexdigest()[:24]
+                            return memory.remember(
+                                text,
+                                kind=MemoryKind.FACT,
+                                metadata={
+                                    "source": "onboarding",
+                                    "schema_version": ONBOARDING_SCHEMA_VERSION,
+                                },
+                                idempotency_key=f"onboard:v{ONBOARDING_SCHEMA_VERSION}:{digest}",
+                            )
+
+                        receipt = apply_onboarding(
+                            onboarding_plan,
+                            upsert_block=lambda label, value, **kwargs: memory.upsert_block(
+                                label,
+                                value,
+                                caller_agent_id=scope.agent_id,
+                                **kwargs,
+                            ),
+                            remember=_remember_seed_fact,
+                        )
+                        verification = memory.verify_chain()
+                        commitments = memory.verify_commitments()
+
+            payload = {
+                "scope": serialize_scope(scope),
+                "answers": answers.to_mapping(),
+                "applied": bool(args.apply),
+                "plan": onboarding_plan.as_dict(),
+                "receipt": None if receipt is None else receipt.as_dict(),
+                "verification": (
+                    None
+                    if verification is None
+                    else {
+                        "valid": verification.valid,
+                        "entry_count": verification.entry_count,
+                        "head_hash": verification.head_hash,
+                    }
+                ),
+                "commitments": (None if commitments is None else asdict(commitments)),
+            }
+            lines = [
+                f"Scope: tenant={scope.tenant_id} user={scope.user_id} "
+                f"agent={scope.agent_id} workspace={scope.project_id or '-'}",
+                f"Planned writes: {onboarding_plan.writes} | "
+                f"skipped: {len(onboarding_plan.skipped)}",
+            ]
+            for step in onboarding_plan.steps:
+                lines.append(f"  {step.action} {step.target}: {step.reason}")
+            for target, reason in onboarding_plan.skipped:
+                lines.append(f"  skip {target}: {reason}")
+            for warning in onboarding_plan.warnings:
+                lines.append(f"  warning: {warning}")
+            if not args.apply:
+                lines.append(
+                    "Dry-run: nothing was written. Re-run with --apply after review."
+                )
+            else:
+                lines.append(
+                    f"Applied {0 if receipt is None else len(receipt.applied)} write(s)."
+                )
+                if verification is not None:
+                    lines.append(
+                        f"Chain valid={verification.valid} "
+                        f"entries={verification.entry_count}"
+                    )
+                if commitments is not None:
+                    lines.append(
+                        f"Commitments valid={commitments.valid} "
+                        f"checked={commitments.checked_count}"
+                    )
+            _emit(out, payload, as_json=as_json, text_lines=lines)
+            if verification is not None and (
+                not verification.valid
+                or (commitments is not None and not commitments.valid)
+            ):
+                return 1
+            return 0
+
         if args.command == "verify":
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
                 verification = memory.verify_chain()
-            payload = asdict(verification)
+                commitments = memory.verify_commitments()
+            payload = {
+                "chain": asdict(verification),
+                "commitments": asdict(commitments),
+            }
             lines = [
                 f"Chain valid={verification.valid} entries={verification.entry_count} "
                 f"head_seq={verification.head_seq} head_hash={verification.head_hash}"
@@ -549,8 +1002,15 @@ def main(
                 lines.append(
                     f"Error: {verification.error} (seq={verification.broken_seq})"
                 )
+            lines.append(
+                f"Commitments valid={commitments.valid} "
+                f"checked={commitments.checked_count} "
+                f"mismatched={len(commitments.mismatched_ids)} "
+                f"missing={len(commitments.missing_ids)} "
+                f"unanchored={len(commitments.unanchored_ids)}"
+            )
             _emit(out, payload, as_json=as_json, text_lines=lines)
-            return 0 if verification.valid else 1
+            return 0 if verification.valid and commitments.valid else 1
 
         if args.command == "manifest":
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
@@ -767,6 +1227,8 @@ def main(
     except (
         AgentMemoryError,
         BundleError,
+        DreamError,
+        DreamProviderError,
         FileNotFoundError,
         OSError,
         RecursionError,

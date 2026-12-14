@@ -20,8 +20,9 @@ from typing import Any
 from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .client import AgentMemory
-from .errors import ScopeError, ValidationError
-from .models import MemoryKind, MemoryRecord, MemoryScope, MemoryStatus
+from .conflicts import ContradictionConfig, detect_contradictions, find_contradictions
+from .errors import MemoryConflictError, ScopeError, ValidationError
+from .models import MemoryKind, MemoryRecord, MemoryScope, MemoryStatus, utc_now
 
 _WHITESPACE_RE = re.compile(r"\s+")
 _TRAILING_PUNCT_RE = re.compile(r"^[\s.,!?;:\-–—'\"()\[\]]+|[\s.,!?;:\-–—'\"()\[\]]+$")
@@ -324,6 +325,10 @@ class AdmissionConfig:
     max_code_symbol_ratio: float = 0.22
     min_code_dump_lines: int = 6
     dedup_candidate_limit: int = 200
+    detect_contradictions: bool = False
+    auto_supersede: bool = False
+    contradiction_candidate_limit: int = 32
+    contradiction_min_confidence: float = 0.65
 
     def __post_init__(self) -> None:
         if not _is_real_int(self.min_length) or self.min_length < 1:
@@ -349,6 +354,23 @@ class AdmissionConfig:
             or self.dedup_candidate_limit < 1
         ):
             raise ValidationError("dedup_candidate_limit must be a positive integer")
+        if (
+            not _is_real_int(self.contradiction_candidate_limit)
+            or self.contradiction_candidate_limit < 1
+        ):
+            raise ValidationError(
+                "contradiction_candidate_limit must be a positive integer"
+            )
+        if not _is_real_float(self.contradiction_min_confidence) or not (
+            0.0 <= self.contradiction_min_confidence <= 1.0
+        ):
+            raise ValidationError(
+                "contradiction_min_confidence must be a finite float in [0.0, 1.0]"
+            )
+        if not isinstance(self.detect_contradictions, bool):
+            raise ValidationError("detect_contradictions must be a bool")
+        if not isinstance(self.auto_supersede, bool):
+            raise ValidationError("auto_supersede must be a bool")
 
 
 @dataclass(frozen=True, slots=True)
@@ -359,6 +381,8 @@ class AdmissionDecision:
     reason: str
     duplicate_of: str | None = None
     similarity: float | None = None
+    contradiction_ids: tuple[str, ...] = ()
+    superseded_ids: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -1150,8 +1174,95 @@ async def admit_or_skip(
         )
 
     decision = active_filter.evaluate_dedup(content, existing_records)
+    check_conflicts = (
+        active_filter.config.detect_contradictions
+        or active_filter.config.auto_supersede
+    )
+    dup_contradictions: list[Any] = []
     if not decision.admitted:
-        return AdmissionResult(decision=decision, record=None)
+        override_dup_as_conflict = False
+        if (
+            check_conflicts
+            and decision.reason == "near_duplicate"
+            and decision.duplicate_of is not None
+            and existing_records is not None
+        ):
+            dup_rec = next(
+                (r for r in existing_records if r.id == decision.duplicate_of), None
+            )
+            if dup_rec is not None:
+                found_on_dup = find_contradictions(
+                    content,
+                    [dup_rec],
+                    kind=kind,
+                    config=ContradictionConfig(
+                        min_confidence=active_filter.config.contradiction_min_confidence
+                    ),
+                )
+                if found_on_dup:
+                    override_dup_as_conflict = True
+                    dup_contradictions.extend(found_on_dup)
+                    decision = AdmissionDecision(admitted=True, reason="admitted")
+        if not override_dup_as_conflict:
+            return AdmissionResult(decision=decision, record=None)
+
+    contradiction_ids: tuple[str, ...] = ()
+    superseded_ids: tuple[str, ...] = ()
+    supersede_conflict = False
+    if check_conflicts:
+        conflicts = list(
+            await detect_contradictions(
+                memory,
+                scope,
+                content,
+                kind=kind,
+                candidate_limit=active_filter.config.contradiction_candidate_limit,
+                config=ContradictionConfig(
+                    min_confidence=active_filter.config.contradiction_min_confidence
+                ),
+            )
+        )
+        seen_cids = {item.memory_id for item in conflicts}
+        for extra in dup_contradictions:
+            if extra.memory_id not in seen_cids:
+                conflicts.append(extra)
+                seen_cids.add(extra.memory_id)
+        conflicts.sort(key=lambda item: (-item.confidence, item.memory_id))
+        contradiction_ids = tuple(item.memory_id for item in conflicts)
+        if (
+            active_filter.config.auto_supersede
+            and conflicts
+            and kind is MemoryKind.FACT
+            and valid_to is None
+        ):
+            fact_target = next(
+                (item for item in conflicts if item.target_kind is MemoryKind.FACT),
+                None,
+            )
+            if fact_target is not None:
+                effective_at = valid_from or observed_at or utc_now().isoformat()
+                try:
+                    record = await memory.supersede(
+                        fact_target.memory_id,
+                        content,
+                        effective_at=effective_at,
+                        reason="write_time_contradiction",
+                        metadata=metadata,
+                        confidence=confidence,
+                        idempotency_key=idempotency_key,
+                    )
+                    superseded_ids = (fact_target.memory_id,)
+                    return AdmissionResult(
+                        decision=AdmissionDecision(
+                            admitted=True,
+                            reason="admitted_superseded",
+                            contradiction_ids=contradiction_ids,
+                            superseded_ids=superseded_ids,
+                        ),
+                        record=record,
+                    )
+                except MemoryConflictError:
+                    supersede_conflict = True
 
     record = await memory.remember(
         content,
@@ -1163,6 +1274,18 @@ async def admit_or_skip(
         valid_from=valid_from,
         valid_to=valid_to,
     )
+    if supersede_conflict:
+        decision = AdmissionDecision(
+            admitted=True,
+            reason="admitted_supersede_conflict",
+            contradiction_ids=contradiction_ids,
+        )
+    elif contradiction_ids:
+        decision = AdmissionDecision(
+            admitted=True,
+            reason="admitted_with_contradictions",
+            contradiction_ids=contradiction_ids,
+        )
     return AdmissionResult(decision=decision, record=record)
 
 

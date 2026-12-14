@@ -25,7 +25,7 @@ from .models import (
 if TYPE_CHECKING:
     from .admission import AdmissionFilter
     from .blocks import MemoryBlock
-    from .hashchain import ChainVerificationResult
+    from .hashchain import ChainVerificationResult, CommitmentVerificationResult
     from .manifest import StoreManifest
     from .portable import ImportReport
     from .provenance import DownstreamBlastRadius, SourceTrust
@@ -261,6 +261,10 @@ class MemoryStore(Protocol):
         verify_triggers: bool = True,
     ) -> ChainVerificationResult: ...
 
+    async def verify_commitments(
+        self, scope: MemoryScope
+    ) -> CommitmentVerificationResult: ...
+
     async def manifest(
         self,
         scope: MemoryScope,
@@ -288,6 +292,7 @@ class MemoryStore(Protocol):
         allow_rescope: bool = False,
         allow_secrets: bool = False,
         signing_key: bytes | str | None = None,
+        overwrite_blocks: bool = False,
     ) -> ImportReport: ...
 
     async def record_outcome(

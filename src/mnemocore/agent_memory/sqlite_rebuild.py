@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from .errors import StorageError, ValidationError
+from .fts_rows import delete_fts_rows, insert_fts_row
 from .models import (
     MemoryEvent,
     MemoryEventType,
@@ -772,9 +773,8 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
                 )
                 if cleanup_ids:
                     parameters = [(memory_id,) for memory_id in cleanup_ids]
-                    connection.executemany(
-                        "DELETE FROM memory_fts WHERE memory_id = ?", parameters
-                    )
+                    for cleanup_id in cleanup_ids:
+                        delete_fts_rows(connection, cleanup_id)
                     connection.executemany(
                         "DELETE FROM memory_history WHERE memory_id = ?", parameters
                     )
@@ -832,10 +832,7 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
                         MemoryStatus.FORGOTTEN,
                         MemoryStatus.QUARANTINED,
                     ):
-                        connection.execute(
-                            "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
-                            (record.id, record.content),
-                        )
+                        insert_fts_row(connection, record.id, record.content)
 
                 connection.executemany(
                     """

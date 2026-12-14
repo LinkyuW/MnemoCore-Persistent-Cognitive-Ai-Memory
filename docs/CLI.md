@@ -1,6 +1,6 @@
 # MnemoCore CLI Reference
 
-> **Version**: 6.0.0 &nbsp;|&nbsp; **Entry Points**: `mnemocore-v3`, `mnemocore-cli`, or `python -m mnemocore.cli.v3_cli` &nbsp;|&nbsp; **Dependencies**: Zero (Python 3.10+ stdlib)
+> **Version**: 6.1.0 &nbsp;|&nbsp; **Entry Points**: `mnemocore-v3`, `mnemocore-cli`, or `python -m mnemocore.cli.v3_cli` &nbsp;|&nbsp; **Dependencies**: Zero (Python 3.10+ stdlib)
 
 `mnemocore-v3` is MnemoCore's local-first, zero-daemon command-line interface for exact-scope bitemporal SQLite memory, pinned core blocks, cache-stable context compilation, quarantine and lineage inspection, audit-journal verification, portable bundles, and stdio MCP hosting.
 
@@ -181,15 +181,69 @@ mnemocore-v3 --db ./memory.db trace-downstream <memory_id> --json
 
 ---
 
+## Guided Onboarding (`onboard`)
+
+Sets up one exact scope: three pinned core blocks (`project-profile`,
+`engineering-conventions`, `assistant-preferences`) plus optional seed facts.
+Dry-run by default; writes only with `--apply`.
+
+```bash
+mnemocore-v3 onboard --db ./memory.db --answers answers.json          # plan
+mnemocore-v3 onboard --db ./memory.db --answers answers.json --apply  # write
+cat answers.json | mnemocore-v3 onboard --db ./memory.db --answers -  # stdin
+```
+
+JSON answers are strict (unknown keys refused) and scanned for credentials.
+Re-running is idempotent: unchanged blocks and already-remembered facts are
+reported as `skipped`. See [`docs/ONBOARDING.md`](ONBOARDING.md) for the schema,
+the agent procedure and the checklist.
+
+## Bounded Memory Dreaming (`dream`)
+
+Plans a consolidation pass offline: it inspects the scope, clusters
+near-duplicates, routes value/negation conflicts to a review bucket, and reports
+the token/cost estimate for a budget. **No model calls are made and nothing is
+written.**
+
+```bash
+# Plan with defaults (0.70 similarity, $0.05 budget, gpt-4.1-nano pricing)
+mnemocore-v3 dream --db ./memory.db --json
+
+# Stricter clustering, smaller plan, custom budget and model profile
+mnemocore-v3 dream --db ./memory.db --similarity 0.8 --max-clusters 50 --max-usd 0.02 --model mistral-small-latest
+```
+
+**On/off:** `dream` planning is always offline and read-only. Model-backed
+runs are disabled by default and require an explicit opt-in switch
+(`MNEMOCORE_DREAM=1`, plus `MNEMOCORE_DREAM_PROVIDER`); see
+[`docs/DREAM.md`](DREAM.md) for the full switch matrix, budgets and agent
+operating procedure. The JSON output reports the current state under
+`dreaming.enabled`.
+
+Fields in `--json` output: `clusters`, `conflicts`, `skipped_exact_duplicates`,
+`estimated_input_tokens`, `estimated_output_tokens`, `estimated_usd`,
+`budget.within_budget` (true only if USD, input tokens, output tokens and call
+count all fit the run's ceilings; `budget.within_limits` shows each), plus
+per-cluster and per-conflict summaries. `--similarity` is a conjunctive
+threshold: BinaryHDV similarity and content-token Jaccard must both reach it.
+
+Providers (`OllamaDreamer`, `OpenAICompatibleDreamer`) and the gated proposer
+are library APIs for now: see
+[`docs/superpowers/specs/2026-12-14-bounded-dreamer.md`](superpowers/specs/2026-12-14-bounded-dreamer.md).
+
+---
+
 ## Integrity, Manifests & Portable Bundles
 
 ### `verify`
 
-Verify the per-scope SHA-256 hash-chained `audit_journal` for tamper detection and sequence continuity.
+Verify the per-scope SHA-256 hash-chained `audit_journal` for tamper detection and sequence continuity, and recompute every memory's salted content commitment (`verify_commitments`).
 
 ```bash
 mnemocore-v3 --db ./memory.db verify --json
 ```
+
+`--json` prints `{"chain": <ChainVerificationResult>, "commitments": <CommitmentVerificationResult>}`. The text output adds a `Commitments valid=... checked=... mismatched=... missing=... unanchored=...` line. `commitments.mismatched_ids` lists memories whose content or metadata no longer match their commitment or journal anchor, `missing_ids` lists memories with no commitment row, and `unanchored_ids` lists memories with no per-memory journal entry (migrated from schema v2, or imported from a bundle); unanchored memories are reported but do not make the result invalid. The exit code is `0` only when both the chain and the commitments are valid, otherwise `1`.
 
 ### `manifest`
 

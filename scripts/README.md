@@ -1,35 +1,27 @@
 # MnemoCore Scripts
 
-This directory contains utility scripts organized by purpose.
+Optional operational helpers. Nothing here is imported by the package, and the
+engine keeps `dependencies = []`; the release workflow runs exactly one of them
+(`ops/agent_memory_release_smoke.py`).
 
-## Directory Structure
+| Script | Purpose | Requires |
+| --- | --- | --- |
+| `ops/agent_memory_release_smoke.py` | Post-publish smoke test invoked by `.github/workflows/release-publish.yml`: exercises the released entry points without installing extra packages. | stdlib |
+| `ops/healthcheck.py` | Container healthcheck for the optional FastAPI v3 app (`GET /health`, exit code drives Docker). | stdlib |
+| `ops/upload_hf.py` | Manual helper that uploads the static demo to the Hugging Face Space. Not used by CI. | `huggingface_hub` (install manually) |
+| `ops/check_links.py` | Resolves every relative Markdown link offline; exits non-zero on a broken target. | stdlib |
+| `docker/entrypoint.sh` | Container entrypoint used by the Docker image. | POSIX shell |
 
-| Directory | Purpose |
-|-----------|---------|
-| `debug/`  | Debugging and troubleshooting scripts |
-| `ops/`    | Operational and verification scripts |
+## Removed in the 2026-12 hygiene pass
 
-## Scripts Overview
+The v2-era helpers were deleted because they imported modules that no longer
+exist (`mnemocore.core.*`, `mnemocore.storage`, `mnemocore.cognitive`,
+`core.qdrant_store`, `core.async_storage`) or embedded one-off codegen against
+files that are gone:
 
-### Debug Scripts (`debug/`)
+- `scripts/debug/` (`bisect_import.py`, `debug_async.py`, `debug_imports.py`, `debug_qdrant.py`)
+- `scripts/insert_rlm_endpoint.py`, `scripts/insert_rlm_integrator.py`
+- `scripts/refactor_imports.py`
+- `scripts/ops/sync_qdrant.py`, `scripts/ops/verify_id.py`, `scripts/ops/push_v2_safe.ps1`
 
-| Script | Description | Usage |
-|--------|-------------|-------|
-| `bisect_import.py` | Step-by-step import debugging for identifying import issues | `python scripts/debug/bisect_import.py` |
-| `debug_async.py` | Debug async storage with mock client | `python scripts/debug/debug_async.py` |
-| `debug_imports.py` | Test import of all core modules | `python scripts/debug/debug_imports.py` |
-| `debug_qdrant.py` | Debug Qdrant client initialization and collections | `python scripts/debug/debug_qdrant.py` |
-
-### Ops Scripts (`ops/`)
-
-| Script | Description | Usage |
-|--------|-------------|-------|
-| `healthcheck.py` | Docker healthcheck script for /health endpoint | `python scripts/ops/healthcheck.py` |
-| `push_v2_safe.ps1` | Push-safe preflight + optional push to pinned v2 private remote | `./scripts/ops/push_v2_safe.ps1` |
-| `verify_id.py` | Verify UUID format and memory retrieval functionality | `python scripts/ops/verify_id.py` |
-
-## Usage Notes
-
-- All scripts should be run from the project root directory
-- Debug scripts are intended for development troubleshooting
-- Ops scripts are intended for operational verification and maintenance
+If you need any of them, they remain in git history before this cleanup.

@@ -4,7 +4,10 @@ All state stored in this index is an ephemeral projection derived solely from
 canonical ``AgentMemory`` records and can be rebuilt deterministically at any
 time.  When the host SQLite build does not include the FTS5 extension (or when
 ``use_fts5=False`` is requested), the index transparently falls back to an
-in-memory Okapi BM25 scorer with identical exact-scope guarantees.
+in-memory Okapi BM25 scorer with the same exact-scope isolation. Scores are not
+identical across the two backends: the IDF formula differs from FTS5's
+``bm25()``, the fallback removes stopwords, and FTS5's ``unicode61`` tokenizer
+folds diacritics while the fallback only casefolds.
 """
 
 from __future__ import annotations

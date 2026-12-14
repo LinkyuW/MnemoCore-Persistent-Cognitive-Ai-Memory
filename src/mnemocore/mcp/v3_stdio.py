@@ -6,7 +6,6 @@ import argparse
 import asyncio
 import json
 import math
-import re
 import sqlite3
 import stat
 import sys
@@ -37,6 +36,7 @@ from mnemocore.agent_memory import (
     compile_cache_stable_context,
 )
 from mnemocore.agent_memory.admission import AdmissionFilter, admit_or_skip
+from mnemocore.agent_memory.metadata_validation import validate_bounded_metadata
 from mnemocore.agent_memory.models import MAX_IDENTIFIER_LENGTH
 from mnemocore.agent_memory.review import (
     ALLOWED_FINDING_TYPES,
@@ -50,6 +50,7 @@ from mnemocore.hybrid import (
     DecayConfig,
     HybridMemoryRuntime,
     HybridRecallResult,
+    ScopedProjectionStore,
 )
 
 MAX_PAYLOAD_BYTES = 1_048_576
@@ -63,16 +64,6 @@ _MAX_PINNED_BYTES_LIMIT = 1_000_000
 _MAX_PINNED_LINES_LIMIT = 10_000
 _MAX_OBSERVATION_TOKEN_BUDGET = 500_000
 _MAX_TAIL_TOKEN_BUDGET = 500_000
-
-_METADATA_MAX_DEPTH = 3
-_METADATA_MAX_ITEMS = 50
-_METADATA_MAX_KEY_LENGTH = 64
-_METADATA_MAX_STRING_LENGTH = 1000
-_METADATA_MAX_TOTAL_BYTES = 16_384
-_METADATA_MAX_TOTAL_NODES = 200
-_METADATA_INT_MIN = -(1 << 63)
-_METADATA_INT_MAX = (1 << 63) - 1
-_METADATA_KEY_PATTERN = re.compile(r"\A[a-zA-Z0-9_.-]+\Z")
 
 DEFAULT_DB_PATH = "mnemocore_v3.db"
 PROTOCOL_VERSION = "2024-11-05"
@@ -173,95 +164,7 @@ def _is_valid_jsonrpc_id(value: Any) -> bool:
 
 
 def _validate_metadata(metadata: Any) -> dict[str, Any]:
-    if not isinstance(metadata, Mapping):
-        raise ValueError("'metadata' must be a JSON object")
-    if len(metadata) > _METADATA_MAX_ITEMS:
-        raise ValueError("'metadata' object is too large")
-
-    nodes = 0
-    estimated_bytes = 0
-
-    def _consume(approx_bytes: int) -> None:
-        nonlocal nodes, estimated_bytes
-        nodes += 1
-        if nodes > _METADATA_MAX_TOTAL_NODES:
-            raise ValueError(
-                f"'metadata' exceeds maximum element count of {_METADATA_MAX_TOTAL_NODES}"
-            )
-        estimated_bytes += approx_bytes
-        if estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
-            raise ValueError(
-                f"'metadata' exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
-            )
-
-    def _check_key(key: Any, path: str) -> None:
-        if not isinstance(key, str):
-            raise ValueError(f"Metadata key at '{path}' must be a string")
-        if len(key) > _METADATA_MAX_KEY_LENGTH:
-            raise ValueError(f"Metadata key '{key[:20]}...' is too long")
-        if _METADATA_KEY_PATTERN.fullmatch(key) is None:
-            raise ValueError(f"Metadata key '{key}' contains invalid characters")
-        if key.startswith("_") or key.casefold().startswith("internal_"):
-            raise ValueError(f"Metadata key '{key}' is reserved for internal use")
-
-    def _check_val(val: Any, path: str, depth: int) -> Any:
-        nonlocal estimated_bytes
-        if depth > _METADATA_MAX_DEPTH:
-            raise ValueError(f"Metadata at '{path}' exceeds maximum nesting depth")
-        if isinstance(val, str):
-            if len(val) > _METADATA_MAX_STRING_LENGTH:
-                raise ValueError(f"Metadata value at '{path}' is too long")
-            _consume(len(val.encode("utf-8")) + 2)
-            return val
-        if val is None or isinstance(val, bool):
-            _consume(5)
-            return val
-        if isinstance(val, int):
-            if val < _METADATA_INT_MIN or val > _METADATA_INT_MAX:
-                raise ValueError(
-                    f"Metadata integer at '{path}' is outside 64-bit signed integer range"
-                )
-            _consume(len(str(val)))
-            return val
-        if isinstance(val, float):
-            if not math.isfinite(val):
-                raise ValueError(f"Metadata value at '{path}' must be finite")
-            _consume(len(repr(val)))
-            return val
-        if isinstance(val, list):
-            if len(val) > _METADATA_MAX_ITEMS:
-                raise ValueError(f"Metadata list at '{path}' is too large")
-            _consume(2 + len(val))
-            return [
-                _check_val(item, f"{path}[{idx}]", depth + 1)
-                for idx, item in enumerate(val)
-            ]
-        if isinstance(val, Mapping):
-            if len(val) > _METADATA_MAX_ITEMS:
-                raise ValueError(f"Metadata object at '{path}' is too large")
-            _consume(2 + len(val) * 2)
-            out: dict[str, Any] = {}
-            for k, v in val.items():
-                _check_key(k, path)
-                estimated_bytes += len(k.encode("utf-8")) + 3
-                if estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
-                    raise ValueError(
-                        f"'metadata' exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
-                    )
-                out[k] = _check_val(v, f"{path}.{k}", depth + 1)
-            return out
-        raise ValueError(f"Metadata value at '{path}' must be JSON-compatible")
-
-    validated = _check_val(metadata, "metadata", 0)
-    assert isinstance(validated, dict)
-    serialized = json.dumps(
-        validated, ensure_ascii=False, separators=(",", ":"), allow_nan=False
-    ).encode("utf-8")
-    if len(serialized) > _METADATA_MAX_TOTAL_BYTES:
-        raise ValueError(
-            f"'metadata' exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
-        )
-    return validated
+    return validate_bounded_metadata(metadata)
 
 
 def _serialize_value(value: Any) -> Any:
@@ -898,7 +801,11 @@ def _tool_definitions(
                             },
                             "model_id": {
                                 "type": "string",
-                                "description": "Optional model identifier override.",
+                                "description": (
+                                    "Optional model identifier. If supplied it must "
+                                    "match this session's model (pinned model or "
+                                    "clientInfo name); otherwise it is rejected."
+                                ),
                             },
                             "idempotency_key": {
                                 "type": "string",
@@ -1165,14 +1072,22 @@ class V3StdioMCPServer:
                 f"--db path points to a directory, expected a SQLite database file: {db_path}"
             )
         memory = await AgentMemory.open(db_path, scope=scope)
+        projection_store: ScopedProjectionStore | None = None
         try:
+            projection_store = ScopedProjectionStore.for_main_db(
+                db_path, scope=scope, read_only=not allow_write
+            )
             runtime = HybridMemoryRuntime(
                 memory,
                 scope=scope,
                 candidate_budget=candidate_budget,
                 decay=DecayConfig.kind_aware(),
+                projection_store=projection_store,
+                owns_projection_store=True,
             )
-        except Exception:
+        except BaseException:
+            if projection_store is not None:
+                projection_store.close()
             await memory.close()
             raise
         try:
@@ -1188,7 +1103,7 @@ class V3StdioMCPServer:
                 review_policy=review_policy,
                 max_payload_bytes=max_payload_bytes,
             )
-        except Exception:
+        except BaseException:
             await runtime.close()
             raise
 
@@ -1562,10 +1477,14 @@ class V3StdioMCPServer:
                 resolved_model = self._model_id
             else:
                 normalized_model = _validate_identifier_text(model_id, "model_id")
-                if self._pinned_model_id and normalized_model != self._pinned_model_id:
+                if not self._model_id:
                     raise ValueError(
-                        f"Conflicting 'model_id' {normalized_model!r}: "
-                        f"server is pinned to {self._pinned_model_id!r}"
+                        "'model_id' is not accepted: this session has no model identity"
+                    )
+                if normalized_model != self._model_id:
+                    raise ValueError(
+                        f"'model_id' {normalized_model!r} does not match "
+                        f"this session's model {self._model_id!r}"
                     )
                 resolved_model = normalized_model
             idempotency_key = arguments.get("idempotency_key")

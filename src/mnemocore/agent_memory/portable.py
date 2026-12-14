@@ -28,6 +28,7 @@ from .blocks import (
 )
 from .canonical import canonical_dumps, canonical_sha256
 from .errors import ValidationError
+from .fts_rows import insert_fts_row
 from .hashchain import append_journal_entry, generate_salt, salted_commitment
 from .models import (
     MAX_CONTENT_LENGTH,
@@ -39,7 +40,7 @@ from .models import (
     MemoryStatus,
     utc_now,
 )
-from .provenance import Provenance, SourceTrust
+from .provenance import MAX_CAVEAT_COUNT, Provenance, SourceTrust
 from .sqlite_codecs import _timestamp_from_storage, _timestamp_to_storage
 from .sqlite_writes import _canonical_json, _record_observation_payload
 from .utility import UtilityLedger
@@ -99,6 +100,7 @@ class ImportReport:
     body_sha256: str
     journal_head: str | None
     utility_skipped_count: int = 0
+    blocks_skipped: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -108,6 +110,7 @@ class ImportReport:
             "body_sha256": self.body_sha256,
             "journal_head": self.journal_head,
             "utility_skipped_count": self.utility_skipped_count,
+            "blocks_skipped": self.blocks_skipped,
         }
 
 
@@ -802,14 +805,17 @@ def verify_bundle(
     return dict(body)
 
 
-def _normalize_imported_provenance(raw: Any, *, bundle_attested: bool) -> Provenance:
+def _normalize_imported_provenance(
+    raw: Any, *, bundle_attested: bool, loc: str = "provenance"
+) -> Provenance:
     """Canonicalize bundle-carried provenance, failing closed when unsigned.
 
     - The mapping shape is validated with ``Provenance.from_mapping``, which
       fails closed to ``EXTERNAL_UNTRUSTED`` on malformed input.
     - Without a verified ``signing_key`` (``bundle_attested=False``), trust above
       ``DERIVED_SUMMARY`` is downgraded to ``DERIVED_SUMMARY``, ``attested`` is
-      forced to ``False``, and the ``imported-untrusted`` caveat is appended.
+      forced to ``False``, and the ``imported-untrusted`` caveat is appended. If
+      that would exceed ``MAX_CAVEAT_COUNT`` a ``BundleError`` is raised.
     - With a verified ``signing_key``, trust is kept and the record is marked
       ``attested=True``.
     """
@@ -818,6 +824,8 @@ def _normalize_imported_provenance(raw: Any, *, bundle_attested: bool) -> Proven
         return replace(prov, attested=True)
     if prov.source_trust.rank > SourceTrust.DERIVED_SUMMARY.rank:
         prov = replace(prov, source_trust=SourceTrust.DERIVED_SUMMARY)
+    if len(prov.caveats) + 1 > MAX_CAVEAT_COUNT:
+        raise BundleError(f"{loc}.provenance has too many caveats to mark as imported")
     return Provenance(
         source_trust=prov.source_trust,
         derived_from=prov.derived_from,
@@ -913,7 +921,9 @@ def _validate_and_prepare_memories(
         # marked attested.
         if "provenance" in decoded_metadata:
             decoded_metadata["provenance"] = _normalize_imported_provenance(
-                decoded_metadata["provenance"], bundle_attested=bundle_attested
+                decoded_metadata["provenance"],
+                bundle_attested=bundle_attested,
+                loc=f"{loc}.metadata",
             ).to_dict()
 
         confidence = _milli_to_float(
@@ -1288,6 +1298,7 @@ def import_bundle(
     signing_key: bytes | str | None = None,
     caller_agent_id: str | None = None,
     journal_hmac_key: bytes | str | None = None,
+    overwrite_blocks: bool = False,
 ) -> ImportReport:
     """Verify and atomically import a portable bundle into *scope*.
 
@@ -1315,6 +1326,14 @@ def import_bundle(
     ignored unless ``trust_ledger=True``. For legacy bundles that include
     ``utility_context`` without ``model_decisions``, ``UtilityLedger.hidden_for``
     falls back to ``memory_utility_context.hidden`` until new observations arrive.
+
+    An unsigned bundle may create new writable blocks (creating a ``read_only``
+    block requires a verified ``signing_key``) and never overwrites an existing
+    block whose content differs: such blocks are left untouched and counted in
+    ``ImportReport.blocks_skipped``. A verified ``signing_key`` or an explicit
+    ``overwrite_blocks=True`` permits the overwrite (read-only and owner checks
+    still apply). Imported memories get ``known_from``/``occurred_at`` set to
+    the import time, so a bundle cannot backdate when the store learned a fact.
     """
     if not isinstance(scope, MemoryScope):
         raise BundleError("scope must be a MemoryScope instance")
@@ -1374,6 +1393,7 @@ def import_bundle(
     imported = 0
     skipped_existing = 0
     blocks_imported = 0
+    blocks_skipped = 0
     journal_head_hash: str | None = None
     memory_event_ids: dict[str, str] = {}
 
@@ -1483,7 +1503,7 @@ def import_bundle(
                     MemoryEventType.REMEMBERED.value,
                     payload_json,
                     None,
-                    created_str,
+                    now_str,
                     now_str,
                 ),
             )
@@ -1527,7 +1547,7 @@ def import_bundle(
                     record.id,
                     scope.scope_key,
                     record.status.value,
-                    created_str,
+                    now_str,
                     None,
                     valid_from_str,
                     valid_to_str,
@@ -1551,10 +1571,7 @@ def import_bundle(
                     now_str,
                 ),
             )
-            conn.execute(
-                "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
-                (record.id, record.content),
-            )
+            insert_fts_row(conn, record.id, record.content)
             if has_commitments:
                 salt = generate_salt()
                 conn.execute(
@@ -1647,6 +1664,8 @@ def import_bundle(
                 (scope.scope_key, label),
             ).fetchone()
             if existing_block is None:
+                if not bundle_attested and read_only:
+                    raise BundleError("unsigned bundles cannot create read_only blocks")
                 conn.execute(
                     """
                     INSERT INTO memory_blocks (
@@ -1675,6 +1694,9 @@ def import_bundle(
                 and bool(existing_block[3]) == read_only
             )
             if same_content:
+                continue
+            if not (bundle_attested or overwrite_blocks):
+                blocks_skipped += 1
                 continue
             if bool(existing_block[3]):
                 raise BundleError(
@@ -1819,6 +1841,7 @@ def import_bundle(
                     "imported": imported,
                     "skipped_existing": skipped_existing,
                     "blocks_imported": blocks_imported,
+                    "blocks_skipped": blocks_skipped,
                     "trust_ledger": bool(trust_ledger),
                 },
                 hmac_key=journal_hmac_key,
@@ -1832,6 +1855,7 @@ def import_bundle(
         body_sha256=verified_sha256,
         journal_head=journal_head_hash,
         utility_skipped_count=utility_skipped_count,
+        blocks_skipped=blocks_skipped,
     )
 
 

@@ -31,6 +31,7 @@ from .errors import (
     StorageError,
     ValidationError,
 )
+from .fts_rows import delete_fts_rows, insert_fts_row
 from .hashchain import append_journal_entry
 from .models import (
     MAX_IDENTIFIER_LENGTH,
@@ -508,6 +509,7 @@ def _quarantine(
     memory_id: str,
     *,
     reason: str,
+    hmac_key: bytes | str | None = None,
 ) -> MemoryRecord:
     """Quarantine an ACTIVE memory, removing it from FTS while keeping audit history."""
     if not isinstance(memory_id, str) or not memory_id.strip():
@@ -659,21 +661,7 @@ def _quarantine(
                 # memory_fts has no scope_key column (SCHEMA_VERSION 3 is frozen),
                 # so gate the delete on the row belonging to this exact scope and on
                 # the id being unique across scopes (defense-in-depth).
-                connection.execute(
-                    """
-                    DELETE FROM memory_fts
-                    WHERE memory_id = ?
-                      AND EXISTS (
-                        SELECT 1 FROM memories AS m
-                        WHERE m.scope_key = ? AND m.id = memory_fts.memory_id
-                      )
-                      AND (
-                        SELECT COUNT(DISTINCT m2.scope_key) FROM memories AS m2
-                        WHERE m2.id = memory_fts.memory_id
-                      ) = 1
-                    """,
-                    (memory_id, scope.scope_key),
-                )
+                delete_fts_rows(connection, memory_id, scope_key=scope.scope_key)
                 commitment_row = connection.execute(
                     "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
                     (scope.scope_key, memory_id),
@@ -693,6 +681,7 @@ def _quarantine(
                         "status": MemoryStatus.QUARANTINED.value,
                     },
                     created_at=timestamp,
+                    hmac_key=hmac_key,
                 )
                 quarantined_row = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
@@ -718,6 +707,7 @@ def _restore(
     memory_id: str,
     *,
     reason: Optional[str] = None,
+    hmac_key: bytes | str | None = None,
 ) -> MemoryRecord:
     """Restore a QUARANTINED memory back to ACTIVE and re-index it in FTS."""
     if not isinstance(memory_id, str) or not memory_id.strip():
@@ -867,31 +857,8 @@ def _restore(
                 # memory_fts has no scope_key column (SCHEMA_VERSION 3 is frozen),
                 # so gate the delete on the row belonging to this exact scope and on
                 # the id being unique across scopes (defense-in-depth).
-                connection.execute(
-                    """
-                    DELETE FROM memory_fts
-                    WHERE memory_id = ?
-                      AND EXISTS (
-                        SELECT 1 FROM memories AS m
-                        WHERE m.scope_key = ? AND m.id = memory_fts.memory_id
-                      )
-                      AND (
-                        SELECT COUNT(DISTINCT m2.scope_key) FROM memories AS m2
-                        WHERE m2.id = memory_fts.memory_id
-                      ) = 1
-                    """,
-                    (memory_id, scope.scope_key),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO memory_fts (memory_id, content)
-                    SELECT ?, ?
-                    WHERE NOT EXISTS (
-                        SELECT 1 FROM memory_fts WHERE memory_id = ?
-                    )
-                    """,
-                    (memory_id, record.content, memory_id),
-                )
+                delete_fts_rows(connection, memory_id, scope_key=scope.scope_key)
+                insert_fts_row(connection, memory_id, record.content)
                 commitment_row = connection.execute(
                     "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
                     (scope.scope_key, memory_id),
@@ -911,6 +878,7 @@ def _restore(
                         "status": MemoryStatus.ACTIVE.value,
                     },
                     created_at=timestamp,
+                    hmac_key=hmac_key,
                 )
                 restored_row = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
@@ -943,6 +911,7 @@ def _remember_derived_sqlite(
     metadata: Mapping[str, Any] | None = None,
     confidence: float = 1.0,
     idempotency_key: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> MemoryRecord:
     """Atomically validate sources, derive provenance, persist, and link relations.
 
@@ -1092,6 +1061,7 @@ def _remember_derived_sqlite(
                     valid_from=None,
                     valid_to=None,
                     minted_provenance=provenance.to_dict(),
+                    hmac_key=hmac_key,
                 )
 
                 # Record derived_from edges idempotently under the REMEMBERED event,

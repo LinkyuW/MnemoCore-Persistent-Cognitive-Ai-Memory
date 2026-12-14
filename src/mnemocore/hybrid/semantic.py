@@ -22,8 +22,18 @@ from mnemocore.agent_memory import MemoryRecord, MemoryScope
 
 from .contracts import ExactScopeError
 from .eligibility import is_retrievable
+from .projection_store import ScopedProjectionStore
 
 EmbeddingCacheKey = tuple[str, str, str, str]
+_QuantizedEntry = tuple[EmbeddingCacheKey, tuple[float, ...], int, int, bool]
+
+
+def _has_stable_embedder_identity(embedder: SemanticEmbedder | None) -> bool:
+    """Return True when *embedder* exposes a stable, process-independent model name."""
+    if embedder is None:
+        return False
+    model_name = getattr(embedder, "model_name", None)
+    return isinstance(model_name, str) and bool(model_name.strip())
 
 
 def _embedder_identity(embedder: SemanticEmbedder | None) -> str:
@@ -66,6 +76,100 @@ def _validate_vector(
     return tuple(normalized)
 
 
+def l2_normalize_validated(
+    vector: Sequence[float],
+    *,
+    name: str = "vector",
+) -> tuple[tuple[float, ...], bool]:
+    """Overflow-safe float64 L2 normalization returning ``(unit_vec, is_zero_norm)``."""
+    validated = _validate_vector(vector, name=name)
+    max_abs = max(abs(x) for x in validated)
+    if max_abs == 0.0:
+        return (0.0,) * len(validated), True
+    scaled = [x / max_abs for x in validated]
+    norm_sq = sum(s * s for s in scaled)
+    if norm_sq == 0.0 or not math.isfinite(norm_sq):
+        return (0.0,) * len(validated), True
+    inv_norm = 1.0 / (max_abs * math.sqrt(norm_sq))
+    if not math.isfinite(inv_norm):
+        return (0.0,) * len(validated), True
+    unit = tuple(x * inv_norm for x in validated)
+    return unit, False
+
+
+def quantize_binary(vector: Sequence[float]) -> tuple[int, int, bool]:
+    """Pack sign bits (``1`` for ``x >= 0.0``) into ``(bitvec, dim, is_zero_norm)``."""
+    unit, is_zero_norm = l2_normalize_validated(vector)
+    dim = len(unit)
+    if is_zero_norm:
+        return 0, dim, True
+    bitvec = 0
+    for idx, val in enumerate(unit):
+        if val >= 0.0:
+            bitvec |= 1 << idx
+    return bitvec, dim, False
+
+
+def binary_hamming_similarity(
+    left_bits: int,
+    right_bits: int,
+    dim: int,
+    *,
+    left_zero: bool = False,
+    right_zero: bool = False,
+) -> float:
+    """Return normalized Hamming similarity in ``[0.0, 1.0]`` for binary quantized vectors."""
+    if isinstance(dim, bool) or not isinstance(dim, int):
+        raise TypeError("dim must be an integer")
+    if (
+        isinstance(left_bits, bool)
+        or not isinstance(left_bits, int)
+        or isinstance(right_bits, bool)
+        or not isinstance(right_bits, int)
+    ):
+        raise TypeError("left_bits and right_bits must be integers")
+    if dim <= 0:
+        if left_bits < 0 or right_bits < 0:
+            raise ValueError("left_bits and right_bits must be non-negative")
+        return 0.0
+    upper = 1 << dim
+    if not (0 <= left_bits < upper) or not (0 <= right_bits < upper):
+        raise ValueError(
+            f"left_bits and right_bits must be unsigned {dim}-bit integers"
+        )
+    if left_zero or right_zero:
+        return 0.0
+    distance = (left_bits ^ right_bits).bit_count()
+    return max(0.0, min(1.0, 1.0 - (distance / dim)))
+
+
+_SUMPROD = getattr(math, "sumprod", None)
+
+
+def dot_product_clamped(
+    left_unit: tuple[float, ...],
+    right_unit: tuple[float, ...],
+    *,
+    left_zero: bool = False,
+    right_zero: bool = False,
+) -> float:
+    """Fast clamped cosine for pre-normalized unit vectors (Python 3.10+ safe)."""
+    if len(left_unit) != len(right_unit):
+        raise ValueError(
+            f"vector dimension mismatch: left has {len(left_unit)}, "
+            f"right has {len(right_unit)}"
+        )
+    if left_zero or right_zero:
+        return 0.0
+    if _SUMPROD is not None:
+        raw = float(_SUMPROD(left_unit, right_unit))
+    else:
+        raw = float(sum(a * b for a, b in zip(left_unit, right_unit, strict=True)))
+    if not math.isfinite(raw):
+        return 0.0
+    return max(0.0, min(1.0, raw))
+
+
 @runtime_checkable
 class SemanticEmbedder(Protocol):
     """Protocol for pluggable dense text embedding providers."""
@@ -78,10 +182,24 @@ class SemanticEmbedder(Protocol):
 class CallableEmbedder:
     """Thin :class:`SemanticEmbedder` adapter wrapping a plain callable."""
 
-    def __init__(self, fn: Callable[[str], Sequence[float]]) -> None:
+    def __init__(
+        self,
+        fn: Callable[[str], Sequence[float]],
+        *,
+        model_name: str | None = None,
+    ) -> None:
         if not callable(fn):
             raise TypeError("fn must be callable")
+        if model_name is not None and (
+            not isinstance(model_name, str) or not model_name.strip()
+        ):
+            raise ValueError("model_name must be a non-empty string or None")
         self._fn = fn
+        self._model_name = model_name.strip() if model_name is not None else None
+
+    @property
+    def model_name(self) -> str | None:
+        return self._model_name
 
     def embed(self, text: str) -> tuple[float, ...]:
         """Embed *text* via the wrapped callable and validate the vector."""
@@ -171,6 +289,7 @@ class ScopedEmbeddingCache:
         scope: MemoryScope,
         *,
         max_entries: int = 50_000,
+        projection_store: ScopedProjectionStore | None = None,
     ) -> None:
         if not isinstance(scope, MemoryScope):
             raise TypeError("scope must be a MemoryScope")
@@ -180,13 +299,21 @@ class ScopedEmbeddingCache:
             or max_entries < 1
         ):
             raise ValueError("max_entries must be a positive integer")
+        if projection_store is not None:
+            if not isinstance(projection_store, ScopedProjectionStore):
+                raise TypeError("projection_store must be a ScopedProjectionStore")
+            if projection_store.scope != scope:
+                raise ExactScopeError(
+                    "projection_store scope does not match ScopedEmbeddingCache scope"
+                )
 
         self._scope = scope
         self._max_entries = max_entries
+        self._projection_store = projection_store
+        self._hydrated_embedders: set[str] = set()
+        self._mutation_epoch = 0
         self._lock = threading.RLock()
-        self._entries: OrderedDict[str, tuple[EmbeddingCacheKey, tuple[float, ...]]] = (
-            OrderedDict()
-        )
+        self._entries: OrderedDict[tuple[str, str], _QuantizedEntry] = OrderedDict()
         self._hits = 0
         self._misses = 0
         self._evictions = 0
@@ -225,48 +352,106 @@ class ScopedEmbeddingCache:
             _embedder_identity(embedder),
         )
 
+    def _hydrate_if_needed(self, embedder: SemanticEmbedder) -> None:
+        if self._projection_store is None or not _has_stable_embedder_identity(
+            embedder
+        ):
+            return
+        eid = _embedder_identity(embedder)
+        with self._lock:
+            if eid in self._hydrated_embedders:
+                return
+            loaded = self._projection_store.load_embeddings(eid)
+            for mid, entry in loaded.items():
+                entry_key = (mid, eid)
+                if (
+                    entry_key not in self._entries
+                    and len(self._entries) < self._max_entries
+                ):
+                    self._entries[entry_key] = entry
+            self._hydrated_embedders.add(eid)
+
+    def get_or_embed_quantized(
+        self,
+        record: MemoryRecord,
+        embedder: SemanticEmbedder,
+    ) -> tuple[tuple[float, ...], int, int, bool]:
+        """Return ``(unit_vec, binary_int, dim, is_zero_norm)``, computing only on miss."""
+        if not callable(getattr(embedder, "embed", None)):
+            raise TypeError("embedder must implement SemanticEmbedder")
+
+        self._hydrate_if_needed(embedder)
+        key = self.make_key(record, embedder)
+        entry_key = (record.id, key[3])
+        with self._lock:
+            existing = self._entries.get(entry_key)
+            if existing is not None and existing[0] == key:
+                self._entries.move_to_end(entry_key)
+                self._hits += 1
+                return existing[1], existing[2], existing[3], existing[4]
+            start_epoch = self._mutation_epoch
+
+        raw_vec = _validate_vector(embedder.embed(record.content), name="embedding")
+        unit_vec, is_zero = l2_normalize_validated(raw_vec, name="embedding")
+        dim = len(unit_vec)
+        if is_zero:
+            bin_int = 0
+        else:
+            bin_int = 0
+            for idx, val in enumerate(unit_vec):
+                if val >= 0.0:
+                    bin_int |= 1 << idx
+
+        with self._lock:
+            existing = self._entries.get(entry_key)
+            if existing is not None and existing[0] == key:
+                self._entries.move_to_end(entry_key)
+                self._hits += 1
+                return existing[1], existing[2], existing[3], existing[4]
+            self._misses += 1
+            if self._mutation_epoch == start_epoch:
+                self._entries[entry_key] = (key, unit_vec, bin_int, dim, is_zero)
+                self._entries.move_to_end(entry_key)
+
+                while len(self._entries) > self._max_entries:
+                    self._entries.popitem(last=False)
+                    self._evictions += 1
+
+                if (
+                    self._projection_store is not None
+                    and _has_stable_embedder_identity(embedder)
+                ):
+                    self._projection_store.upsert_embedding(
+                        key=key,
+                        unit_vec=unit_vec,
+                        binary_int=bin_int,
+                        dim=dim,
+                        is_zero_norm=is_zero,
+                    )
+
+        return unit_vec, bin_int, dim, is_zero
+
     def get_or_embed(
         self,
         record: MemoryRecord,
         embedder: SemanticEmbedder,
     ) -> tuple[float, ...]:
-        """Return the cached embedding for *record*, computing only on a miss."""
-        if not callable(getattr(embedder, "embed", None)):
-            raise TypeError("embedder must implement SemanticEmbedder")
-
-        key = self.make_key(record, embedder)
-        with self._lock:
-            existing = self._entries.get(record.id)
-            if existing is not None and existing[0] == key:
-                self._entries.move_to_end(record.id)
-                self._hits += 1
-                return existing[1]
-
-        vector = _validate_vector(embedder.embed(record.content), name="embedding")
-
-        with self._lock:
-            existing = self._entries.get(record.id)
-            if existing is not None and existing[0] == key:
-                self._entries.move_to_end(record.id)
-                self._hits += 1
-                return existing[1]
-            self._misses += 1
-            self._entries[record.id] = (key, vector)
-            self._entries.move_to_end(record.id)
-
-            while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
-                self._evictions += 1
-
-            return vector
+        """Return the cached unit-norm embedding for *record*, computing only on a miss."""
+        unit_vec, _bin, _dim, _zero = self.get_or_embed_quantized(record, embedder)
+        return unit_vec
 
     def invalidate(self, memory_id: str) -> bool:
-        """Remove *memory_id* from the cache if present."""
+        """Remove *memory_id* from the cache (and persistent sidecar) if present."""
         if not isinstance(memory_id, str) or not memory_id:
             raise ValueError("memory_id must be a non-empty string")
         with self._lock:
-            removed = self._entries.pop(memory_id, None)
-            return removed is not None
+            self._mutation_epoch += 1
+            matching_keys = [ek for ek in self._entries if ek[0] == memory_id]
+            for ek in matching_keys:
+                del self._entries[ek]
+            if self._projection_store is not None:
+                self._projection_store.delete_embedding(memory_id)
+            return bool(matching_keys)
 
     def sync_with(self, active_records: Iterable[MemoryRecord]) -> int:
         """Evict cached IDs not retrievable in *active_records* (e.g. after forget/quarantine)."""
@@ -277,14 +462,18 @@ class ScopedEmbeddingCache:
                 active_ids.add(record.id)
 
         with self._lock:
-            stale_ids = [mid for mid in self._entries if mid not in active_ids]
-            for mid in stale_ids:
-                del self._entries[mid]
-            return len(stale_ids)
+            self._mutation_epoch += 1
+            stale_keys = [ek for ek in self._entries if ek[0] not in active_ids]
+            for ek in stale_keys:
+                del self._entries[ek]
+            if self._projection_store is not None:
+                self._projection_store.sync_embeddings(active_ids)
+            return len({ek[0] for ek in stale_keys})
 
     def clear(self, *, reset_stats: bool = False) -> None:
         """Clear all cached embeddings (and optionally reset counters)."""
         with self._lock:
+            self._mutation_epoch += 1
             self._entries.clear()
             if reset_stats:
                 self._hits = 0
@@ -318,7 +507,7 @@ class FastEmbedAdapter:
         if not isinstance(model_name, str) or not model_name.strip():
             raise ValueError("model_name must be a non-empty string")
         try:
-            from fastembed import TextEmbedding
+            from fastembed import TextEmbedding  # type: ignore[import-not-found]
         except ImportError as exc:
             raise ImportError(
                 "FastEmbedAdapter requires optional dependency 'fastembed'. "
@@ -352,5 +541,9 @@ __all__ = [
     "FastEmbedAdapter",
     "ScopedEmbeddingCache",
     "SemanticEmbedder",
+    "binary_hamming_similarity",
     "cosine_similarity",
+    "dot_product_clamped",
+    "l2_normalize_validated",
+    "quantize_binary",
 ]

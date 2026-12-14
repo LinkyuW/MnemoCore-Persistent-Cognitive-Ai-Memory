@@ -48,8 +48,8 @@ durability, full recovery validation, or general production certification.
 4. Keep legacy HAIM persistence isolated while migrating; do not mix it with
    the v3 AgentMemory data path.
 
-See [the v3 guide](docs/V3_HYBRID_RUNTIME.md) and the
-[AgentMemory quickstart](docs/AGENT_MEMORY_QUICKSTART.md).
+See [the v3 guide](../V3_HYBRID_RUNTIME.md) and the
+[AgentMemory quickstart](../AGENT_MEMORY_QUICKSTART.md).
 
 ## Security and verification
 

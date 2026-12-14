@@ -35,6 +35,13 @@ from .checks import (
     verdict_from_tests,
 )
 from .client import AgentMemory, MemorySession, SyncAgentMemory, SyncMemorySession
+from .conflicts import (
+    STATEFUL_CONTRADICTION_KINDS,
+    ContradictionCandidate,
+    ContradictionConfig,
+    detect_contradictions,
+    find_contradictions,
+)
 from .erasure import ErasureReceipt
 from .errors import (
     AgentMemoryError,
@@ -48,8 +55,10 @@ from .errors import (
 from .hashchain import (
     GENESIS,
     ChainVerificationResult,
+    CommitmentVerificationResult,
     JournalEntry,
     verify_chain,
+    verify_commitments,
 )
 from .manifest import (
     MANIFEST_FORMAT,
@@ -123,9 +132,12 @@ __all__ = [
     "ChainVerificationResult",
     "CheckVerdict",
     "ClosedStoreError",
+    "CommitmentVerificationResult",
     "ContextItem",
     "ContextPack",
     "ContextualUtilityScore",
+    "ContradictionCandidate",
+    "ContradictionConfig",
     "DEFAULT_MAX_PINNED_BYTES",
     "DEFAULT_MAX_PINNED_LINES",
     "DownstreamBlastRadius",
@@ -161,6 +173,7 @@ __all__ = [
     "ReviewItem",
     "ReviewPolicy",
     "ReviewSubmissionResult",
+    "STATEFUL_CONTRADICTION_KINDS",
     "ScopeError",
     "SourceTrust",
     "StorageError",
@@ -180,9 +193,11 @@ __all__ = [
     "compute_blast_radius",
     "delete_block",
     "derive_provenance",
+    "detect_contradictions",
     "export_bundle",
     "extract_provenance",
     "extract_trust",
+    "find_contradictions",
     "get_block",
     "import_bundle",
     "list_blocks",
@@ -195,6 +210,7 @@ __all__ = [
     "verdict_from_tests",
     "verify_bundle",
     "verify_chain",
+    "verify_commitments",
     "verify_manifest",
 ]
 

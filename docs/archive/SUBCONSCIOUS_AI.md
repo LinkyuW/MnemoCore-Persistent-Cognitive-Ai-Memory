@@ -1,5 +1,12 @@
 # Subconscious AI Worker — Comprehensive Setup & Reference Guide
 
+> **Superseded (2026-12-14):** `enhanced_dreaming` is replaced by the bounded,
+> provenance-first dreamer in
+> [`docs/superpowers/specs/2026-12-14-bounded-dreamer.md`](../superpowers/specs/2026-12-14-bounded-dreamer.md)
+> (`hybrid/dream.py`): a cheap model only *proposes* consolidations, the
+> deterministic counterfactual gate decides, and every run is budget-capped and
+> auditable. This document is kept for historical context.
+
 > **MnemoCore v2.0.0+ · Phase 4.4**
 >
 > The Subconscious AI Worker (`SubconsciousAIWorker`) is an optional background service that connects

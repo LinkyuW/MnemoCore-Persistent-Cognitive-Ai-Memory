@@ -25,6 +25,7 @@ from typing import Literal
 
 from mnemocore.agent_memory import MemoryKind, MemoryRecord, MemoryStatus
 
+from .contracts import MAX_QUERY_LENGTH
 from .graph_builder import extract_entities
 from .query_parser import ParsedTemporalQuery, parse_temporal_query
 
@@ -40,7 +41,7 @@ _RELATIONAL_CUE_RE = re.compile(
 _TECH_IDENT_RE = re.compile(
     r"(?:`[^`\r\n]{2,120}`|"
     r"\b(?:CVE-\d{4}-\d{4,7}|(?:PR|GH|ISSUE|RFC|ADR|INC|BUG|TICKET|JIRA|[A-Z]{2,8})(?:-|#[ ]?)\d+)\b|"
-    r"\b[^\W\d_][\w]*(?:_[^\W_]+)+\b|"
+    r"\b[^\W\d_][^\W_]*(?:_+[^\W_]+)+\b|"
     r"\b[^\W\d_][\w]*(?:-[^\W_]+)+\b|"
     r"(?<![A-Za-z0-9_.:/-])(?:\.{1,2}/)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}\b)",
     re.UNICODE,
@@ -100,6 +101,8 @@ def plan_retrieval(
     """Analyze *query* and choose an optimal, deterministic retrieval plan."""
     if not isinstance(query, str) or not query.strip():
         raise ValueError("query must not be blank")
+    if len(query) > MAX_QUERY_LENGTH:
+        raise ValueError(f"query must be at most {MAX_QUERY_LENGTH} characters")
 
     if enable_temporal:
         temporal = parse_temporal_query(query, reference_time=reference_time)
@@ -120,6 +123,8 @@ def plan_retrieval(
         else query.strip()
     )
 
+    # Extract entities from the temporally-cleaned query so stripped calendar
+    # tokens (e.g. month names) do not falsely trigger multi-hop PPR.
     entities = extract_entities(effective_query)
 
     has_temporal = enable_temporal and _has_temporal_constraint(temporal)

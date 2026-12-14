@@ -10,6 +10,8 @@ from typing import Mapping
 from mnemocore.agent_memory import MemoryRecord, MemoryScope
 
 SCORING_VERSION = "hybrid-lexical-binary-hdv-v2"
+# Matches the SQLite recall bound; keeps per-query regex/tokenisation cost bounded.
+MAX_QUERY_LENGTH = 100_000
 
 
 class ExactScopeError(ValueError):
@@ -58,6 +60,8 @@ class RetrievalRequest:
             raise TypeError("scope must be a MemoryScope")
         if not isinstance(self.query, str) or not self.query.strip():
             raise ValueError("query must not be blank")
+        if len(self.query) > MAX_QUERY_LENGTH:
+            raise ValueError(f"query must be at most {MAX_QUERY_LENGTH} characters")
         if (
             not isinstance(self.limit, int)
             or isinstance(self.limit, bool)

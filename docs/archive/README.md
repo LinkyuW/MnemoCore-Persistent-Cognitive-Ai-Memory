@@ -15,6 +15,7 @@ They are retained strictly for historical reference and are **superseded by Mnem
 - [RECONSTRUCTIVE_MEMORY.md](RECONSTRUCTIVE_MEMORY.md) — Legacy reconstructive recall design notes
 - [SELF_IMPROVEMENT_DEEP_DIVE.md](SELF_IMPROVEMENT_DEEP_DIVE.md) — Legacy self-improvement worker notes (superseded by counterfactual `UtilityLedger` + `run_sleep_cycle()`)
 - [SUBCONSCIOUS_AI.md](SUBCONSCIOUS_AI.md) — Legacy background dream daemon notes
+- [RELEASE_NOTES_3.0.0.md](RELEASE_NOTES_3.0.0.md) — v3.0.0 release notes (superseded by `CHANGELOG.md`)
 
 ## Current v6.0.0 Documentation
 
