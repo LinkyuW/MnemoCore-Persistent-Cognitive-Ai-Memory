@@ -1,119 +1,61 @@
 # MnemoCore Glossary
 
-> A reference of terms, abbreviations, and concepts used throughout MnemoCore.
+> Concise reference of core terms, data structures, and invariants in **MnemoCore v6.0.0**.
 
 ---
 
-## Core Concepts
+## Scope, Persistence & Bitemporal Model
 
 | Term | Definition |
-|------|-----------|
-| **HAIM** | Holographic Associative Inference Memory — the core engine architecture combining HDV encoding with tiered storage and cognitive processing. |
-| **HDV** | Hyperdimensional Vector — a high-dimensional binary vector (default 16,384 bits) used to represent memories. Based on Vector Symbolic Architecture (VSA). |
-| **VSA** | Vector Symbolic Architecture — a computational framework using high-dimensional vectors for symbolic reasoning. Operations include bundling (OR/majority), binding (XOR), and permutation. |
-| **Memory Node** | The fundamental unit of storage. Contains content text, its HDV encoding, metadata, LTP strength, tier placement, and cognitive annotations. |
-| **Tier** | One of three storage levels: HOT (in-memory, fast), WARM (Redis/mmap, medium), COLD (Qdrant/disk, large). |
-
-## Memory Strength & Decay
-
-| Term | Definition |
-|------|-----------|
-| **LTP** | Long-Term Potentiation — a strength score (0.0–1.0) representing how well-established a memory is. Inspired by neuroscience. Higher LTP means the memory is more resistant to decay and eviction. |
-| **EIG** | Expected Information Gain — an epistemic value measuring how much new information a memory provides. Used for prioritization. |
-| **SM-2** | SuperMemo 2 Algorithm — a spaced repetition algorithm that schedules memory reviews based on recall quality. Tracks easiness factor, interval, and repetition count. |
-| **Forgetting Curve** | The exponential decay of memory retention over time, modeled by Ebbinghaus's curve. MnemoCore uses this with SM-2 to schedule reviews. |
-| **Permanence Threshold** | LTP value (default 0.95) above which a memory is considered "permanent" and exempt from decay. |
-| **Hysteresis** | A buffer zone around tier boundaries that prevents rapid oscillation (thrashing) between tiers during promotion/demotion. |
-
-## Cognitive Architecture
-
-| Term | Definition |
-|------|-----------|
-| **Working Memory (WM)** | Short-term active memory buffer for each agent. Limited capacity (default 20 items), items have TTL. Inspired by Miller's 7±2 model. |
-| **Episodic Memory** | Temporal chains of events tied to specific episodes/tasks. Each episode has a goal, timeline, and linked memories. |
-| **Semantic Memory** | General knowledge stored as concepts. Consolidated from repeated episodic experiences via CLS. |
-| **Procedural Memory** | Skills and procedures — "how to" knowledge. Tracked with success/failure rates for refinement. |
-| **Meta Memory** | Self-awareness about the memory system's own performance. Detects anomalies and generates improvement proposals. |
-
-## Processing & Consolidation
-
-| Term | Definition |
-|------|-----------|
-| **Dream Pipeline** | A multi-stage offline consolidation process inspired by sleep-based memory consolidation. Clusters memories, extracts patterns, resolves contradictions, and promotes important memories. |
-| **Pulse Loop** | The cognitive heartbeat — a periodic tick cycle (default 30s) that runs 11 maintenance phases including WM cleanup, episodic chaining, gap detection, and strategy refinement. |
-| **Consolidation** | The process of merging, compressing, or promoting memories across tiers based on LTP, access patterns, and similarity. |
-| **CLS** | Complementary Learning Systems — a theory where rapid episodic learning is slowly consolidated into semantic knowledge, inspired by hippocampal-neocortical interactions. |
-| **Contradiction Resolution** | Detection and resolution of conflicting memories. Can be automatic (via LLM) or manual (via API). |
-| **Gap Detection** | Identification of missing knowledge — queries that return low-confidence results, indicating areas where the system lacks information. |
-
-## Encoding & Search
-
-| Term | Definition |
-|------|-----------|
-| **Binary HDV** | The default encoding mode: 16,384-bit binary vectors. Operations use XOR (binding), majority vote (bundling), and cyclic shift (permutation). |
-| **Hamming Distance** | The number of differing bits between two binary vectors. Used as the similarity metric for HDV search. |
-| **HNSW** | Hierarchical Navigable Small World — an approximate nearest neighbor (ANN) algorithm used for fast vector search. |
-| **Hybrid Search** | Combines dense (vector) and sparse (BM25) retrieval, fused via Reciprocal Rank Fusion (RRF). |
-| **RRF** | Reciprocal Rank Fusion — a method for combining ranked lists from different retrieval systems. Parameter `k` (default 60) controls the contribution curve. |
-| **Query Expansion** | Automatic enrichment of queries with related terms to improve recall. |
-
-## Subconscious & AI
-
-| Term | Definition |
-|------|-----------|
-| **Subconscious AI** | An LLM-powered background worker that analyzes memories, generates insights, and performs dream synthesis. Runs autonomously at configurable intervals. |
-| **RLM** | Recursive Language Model — a query strategy that decomposes complex questions into sub-queries, retrieves relevant memories for each, and synthesizes a unified answer. |
-| **Ripple Context** | Context expansion that follows synaptic connections from initial results to find related memories, similar to how neural activation spreads. |
-| **Synapse** | A weighted connection between two memories, forming an association graph. Synapses are created automatically when similar memories are stored, and strengthen with co-activation. |
-| **Attention Masking** | XOR-based masking that emphasizes certain dimensions during query time, improving retrieval relevance. |
-
-## Multi-Agent & Exchange
-
-| Term | Definition |
-|------|-----------|
-| **SAMEP** | Secure Agent Memory Exchange Protocol — enables multiple agents to share memories with HMAC-signed transfers. |
-| **Agent Profile** | Per-agent configuration including learning preferences, decay rates, and SM-2 parameters. |
-| **Strategy Bank** | A repository of learned strategies that agents can discover, evaluate, and apply. Uses a 5-phase strategy lifecycle. |
-| **Knowledge Graph** | A semantic graph with spreading activation for discovering relationships between concepts and memories. |
-
-## Infrastructure
-
-| Term | Definition |
-|------|-----------|
-| **Qdrant** | An open-source vector database used for WARM and COLD tier vector search. |
-| **Redis** | In-memory data store used for WARM tier caching, pub/sub streams, and inter-component communication. |
-| **MCP** | Model Context Protocol — a standardized protocol for AI agent tool integration. MnemoCore exposes memory operations as MCP tools. |
-| **Circuit Breaker** | A fault-tolerance pattern (via `pybreaker`) that temporarily stops requests to failing backends to prevent cascade failures. |
-
-## Observability
-
-| Term | Definition |
-|------|-----------|
-| **Prometheus** | Metrics collection system. MnemoCore exposes counters, histograms, and gauges at `/metrics`. |
-| **Grafana** | Dashboard visualization. A pre-built dashboard is included in `grafana-dashboard.json`. |
-| **Audit Trail** | A JSONL log of all subconscious AI decisions, stored at `data/subconscious_audit.jsonl`. |
-| **Dream Report** | A JSON/Markdown report generated after each dream cycle, documenting what was consolidated, patterns found, and contradictions resolved. |
-
-## Cognitive Enhancements
-
-| Term | Definition |
-|------|-----------|
-| **Reconstructive Recall** | HDV-based memory reconstruction that synthesizes answers from partial matches and memory fragments. |
-| **Context Optimizer** | Token-aware context prioritization that selects the most relevant memories to fit within LLM token limits. |
-| **EFT** | Episodic Future Thinking — the ability to simulate future scenarios based on past episodic memories. Used for planning and prediction. |
-| **Association Network** | A graph-based system tracking relationships between memories with typed edges and strength decay. |
-| **Emotional Tag** | Valence-arousal-salience annotation on memories. Emotional memories decay slower and are prioritized during recall. |
-| **Anticipatory Memory** | Predictions about future events, tracked with confidence scores and verification deadlines. |
-
-## Safety & Security
-
-| Term | Definition |
-|------|-----------|
-| **Dry Run** | A safety mode where the subconscious AI and self-improvement loops analyze but do not mutate memory state. Default: `true`. |
-| **Safety Mode** | Self-improvement guard levels: `strict` (all 5 validation gates), `moderate` (3 gates), `permissive` (1 gate). |
-| **Validation Gates** | Five checks that self-improvement proposals must pass: schema, consistency, performance, rollback, and human review. |
-| **Beta Mode** | Safety nets for beta features: extra logging, conservative defaults, and dry-run enforcement. |
+| --- | --- |
+| **`MemoryScope`** | Frozen exact-isolation key `(tenant_id, user_id, agent_id, project_id, session_id)` compiled into a canonical `scope_key`. Enforced fail-closed across SQLite queries, triggers, FTS5/HDV caches, audit journals, blocks, and bundles. |
+| **Bitemporal Truth (`[valid_from, valid_to)` & `known_at`)** | Two independent time axes on every record and relation: **valid time** (`[valid_from, valid_to)` half-open interval when a fact holds in the world) and **knowledge time** (`known_at` / `created_at` when the store learned it). Supports point-in-time replay and non-destructive `supersede()`. |
+| **Supersession (`supersede()`)** | Non-destructive fact update that closes the prior record's `valid_to` at `effective_at`, marks it `superseded`, records `superseded_at` / `previous_valid_to` for retroactive time-travel replay, and links the new active record in `memory_events` and `memory_relations`. |
+| **Immutable Event Ledger (`memory_events`)** | Append-only SQLite event table protected by `BEFORE UPDATE` and `BEFORE DELETE` abort triggers. Deterministic projections can be repaired from this ledger via `rebuild()`. |
+| **Core Memory Block (`MemoryBlock`)** | Always-in-context named text block (`memory_blocks`) scoped to `(scope_key, label)` with `description`, `char_limit`, `read_only` immutable directive support, optimistic CAS `version` (`expected_version`), and optional single-writer `owner_agent_id`. |
 
 ---
 
-*See [ARCHITECTURE.md](ARCHITECTURE.md) for system design. See [CONFIGURATION.md](CONFIGURATION.md) for all settings.*
+## Hybrid Retrieval, Packing & Graph Inference
+
+| Term | Definition |
+| --- | --- |
+| **`BinaryHDV`** | Pure-stdlib deterministic 256-bit binary hypervector encoder hashing tokens and character trigrams via SHA-256 majority voting. Similarity is normalized Hamming similarity (`1 - (a ^ b).bit_count() / 256`). |
+| **`ScopedHDVCache`** | Bounded per-scope LRU cache of precomputed `BinaryHDV` vectors keyed by `(record.id, record.updated_at, content_sha256, encoder_version)`. Used by both `HybridRetriever` and `HybridMemoryRuntime` with strict `ExactScopeError` isolation. |
+| **`ScopedFTSIndex`** | Rebuildable per-scope SQLite FTS5 BM25 lexical index with an automatic pure-Python Okapi BM25 fallback when SQLite is built without `fts5`. |
+| **Abstention Gate (`AbstentionConfig`)** | Channel-specific score-shape abstention that separates raw evidence sufficiency from utility reranking so weak or unanswerable queries abstain cleanly and weak candidates can never outrank valid ones. |
+| **Conformal Risk Control** | Finite-sample distribution-free abstention threshold calibration (`calibrate_conformal_threshold()`, `apply_conformal_gate()`) with small-sample `abstain_all` safety. |
+| **Submodular `pack_context()`** | Order-invariant monotone submodular coverage packer with `compute_idf_term_weights()` and `evaluate_packed_utility()` that packs diverse, non-redundant hits into a strict token budget. |
+| **Prompt-Cache-Stable Context Compiler (`CacheStableContextCompiler`)** | Deterministic context builder (`compile_cache_stable_context()`) that places pinned blocks (bounded by `max_pinned_bytes` / `max_pinned_lines`) and canonical active memories into an append-only prefix before a cache breakpoint, keeping dynamic per-turn retrieval hits in the tail to maximize LLM prompt-cache hit rates. |
+| **Bitemporal PPR (`bitemporal_ppr()`)** | Scope-locked, time-bounded Personalized PageRank over memory relation graphs excluding invalidation edges (`supersedes`, `contradicts`) and reconstructing minimum-hop provenance paths. |
+| **Zero-LLM Graph Builder (`graph_builder`)** | Pure-stdlib entity extractor (`extract_entities()`, Unicode-aware) and associative edge builder (`infer_associative_edges()`) emitting IDF-weighted `co_entity`, chronological session `follows`, and BinaryHDV `similar_to` edges bounded by `max_edges_per_node` and `max_entity_df_ratio`. |
+| **Kind-Aware Decay (`DecayConfig.kind_aware()`)** | Opt-in soft recency and access-aware score multiplier floored at `0.3` with per-`MemoryKind` half-lives (e.g., shorter half-lives for `observation` / `episode`, non-decaying `preference` / `decision` / `procedure`). |
+
+---
+
+## Trust, Provenance, Quarantine & Security
+
+| Term | Definition |
+| --- | --- |
+| **`SourceTrust`** | Ordered provenance trust tier attached to memories (`system_verified`, `user_direct`, `agent_internal`, `external_untrusted`) governing taint tracking and blast-radius auditing. |
+| **Monotonic Taint Propagation** | Invariant enforced by `remember_derived()`: a derived memory's effective trust can never exceed the minimum `SourceTrust` of its source memories, preventing untrusted external content from being laundered into high-trust facts. |
+| **Quarantine (`quarantine()` / `restore()`)** | Reversible containment status (`MemoryStatus.QUARANTINED`) that immediately excludes a suspect record from default recall, `HybridMemoryRuntime`, bundle export, and assisted review without erasing its audit history. |
+| **`DownstreamBlastRadius` (`trace_downstream()`)** | Structured lineage report listing every memory transitively derived from a suspect root memory ID so operators can inspect and quarantine affected downstream summaries. |
+| **`AdmissionFilter`** | Opt-in pre-write content guard screening secrets/API keys (including ReDoS-safe URI credential and whitespace-split token checks), high-entropy tokens, stack traces, bulk dumps, and BinaryHDV near-duplicates. |
+| **Salted Hashchain & HMAC Audit Journal (`audit_journal`)** | Per-scope append-only SHA-256 (or optional HMAC-SHA256) hash chain recording content-free lifecycle events and 256-bit salted content commitments (`memory_commitments`). Supports `verify_chain(expected_head_hash=...)` anti-truncation verification and self-hashing `StoreManifest` (`manifest()`). |
+| **Cryptographic Erasure (`erase()`)** | Scope-locked physical deletion under a cross-process sidecar lock that removes target memories, destroys their 256-bit salts and utility rows, compacts FTS5 (`rebuild` + `optimize`) and SQLite (`VACUUM`), atomically swaps the `0o600` file, and logs a content-free `erased` journal entry so `verify_chain()` remains valid. |
+| **Portable Bundle (`mnemocore.portable/1`)** | Canonical JSON export/import format (`export_bundle()`, `verify_bundle()`, `import_bundle()`) with `body_sha256` integrity, optional `hmac_sha256` authenticity, atomic `AdmissionFilter` secret scanning, exact scope enforcement (`allow_rescope=False`), and `trust_ledger=False` defaults. |
+
+---
+
+## Counterfactual Merit & Assisted Review
+
+| Term | Definition |
+| --- | --- |
+| **Counterfactual Utility (`UtilityLedger`)** | Per-scope ledger tracking Beta posteriors across global, situation, and per-`(model, agent)` contexts. Separates verified counterfactual channels from `online` observations (which carry `0.0` ranking/retirement weight). |
+| **Sleep with Ground Truth (`run_sleep_cycle()`)** | Offline deterministic verifier replay engine running leave-one-out, add-one, and promotion probes across tasks. Retires memories only after `>= 2` distinct harmful tasks (posterior `<= 0.3`) and hides model-specific harmful notes per model (`hidden_for()`) without globally retiring notes that help another model. |
+| **Assisted Memory Review (`--memory-review assisted`)** | Opt-in, read-only, proposals-only MCP mode exposing only `memory_maintenance_status`, `memory_review_next`, and `memory_review_submit`. Requires an explicit out-of-band approval allowlist (`--review-approved-ids` / `--review-approved-file`), wraps untrusted text in NFKC/zero-width-hardened delimiters, verifies live revisions, and enforces strict token/batch/session budgets. |
+
+---
+
+*See [ARCHITECTURE.md](ARCHITECTURE.md) for system design, [API.md](API.md) for public interfaces, and [CONFIGURATION.md](CONFIGURATION.md) for all typed configuration dataclasses.*

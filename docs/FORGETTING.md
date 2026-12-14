@@ -1,413 +1,101 @@
-# MnemoCore Forgetting & Spaced Repetition System
+# Memory Lifecycle, Decay, Quarantine & Cryptographic Erasure — v6.0.0
 
-> **Version**: 5.1.0 &nbsp;|&nbsp; **Source**: `src/mnemocore/core/forgetting/`
-
-MnemoCore includes a biologically-inspired forgetting system based on Ebbinghaus's forgetting curve and the SM-2 (SuperMemo 2) spaced repetition algorithm. This system manages memory retention, schedules reviews, and supports per-agent learning profiles.
+MnemoCore v6.0.0 replaces legacy spaced repetition with **four explicit, auditable lifecycle and forgetting levers** designed for agent safety, counterfactual quality, and provable GDPR deletion.
 
 ---
 
-## Table of Contents
+## 1. Pre-Write Admission Control (`AdmissionFilter`)
 
-- [Overview](#overview)
-- [SM-2 Algorithm](#sm-2-algorithm)
-- [Learning Profiles](#learning-profiles)
-- [Forgetting Curve Manager](#forgetting-curve-manager)
-- [Review Scheduling](#review-scheduling)
-- [Emotional Memory Integration](#emotional-memory-integration)
-- [Analytics Dashboard](#analytics-dashboard)
-- [Configuration](#configuration)
-- [Usage Examples](#usage-examples)
+Before untrusted or noisy text reaches SQLite, `AdmissionFilter` (or `mnemocore-mcp --admission strict|content`) filters out low-value and hazardous inputs:
+
+- **Secrets & credentials**: Rejects provider API keys, private key headers, bounded-regex URI credentials (ReDoS-safe on multi-hundred-KB payloads), high-entropy tokens, and whitespace-split provider tokens.
+- **Stack traces & raw code dumps**: Rejects uncurated multi-frame tracebacks and high-symbol-ratio code pastes.
+- **Chitchat & length bounds**: Rejects conversational filler and out-of-range inputs (`AdmissionConfig(min_length=8, max_length=8000)`).
+- **Near-duplicate gating**: Compares normalized tokens against up to `dedup_candidate_limit = 200` recent records (`dedup_threshold = 0.88`).
 
 ---
 
-## Overview
+## 2. Kind-Aware Ebbinghaus Decay (`DecayConfig.kind_aware()`)
 
-The forgetting system models how memories naturally decay and provides mechanisms to strengthen them:
-
-```
-New Memory (LTP = 0.5)
-    │
-    ▼
-Forgetting Curve (exponential decay)
-    │
-    ├── Retention < threshold? ──> Schedule Review
-    │                                    │
-    │                              Review Quality (0–5)
-    │                                    │
-    │                              SM-2 Update
-    │                                    │
-    │                              New Interval + EF
-    │
-    ├── Emotional Memory? ──> Slower Decay (50% reduction)
-    │
-    ├── Retention < min_eig? ──> Candidate for Eviction
-    │
-    └── Retention > permanence? ──> Permanent (no decay)
-```
-
----
-
-## SM-2 Algorithm
-
-The SuperMemo 2 algorithm schedules reviews based on recall quality. Each memory maintains an SM-2 state:
-
-### SM-2 State
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `memory_id` | `str` | — | Memory identifier |
-| `repetitions` | `int` | `0` | Number of successful reviews |
-| `interval` | `float` | `0.0` | Current review interval (days) |
-| `easiness_factor` | `float` | `2.5` | Ease of recall (min 1.3) |
-| `last_review_quality` | `int` | `0` | Last review grade (0–5) |
-| `last_review_date` | `datetime?` | `None` | When last reviewed |
-| `next_review_date` | `datetime?` | `None` | When next review is due |
-
-### Review Quality Scale
-
-| Grade | Name | Description |
-|-------|------|-------------|
-| **0** | Complete Blackout | No memory of the item |
-| **1** | Incorrect, but Recognized | Wrong answer, but recognized the content |
-| **2** | Incorrect, Easy Recall | Wrong answer, but it felt familiar |
-| **3** | Correct, Difficult | Correct answer with significant effort |
-| **4** | Correct, Hesitation | Correct answer with some hesitation |
-| **5** | Perfect Recall | Instant, confident recall |
-
-### Interval Calculation
-
-After each review, the next interval is calculated as:
-
-$$I(n) = \begin{cases} 1 & \text{if } n = 1 \\ 6 & \text{if } n = 2 \\ I(n-1) \times EF & \text{if } n > 2 \end{cases}$$
-
-Where $EF$ (Easiness Factor) is adjusted after each review:
-
-$$EF' = EF + (0.1 - (5 - q) \times (0.08 + (5 - q) \times 0.02))$$
-
-$EF$ is clamped to a minimum of 1.3. If quality $q < 3$, repetitions reset to 0.
-
-### Constants
-
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `SM2_MIN_EASINESS` | `1.3` | Minimum easiness factor |
-| `SM2_DEFAULT_EASINESS` | `2.5` | Default easiness factor |
-| `SM2_QUALITY_MIN` | `0` | Minimum review quality |
-| `SM2_QUALITY_MAX` | `5` | Maximum review quality |
-
----
-
-## Learning Profiles
-
-Each agent can have a personalized learning profile that modifies decay rates, SM-2 parameters, and review frequency.
-
-### Profile Fields
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `agent_id` | `str` | — | Agent identifier |
-| `base_decay` | `float` | `1.0` | Base decay rate multiplier |
-| `easiness_factor` | `float` | `2.5` | Agent-specific EF |
-| `review_frequency_multiplier` | `float` | `1.0` | Review frequency modifier |
-| `emotional_sensitivity` | `float` | `0.7` | How much emotions affect retention |
-| `learning_style` | `str` | `"balanced"` | Learning style preset |
-| `sm2_min_easiness` | `float` | `1.3` | Agent-specific min EF |
-| `sm2_interval_modifier` | `float` | `1.0` | Interval scaling factor |
-
-### Learning Styles
-
-| Style | Description | Decay | Review Freq |
-|-------|-------------|-------|-------------|
-| `"fast"` | Rapid learner, shorter reviews | 0.8× | 1.2× |
-| `"slow"` | Gradual learner, more repetition | 1.2× | 0.8× |
-| `"visual"` | Visual learner (balanced) | 1.0× | 1.0× |
-| `"analytical"` | Methodical, thorough reviews | 0.9× | 1.1× |
-| `"balanced"` | Default balanced approach | 1.0× | 1.0× |
-
-### Creating Profiles
+Instead of decaying all memories uniformly, `DecayConfig.kind_aware()` modulates recency retention by `MemoryKind`:
 
 ```python
-from mnemocore.core.forgetting.profile import LearningProfile
+from mnemocore.hybrid.retrieval import DecayConfig
 
-# Using factory method
-profile = LearningProfile.for_agent("agent-01", learning_style="fast")
-
-# Custom profile
-profile = LearningProfile(
-    agent_id="agent-02",
-    base_decay=0.9,
-    emotional_sensitivity=0.8,
-    learning_style="analytical"
+decay = DecayConfig.kind_aware(
+    enabled=True,
+    min_factor=0.3,
+    access_boost_per_hit=0.05,
 )
 ```
 
----
+| `MemoryKind` | Default Half-Life | Intended Role |
+| --- | ---: | --- |
+| `observation` | `14.0` days | Short-lived runtime observations |
+| `episode` | `21.0` days | Session-level task episodes |
+| `summary` | `45.0` days | Consolidated summaries |
+| `fact` | `90.0` days | Verified repository/environment facts |
+| `decision` | `90.0` days | Architectural or workflow decisions |
+| `procedure` | `180.0` days | Durable playbooks and runbooks |
+| `preference` | `None` (no decay) | Stable user preferences (`1.0` factor at any age) |
 
-## Forgetting Curve Manager
-
-The `ForgettingCurveManager` orchestrates all forgetting, review scheduling, and SM-2 operations.
-
-### Initialization
-
-```python
-from mnemocore.core.forgetting.manager import ForgettingCurveManager
-
-manager = ForgettingCurveManager(
-    engine=haim_engine,
-    target_retention=0.70,           # Target 70% retention
-    min_eig_to_consolidate=0.3,      # Min EIG for consolidation
-    persistence_path="./data/forgetting_state.json"
-)
-```
-
-### Key Operations
-
-```python
-# Get or create a learning profile for an agent
-profile = manager.get_or_create_profile("agent-01", learning_style="balanced")
-
-# Update SM-2 state after a review
-sm2_state = manager.update_sm2_state(
-    memory_id="mem_123",
-    quality=4,           # Correct with hesitation
-    agent_id="agent-01"
-)
-
-# Calculate current retention for a memory
-retention = manager.calculate_sm2_retention("mem_123")
-
-# Get the number of days until next review
-days = manager.next_review_days(memory_node, profile)
-
-# Schedule reviews for a batch of memories
-entries = manager.schedule_reviews(memory_nodes, agent_id="agent-01")
-
-# Get due reviews
-due = manager.get_due_reviews(agent_id="agent-01", limit=50)
-
-# Run a full forgetting cycle
-stats = await manager.run_once(agent_id="agent-01")
-
-# Record a review result
-sm2_state = await manager.record_review_result(
-    memory_id="mem_123",
-    quality=5,  # Perfect recall
-    agent_id="agent-01"
-)
-```
+> **Important**: `AbstentionConfig` runs **before** decay and counterfactual utility adjustments, so aged or high-utility memories cannot surface on irrelevant queries.
 
 ---
 
-## Review Scheduling
+## 3. Bitemporal Invalidation (`supersede`) & OWASP ASI06 Quarantine
 
-Reviews are represented as `ReviewEntry` objects:
+### Bitemporal Supersession (`supersede()`)
 
-| Field | Type | Description |
-|-------|------|-------------|
-| `memory_id` | `str` | Memory to review |
-| `agent_id` | `str` | Agent responsible |
-| `due_at` | `datetime` | When the review is due |
-| `current_retention` | `float` | Current retention level |
-| `stability` | `float` | Memory stability |
-| `sm2_state` | `SM2State?` | Full SM-2 state |
-| `emotional_salience` | `float` | Emotional weight |
-| `action` | `str` | Action type |
+Facts evolve without destroying audit history:
 
-### Review Actions
+- Calling `await mem.supersede(old_id, "New value", effective_at=...)` closes the old record's `[valid_from, valid_to)` window (`status = MemoryStatus.SUPERSEDED`) and links a `supersedes` edge in `memory_relations`.
+- Current queries exclude `SUPERSEDED` facts; historical `as_of` / `known_at` queries reconstruct what was true at any point in time.
 
-| Action | Description |
-|--------|-------------|
-| `review` | Standard review — test recall and update SM-2 |
-| `consolidate` | Memory is strong enough to consolidate/merge |
-| `evict` | Memory retention too low — candidate for removal |
-| `boost` | Memory needs reinforcement beyond standard review |
+### Soft Deletion (`forget()`)
 
-### Querying the Schedule
+- Calling `await mem.forget(memory_id, reason=...)` marks `status = MemoryStatus.FORGOTTEN` while keeping immutable `memory_events` and `audit_journal` intact (recoverable via `include_forgotten=True`).
+
+### OWASP ASI06 Quarantine & Blast Radius Forensics (`quarantine()` / `trace_downstream()` / `restore()`)
+
+When a record is suspected of prompt injection, data poisoning, or unverified external taint:
 
 ```python
-# Get full schedule for an agent
-schedule = manager.get_schedule(agent_id="agent-01")
+# 1. Inspect every downstream record derived from the suspect root
+blast = await mem.trace_downstream(suspect_id)
+print(blast.affected_ids, blast.depth_by_id)
 
-# Get only due reviews
-due = manager.get_due_reviews(agent_id="agent-01", limit=20)
+# 2. Quarantine the root (blocks recall, default get, list, export, review, and remember_derived)
+await mem.quarantine(suspect_id, reason="unverified external claim")
 
-# Get entries by action type
-to_evict = manager.get_actions_by_type("evict", agent_id="agent-01")
-to_consolidate = manager.get_actions_by_type("consolidate")
-
-# Remove a memory from the schedule
-manager.remove_entry("mem_123")
+# 3. Restore back to ACTIVE after manual verification
+await mem.restore(suspect_id, reason="verified against primary source")
 ```
+
+- **Strict partitioning**: `QUARANTINED` records are excluded from default `get()` (use `include_quarantined=True` for forensics), `recall()`, `list()`, `export_bundle()`, `remember_derived()`, `MemoryReviewSession`, `compile_cache_stable_context()`, and `memory_fts` rebuilds.
+- **Monotonic trust anti-laundering**: `remember_derived()` / `derive_provenance()` enforces the minimum `SourceTrust` rank across all parents (`EXTERNAL_UNTRUSTED < TOOL_OUTPUT == DERIVED_SUMMARY < VERIFIED_CODE < USER_DIRECT`), preventing untrusted content from being promoted via summarization.
 
 ---
 
-## Emotional Memory Integration
+## 4. Counterfactual Utility Retirement & Dormancy
 
-Emotional memories decay slower, reflecting how emotionally significant experiences persist longer in human memory.
+Verified outcomes (`OutcomeSource.COUNTERFACTUAL` / `OutcomeSource.VERIFIED_CHECK`) drive automatic suppression of harmful memories without discarding audit trails:
 
-### Emotional Decay Modifiers
-
-| Condition | Effect |
-|-----------|--------|
-| High salience (> 0.5) | Decay reduced by 50% |
-| Low salience | Standard decay rate |
-| Agent emotional sensitivity | Scales the emotional effect |
-
-### How It Works
-
-```python
-# Check if a memory is emotional
-is_emotional = manager.is_emotional_memory(memory_node)
-
-# Get the emotional salience score
-salience = manager.get_emotional_salience(memory_node)
-
-# Apply emotional modifier to retention
-adjusted_retention = manager.apply_emotional_decay_modifier(
-    retention=0.65,
-    node=memory_node,
-    profile=agent_profile
-)
-```
-
-### Constants
-
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `EMOTIONAL_DECAY_REDUCTION` | `0.5` | Decay rate reduction for emotional memories |
-| `HIGH_SALIENCE_THRESHOLD` | `0.5` | Threshold for "emotional" classification |
+- **2-distinct-task rule**: `PrunePolicy` requires `>= 2` distinct harmful `task_id`s and posterior `<= 0.3` before setting `retired = 1`.
+- **Cross-model isolation**: If a memory helps one model while harming another, global retirement is blocked (`retired = 0`) and `memory_utility_context.hidden` hides it only for the harmed model.
+- **Dormancy**: Memories accumulating `>= 30` neutral verified trials with zero helps/hurts are flagged `dormant = 1` in `memory_utility` by `UtilityLedger.prune()`.
 
 ---
 
-## Analytics Dashboard
+## 5. Cryptographic GDPR Erasure (`erase()` / `physically_erase()`)
 
-The `ForgettingAnalytics` module provides visualization data and performance metrics.
+When soft `forget()` is insufficient and content must be **physically purged from disk**:
 
-### Dashboard Data
+1. **Coordinated lock**: `database_operation_lock(path)` serializes writers cross-process (with bounded `errno.EDEADLK` retry on Windows `msvcrt.locking`).
+2. **Exact-scope row & event purge**: Deletes matching rows from `memories`, `memory_events`, `memory_lifecycle`, `memory_fts`, `memory_evidence`, `memory_relations`, `memory_history`, `memory_commitments` (destroying `content_salt`!), `memory_utility`, `memory_utility_context`, and `memory_outcome_observations`.
+3. **Pinned blocks (`erase_blocks`)**: Scope-wide directives in `memory_blocks` and `memory_block_owners` remain intact unless `physically_erase(..., erase_blocks=True)` is passed (or removed explicitly via `delete_block()`).
+4. **FTS5 shadow-table scrub**: Executes `INSERT INTO memory_fts(memory_fts) VALUES('rebuild')` followed by `INSERT INTO memory_fts(memory_fts) VALUES('optimize')` before commit so `memory_fts_data` / `memory_fts_idx` retain zero erased token bytes.
+5. **Reclaim & atomic swap**: Runs `VACUUM`, `PRAGMA foreign_key_check`, `PRAGMA integrity_check`, `os.fsync`, `0o600` POSIX permissions (`_restrict_file_permissions`), and atomic `os.replace()` over the WAL/SHM-cleared target database.
+6. **Content-free `ErasureReceipt`**: Appends a content-free `"erased"` entry to `audit_journal` (`journal_seq`, `journal_hash`, `source_sha256`, `replacement_sha256`, `erased_count`, `retained_count`) so the scope's hash chain stays `100%` valid even though plaintext and cryptographic salts are permanently unrecoverable.
 
-```python
-from mnemocore.core.forgetting.analytics import ForgettingAnalytics
-
-analytics = ForgettingAnalytics(manager=manager, engine=engine)
-
-# Get full dashboard data
-dashboard = analytics.get_dashboard_data(agent_id="agent-01")
-# Returns: {
-#   "retention_curve": [...],
-#   "review_summary": {...},
-#   "sm2_performance": {...},
-#   "emotional_distribution": {...},
-#   "schedule_stats": {...}
-# }
-```
-
-### Retention Curve Export
-
-```python
-# Export retention curve as CSV
-csv_data = analytics.export_retention_curve_csv(agent_id="agent-01")
-# "time_days,retention,memory_count\n0.0,1.0,100\n1.0,0.85,95\n..."
-```
-
-### Agent Comparison
-
-```python
-# Compare learning performance across agents
-comparison = analytics.get_agent_comparison()
-# Returns per-agent: total_memories, avg_retention, review_count, ...
-```
-
-### Learning Progress
-
-```python
-# Track learning progress over time
-progress = analytics.get_learning_progress_chart(
-    agent_id="agent-01",
-    memory_id="mem_123"  # Optional: specific memory
-)
-```
-
----
-
-## Configuration
-
-### Forgetting Constants
-
-| Constant | Value | Description |
-|----------|-------|-------------|
-| `TARGET_RETENTION` | `0.70` | Default target retention level |
-| `MIN_EIG_TO_CONSOLIDATE` | `0.3` | Min EIG for consolidation eligibility |
-| `ANALYTICS_HISTORY_SIZE` | `1000` | Max analytics history entries |
-
-### In config.yaml
-
-The forgetting system uses LTP config values from the main configuration:
-
-```yaml
-ltp:
-  initial_importance: 0.5      # Starting LTP for new memories
-  decay_lambda: 0.01           # Exponential decay rate
-  permanence_threshold: 0.95   # "Permanent memory" LTP threshold
-  half_life_days: 30.0         # Decay half-life
-
-self_improvement:
-  enabled: false               # Self-improvement also uses forgetting data
-  dry_run: true
-```
-
----
-
-## Usage Examples
-
-### Basic Review Cycle
-
-```python
-from mnemocore.core.forgetting.manager import ForgettingCurveManager
-
-manager = ForgettingCurveManager(engine=engine)
-
-# Create a profile for an agent
-profile = manager.get_or_create_profile("student-01", learning_style="balanced")
-
-# Schedule reviews for all memories
-entries = manager.schedule_reviews(engine.get_all_nodes(), agent_id="student-01")
-
-# Get due reviews
-due = manager.get_due_reviews(agent_id="student-01")
-
-for entry in due:
-    print(f"Review: {entry.memory_id} (retention: {entry.current_retention:.2f})")
-    
-    # After testing recall:
-    quality = 4  # e.g., correct with hesitation
-    await manager.record_review_result(entry.memory_id, quality, "student-01")
-```
-
-### Automated Forgetting Cycle
-
-```python
-# Run a full automated cycle (schedule + update + evict)
-stats = await manager.run_once(agent_id="student-01")
-print(f"Reviewed: {stats.get('reviewed', 0)}")
-print(f"Evicted: {stats.get('evicted', 0)}")
-print(f"Consolidated: {stats.get('consolidated', 0)}")
-```
-
-### Multi-Agent Learning Comparison
-
-```python
-analytics = ForgettingAnalytics(manager=manager, engine=engine)
-
-# Create different profiles
-manager.get_or_create_profile("fast-learner", learning_style="fast")
-manager.get_or_create_profile("slow-learner", learning_style="slow")
-
-# After some review cycles, compare
-comparison = analytics.get_agent_comparison()
-for agent in comparison:
-    print(f"{agent['agent_id']}: avg retention = {agent['avg_retention']:.2f}")
-```
-
----
-
-*See [GLOSSARY.md](GLOSSARY.md) for term definitions. See [CONFIGURATION.md](CONFIGURATION.md) for all settings.*
+See [EVENTS.md](EVENTS.md) for how `audit_journal` and deterministic replay work alongside erasure.

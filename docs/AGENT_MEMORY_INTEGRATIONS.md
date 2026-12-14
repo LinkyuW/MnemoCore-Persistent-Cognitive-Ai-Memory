@@ -1,109 +1,109 @@
-# Agent-memory integrations
+# MnemoCore v6.0.0 Integrations Guide
 
-MnemoCore exposes four small adapters around the same controlled contract:
+MnemoCore integrates cleanly with coding agents and web services through a **zero-daemon stdio MCP server** (`mnemocore-mcp`), project-scoped **Claude Code** and **OpenAI Codex** templates, and an optional **scoped FastAPI** HTTP layer (`mnemocore[server]`).
 
-1. recall bounded context before work;
-2. observe/remember during work;
-3. keep writes behind one explicit policy.
+---
 
-The adapters do not import LangGraph, CrewAI, OpenClaw, or MCP at module import
-time. Install only the framework you use. All adapters delegate scope and
-validation to `AgentMemory`.
+## 1. Zero-Daemon Stdio MCP Server (`mnemocore-mcp`)
 
-## Shared bridge
+`mnemocore-mcp` speaks JSON-RPC 2.0 over stdin/stdout (supporting both `Content-Length` and NDJSON framing with 1 MiB payload and 16 KiB header caps) directly against a local SQLite file.
 
-```python
-from mnemocore.agent_memory import AgentMemory, MemoryScope
-from mnemocore.integrations import AgentMemoryBridge, IntegrationPolicy
+### Security Modes & CLI Flags
 
-memory = await AgentMemory.open(
-    "./data/agent-memory.db",
-    scope=MemoryScope(user_id="robin", agent_id="codex", project_id="demo"),
-)
-bridge = AgentMemoryBridge(
-    memory,
-    policy=IntegrationPolicy(max_context_tokens=1200, include_ancestors=True),
-)
-brief = await bridge.context("fix retrieval")
-await bridge.observe("retrieval failed because the query was underspecified")
+| Flag | Default | Purpose |
+| --- | --- | --- |
+| `--db <path>` | `mnemocore_v3.db` | Local SQLite database file (rejects directories cleanly). |
+| `--tenant`, `--user`, `--agent` | `local`, `default`, `default` | Fixed server-side `MemoryScope` identity. |
+| `--workspace <id>` | `None` | Project/workspace scope ID (required for `--memory-review assisted`). |
+| `--allow-write` | off | Enables write tools (`memory_remember`, `memory_forget`, `memory_quarantine`, `memory_restore`, `memory_record_outcome`, `memory_block_append`, `memory_block_replace`). |
+| `--allow-export` | off | Enables `memory_export` (portable bundle export). |
+| `--admission off\|content\|strict` | `off` | Pre-write `AdmissionFilter` secret/noise gate (`strict` also deduplicates). |
+| `--model <id>` | `""` | Pins caller model ID for per-model `hidden_for` filtering (falls back to MCP `clientInfo.name`). |
+| `--memory-review off\|assisted` | `off` | Dedicated proposals-only assisted review mode. |
+| `--review-approved-ids <csv>` | `None` | Out-of-band comma-separated allowlist of memory IDs eligible for assisted review. |
+| `--review-approved-file <path>` | `None` | Out-of-band newline or JSON-array file of approved memory IDs. |
+| `--review-max-notes` / `--review-max-input-tokens` / `--review-max-output-tokens` / `--review-max-per-session` | `30` / `6000` / `1200` / `2` | Server-side assisted review budget ceilings. |
+| `--candidate-budget <int>` | `5000` | Maximum active records scanned per hybrid search. |
+| `--max-payload-bytes <int>` | `1048576` | Maximum JSON-RPC message body size. |
+
+### Safety Invariants in MCP
+- **Read-only by default**: Without `--allow-write` or `--allow-export`, only read-only tools are advertised and dispatchable.
+- **Untrusted content framing**: Every returned record, recall hit, history entry, and review item carries `"trust": "untrusted-stored-content"` (and delimiter-wrapped `framed_text` in assisted review).
+- **Online-only MCP outcomes**: `memory_record_outcome` accepts only `source="online"` (explicitly rejecting `counterfactual` or `verified_check` without recording) so untrusted MCP calls can never manipulate utility rankings, hiding, or retirement.
+- **Isolated assisted review mode (`--memory-review assisted`)**:
+  - Exposes **only** the 3 review tools (`memory_maintenance_status`, `memory_review_next`, `memory_review_submit`) — general memory, write, and export tools are completely hidden and rejected on direct JSON-RPC calls.
+  - Requires `--workspace` and out-of-band approval via `--review-approved-ids` or `--review-approved-file` (0 records are approved by default; ordinary writers setting `metadata["review_approved"]=True` cannot self-approve).
+  - Strictly proposals-only: zero mutations to `memories`, `memory_utility`, retirement state, or `audit_journal`.
+
+---
+
+## 2. Claude Code Integration
+
+Project-scoped Claude Code templates live in [`integrations/claude_code/`](../integrations/claude_code/README.md):
+
+- **Setup & Usage Guide**: [`integrations/claude_code/README.md`](../integrations/claude_code/README.md)
+- **Standard MCP config**: [`integrations/claude_code/mcp_config.json`](../integrations/claude_code/mcp_config.json)
+- **Dedicated Assisted-Review MCP config**: [`integrations/claude_code/mcp.review.example.json`](../integrations/claude_code/mcp.review.example.json)
+- **Project-scoped reviewer subagent**: [`integrations/claude_code/memory-reviewer.md`](../integrations/claude_code/memory-reviewer.md)
+
+Minimal read-only `.mcp.json` example:
+
+```json
+{
+  "mcpServers": {
+    "mnemocore": {
+      "command": "mnemocore-mcp",
+      "args": [
+        "--db", ".mnemocore/memory.db",
+        "--tenant", "local",
+        "--user", "default",
+        "--agent", "default",
+        "--workspace", "my-project"
+      ]
+    }
+  }
+}
 ```
 
-Set `allow_writes=False` for read-only agents. Requests above the configured
-token budget are rejected instead of silently expanding context.
+Add `--allow-write --admission strict` only when you want the agent to persist new memories. For explicit, on-demand, proposals-only review, use a **separate** MCP entry pointing at `mnemocore-mcp --memory-review assisted --workspace my-project --review-approved-file .mnemocore/review_approved_ids.txt`.
 
-## LangGraph
+---
 
-`LangGraphMemory.context_node` is an ordinary async node returning a state
-update, so it can be inserted without a LangGraph-specific dependency:
+## 3. OpenAI Codex Integration
 
-```python
-from mnemocore.integrations import LangGraphMemory
+Project-scoped OpenAI Codex templates live in [`integrations/codex/`](../integrations/codex/README.md):
 
-memory_nodes = LangGraphMemory(bridge, query_key="goal")
-graph.add_node("memory_context", memory_nodes.context_node)
-graph.add_node("memory_observe", memory_nodes.observation_node)
+- **Setup & Host Tool-Inheritance Notes**: [`integrations/codex/README.md`](../integrations/codex/README.md)
+- **Subagent & MCP TOML example**: [`integrations/codex/memory-reviewer.toml`](../integrations/codex/memory-reviewer.toml)
+
+Because some hosts inherit parent MCP server tools into subagents, keep the assisted-review server on a dedicated `--memory-review assisted` endpoint and follow the isolation checklist in [`integrations/codex/README.md`](../integrations/codex/README.md).
+
+You can test the full stdio assisted-review flow locally with zero API keys:
+
+```bash
+PYTHONPATH=src python examples/assisted_memory_review_demo.py
 ```
 
-The input state needs `goal` (or `query`) for context and `observation` for the
-write node. The output keys are `memory_context` and `memory_observation`.
+---
 
-## CrewAI
+## 4. Optional FastAPI HTTP Surface (`mnemocore[server]`)
 
-CrewAI uses synchronous tools, so pass a `SyncAgentMemory` client:
-
-```python
-from mnemocore.agent_memory import SyncAgentMemory
-from mnemocore.integrations import CrewAIMemoryTools
-
-with SyncAgentMemory.open("./data/agent-memory.db", scope=scope) as memory:
-    tools = CrewAIMemoryTools(memory, max_context_tokens=1200)
-    agent = Agent(
-        role="reviewer",
-        goal="use durable project context",
-        tools=list(tools.as_tools()),
-    )
-```
-
-If CrewAI is installed, `as_tools()` returns decorated tools. Without it, it
-returns the same plain Python callables for easy testing.
-
-## OpenClaw
-
-The OpenClaw adapter uses a deliberately small event shape, avoiding a hard
-dependency on a particular OpenClaw release:
+For deployments that need a scoped HTTP API rather than local stdio MCP, install `pip install "mnemocore[server]"` and wire `create_v3_app` with an explicit `ScopeAuthorizer`:
 
 ```python
-from mnemocore.integrations import OpenClawMemory
+from fastapi import Request
+from mnemocore.agent_memory import MemoryScope
+from mnemocore.api.scope_authorization import ScopeAuthorizer
+from mnemocore.api.v3_app import create_v3_app
 
-openclaw = OpenClawMemory(bridge)
-before = await openclaw.before_turn({"goal": "fix retrieval"})
-after = await openclaw.after_turn({
-    "observation": "the first approach failed its scope test",
-})
+
+class StaticTokenAuthorizer(ScopeAuthorizer):
+    async def authorize(self, request: Request, scope: MemoryScope) -> bool:
+        token = request.headers.get("X-Scope-Token")
+        return token == f"{scope.tenant_id}:{scope.user_id}"
+
+
+app = create_v3_app("memory.db", scope_authorizer=StaticTokenAuthorizer())
 ```
 
-`before_turn` returns `memory_context`; `after_turn` returns
-`memory_observation`. Unknown or blank event fields fail visibly.
-
-## MCP
-
-MCP is lazy and allowlisted to two tools by default:
-
-```python
-from mnemocore.integrations import create_mcp_server
-
-server = create_mcp_server(memory, name="MnemoCore Memory")
-server.run(transport="stdio")
-```
-
-The exposed tools are `memory_recall` and `memory_remember`. Destructive,
-export, and unrestricted tools are not registered by this adapter. Install the
-optional MCP package before starting the server.
-
-## Controlled deployment checklist
-
-- Use a distinct `MemoryScope` per tenant/user/agent/project.
-- Keep `include_ancestors=False` for strict base clients unless inheritance is intended.
-- Set a small integration budget first (for example 800–1200 tokens).
-- Use `allow_writes=False` for analysis-only agents.
-- Treat receipts and evidence ids as part of the agent audit trail.
+Without a configured `scope_authorizer`, all `/v3/memories` routes fail closed with `HTTP 503 Service Unavailable`. See [API Reference](API.md) for route schemas.

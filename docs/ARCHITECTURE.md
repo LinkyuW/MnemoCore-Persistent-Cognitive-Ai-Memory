@@ -1,428 +1,107 @@
-# MnemoCore Architecture — v2.0.0
+# MnemoCore Architecture — v6.0.0
 
-## Overview
-
-MnemoCore is a cognitive memory infrastructure built on Binary Hyperdimensional Computing (HDC/VSA). It provides AI agents with persistent, self-organizing memory that consolidates, decays, and reasons — not just stores and retrieves.
-
-### Documentation Map
-
-| Document | Description |
-|----------|-------------|
-| [API.md](API.md) | Complete REST API reference (41 endpoints) |
-| [CLI.md](CLI.md) | Command-line interface reference |
-| [CONFIGURATION.md](CONFIGURATION.md) | All configuration options |
-| [DEPLOYMENT.md](DEPLOYMENT.md) | Docker, Compose, and Kubernetes deployment |
-| [EVENTS.md](EVENTS.md) | Event system and webhook delivery |
-| [FORGETTING.md](FORGETTING.md) | SM-2 spaced repetition and decay system |
-| [LLM_INTEGRATION.md](LLM_INTEGRATION.md) | LLM provider integration |
-| [GLOSSARY.md](GLOSSARY.md) | Terms and abbreviations |
-| [SUBCONSCIOUS_AI.md](SUBCONSCIOUS_AI.md) | Subconscious worker setup |
-| [RECONSTRUCTIVE_MEMORY.md](RECONSTRUCTIVE_MEMORY.md) | Reconstructive recall module |
-| [EMBEDDING_REGISTRY.md](EMBEDDING_REGISTRY.md) | Embedding model versioning |
-| [SELF_IMPROVEMENT_DEEP_DIVE.md](SELF_IMPROVEMENT_DEEP_DIVE.md) | Self-improvement loop design |
+MnemoCore v6.0.0 is a **zero-dependency Python 3.10+ stdlib cognitive memory engine** backed by local SQLite (**Schema v3**). It provides exact multi-tenant scope isolation, bitemporal validity, hybrid lexical + hyperdimensional + associative retrieval, prompt-cache-stable context compilation, counterfactual utility learning, OWASP ASI06 provenance anti-laundering & quarantine forensics, and cryptographic GDPR erasure with zero external services required.
 
 ---
 
-## System Architecture (High-Level)
+## System Overview
 
 ```mermaid
-graph TD
-    Client["AI Agent / Client"]
-    API["REST API (FastAPI)<br/>41 endpoints"]
-    MCP["MCP Server<br/>stdio / tcp"]
-    CLI["CLI<br/>mnemocore"]
-    
-    Client --> API
+flowchart TD
+    Client["AI Agent / Application"]
+    Py["Python API<br/>AgentMemory / SyncAgentMemory / HybridMemoryRuntime"]
+    MCP["MCP stdio Server<br/>mnemocore-mcp"]
+    CLI["CLI<br/>mnemocore-v3"]
+    HTTP["Optional FastAPI Adapter<br/>mnemocore[server]"]
+
+    Client --> Py
     Client --> MCP
     Client --> CLI
-    
-    API --> Engine
-    MCP --> Engine
-    CLI --> Engine
-    
-    subgraph Engine["HAIM Engine"]
-        Core["Engine Core<br/>store, query, dream"]
-        Container["DI Container"]
-        HDV["Binary HDV<br/>16384-bit VSA"]
-        Encoder["Text Encoder<br/>SHAKE-256"]
+    Client --> HTTP
+
+    MCP --> Py
+    CLI --> Py
+    HTTP --> Py
+
+    subgraph Engine["Pure-Stdlib Cognitive Engine (v6.0.0)"]
+        Admission["Admission Control<br/>AdmissionFilter"]
+        Store["SQLiteMemoryStore<br/>Schema v3 + WAL"]
+        Hybrid["HybridRetriever<br/>FTS5 BM25 + ScopedHDVCache + Bitemporal PPR"]
+        Compiler["Context Compiler<br/>pack_context + CacheStableContextCompiler"]
+        Provenance["ASI06 Provenance & Quarantine<br/>SourceTrust + Blast Radius"]
+        Utility["Counterfactual Utility & Sleep<br/>UtilityLedger + run_sleep_cycle"]
+        Review["Assisted Review<br/>MemoryReviewSession (Proposals-Only)"]
     end
-    
-    Engine --> TierMgr
-    
-    subgraph TierMgr["Tier Manager"]
-        HOT["HOT<br/>dict, ≤2k, <1ms"]
-        WARM["WARM<br/>Redis/mmap, ≤100k, <10ms"]
-        COLD["COLD<br/>Qdrant/disk, ∞, <100ms"]
-    end
-    
-    Engine --> Cognitive
-    
-    subgraph Cognitive["Cognitive Layer"]
-        WM["Working Memory"]
-        Episodic["Episodic Store"]
-        Semantic["Semantic Store"]
-        Procedural["Procedural Store"]
-        Meta["Meta Memory"]
-        Pulse["Pulse Loop"]
-    end
-    
-    Engine --> Subconscious
-    
-    subgraph Subconscious["Subconscious Layer"]
-        Dream["Dream Pipeline<br/>6 stages"]
-        SubAI["Subconscious AI<br/>LLM-powered"]
-        SelfImp["Self-Improvement<br/>5 validation gates"]
-    end
-    
-    Engine --> Events["Event Bus<br/>+ Webhooks"]
-    
-    TierMgr --> Redis["Redis 7.x"]
-    TierMgr --> Qdrant["Qdrant 1.12"]
-```
 
-### Detailed ASCII Layout
-
-```
-+----------------------------------------------------------------------+
-|                           REST API (FastAPI)                         |
-|  /store  /query  /feedback  /insights/gaps  /stats  /health         |
-|  Rate Limiting - API Key Auth - Prometheus /metrics                  |
-+--------------------------|-------------------------------------------+
-                           |
-+--------------------------v-------------------------------------------+
-|                         HAIM Engine                                   |
-|  engine.py + engine_core.py + engine_lifecycle.py (3 mixins)         |
-|  Central cognitive coordinator - store, query, dream, feedback       |
-+----------------------------------------------------------------------+
-|                                                                      |
-|  +------------------------------------------------------------+     |
-|  |                    DI Container (container.py)              |     |
-|  |  Wires all services via frozen config -> engine constructor|     |
-|  +------------------------------------------------------------+     |
-|                                                                      |
-|  +--------------------+  +--------------------+                     |
-|  |   Binary HDV Core  |  |   Text Encoder     |                     |
-|  |   16384-bit VSA    |  |   Token->HDV via   |                     |
-|  |   XOR - Bundle -   |  |   SHAKE-256 seed + |                     |
-|  |   Permute - Hamming|  |   positional bind  |                     |
-|  +--------------------+  +--------------------+                     |
-|                                                                      |
-|  +--------------------------------------------------------------+   |
-|  |                   Tier Manager                                |   |
-|  |   HOT (dict, <=2k, <1ms)                                     |   |
-|  |   WARM (Redis/mmap, <=100k, <10ms)                          |   |
-|  |   COLD (Qdrant/disk, infinite, <100ms)                      |   |
-|  |   LTP-driven eviction - hysteresis - auto-promotion         |   |
-|  +--------------------------------------------------------------+   |
-|                                                                      |
-|  +------------ Phase 4 Cognitive Layer ------------------------+     |
-|  |  Bayesian LTP - Semantic Consolidation - Gap Detection      |     |
-|  |  Immunology (attractor cleanup) - XOR Attention Masking    |     |
-|  |  Episodic Chaining - Synapse Index - HNSW Index            |     |
-|  |  Recursive Synthesizer - Ripple Context - Batch Ops        |     |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-|  +------------ Phase 5 Cognitive Services ---------------------+     |
-|  |  WorkingMemory      - active slot buffer (7+/-2 items, TTL)|     |
-|  |  EpisodicStore      - temporal chains, LTP, chain repair   |     |
-|  |  SemanticStore      - Qdrant concepts, CLS consolidation   |     |
-|  |  ProceduralStore    - skill library, word-overlap matching |     |
-|  |  MetaMemory         - anomaly detection, LLM proposals     |     |
-|  |  SelfImprovement    - dry-run Phase 0, 5 validation gates  |     |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-|  +------------ Phase 6 Research Services ----------------------+     |
-|  |  StrategyBank       - 5-phase strategy loop, Bayesian conf.|     |
-|  |  KnowledgeGraph     - spreading activation, community det. |     |
-|  |  MemoryScheduler    - priority queue, interrupts, load shed|     |
-|  |  SAMEP (Exchange)   - multi-agent memory sharing, HMAC    |     |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-|  +------------ Phase 7+ Advanced Cognitive --------------------+     |
-|  |  ReconstructiveRecall - HDV-based memory reconstruction    |     |
-|  |  ContextOptimizer      - Token-aware context prioritization|     |
-|  |  FutureThinking (EFT)  - Episode simulation, planning      |     |
-|  |  AssociationNetwork    - Graph-based associations          |     |
-|  |  ForgettingAnalytics   - SM-2 spaced repetition dashboard  |     |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-|  +------------ Pulse Loop (Cognitive Heartbeat) ---------------+    |
-|  |  Tick 1:  WM Maintenance         Tick  7: Meta Reflection  |    |
-|  |  Tick 2:  Episodic Chaining      Tick  8: Strategy Refine  |    |
-|  |  Tick 3:  Semantic Refresh       Tick  9: Graph Maintenance|    |
-|  |  Tick 4:  Gap Detection          Tick 10: Scheduler Tick   |    |
-|  |  Tick 5:  Insight Generation     Tick 11: Exchange Sync    |    |
-|  |  Tick 6:  Procedure Refinement                              |    |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-|  +------------ Dream Pipeline (Phase 6) -----------------------+    |
-|  |  EpisodicClusterer   - Groups memories by time proximity   |    |
-|  |  PatternExtractor    - Identifies recurring patterns       |    |
-|  |  DreamSynthesizer    - Builds higher-level abstractions    |    |
-|  |  ContradictionResolver - Detects and resolves conflicts    |    |
-|  |  SemanticPromoter    - Promotes important memories         |    |
-|  |  DreamReportGenerator - Creates consolidation reports      |    |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-|  +------------ Subconscious Layer -----------------------------+     |
-|  |  SubconsciousAI     - LLM dream synthesis (multi-provider) |     |
-|  |  SubconsciousDaemon - background asyncio orchestrator      |     |
-|  |  ConsolidationWorker - nightly merge + prune               |     |
-|  |  SelfImprovementWorker - autonomous memory refinement (P0) |     |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-|  +------------ Meta Layer -------------------------------------+      |
-|  |  GoalTree           - hierarchical task tracking           |      |
-|  |  LearningJournal    - persistent learning log              |      |
-|  +--------------------------------------------------------------+     |
-|                                                                      |
-+----------------------------------------------------------------------+
+    Py --> Engine
 ```
 
 ---
 
-## Data Flow
+## Storage Architecture (SQLite Schema v3)
 
-### Memory Storage Flow
+All state is persisted in a single local SQLite database (`SCHEMA_VERSION = 3`) in WAL mode with strict schema-fingerprint validation on open.
 
-```mermaid
-sequenceDiagram
-    participant Client
-    participant Engine as HAIMEngine
-    participant Enc as TextEncoder
-    participant Tier as TierManager
-    participant EB as EventBus
-    participant Sub as SubconsciousAI
+### Core Tables
 
-    Client->>Engine: store(text, metadata)
-    Engine->>Enc: encode(text)
-    Enc-->>Engine: BinaryHDV (16384-bit)
-    Engine->>Tier: store_hot(MemoryNode)
-    Tier-->>Engine: stored (LTP=0.5)
-    Engine->>EB: emit(memory.created)
-    EB-->>Sub: async process
-    Engine-->>Client: MemoryNode ID
-```
+| Table | Purpose |
+| --- | --- |
+| `memories` | Current memory state (`id`, `scope_key`, `kind`, `content`, `metadata_json`, `status`, `confidence`, `observed_at`, `valid_from`, `valid_to`, `created_at`, `updated_at`, `superseded_at`, `previous_valid_to`). |
+| `memory_events` | Immutable append-only event log (`remembered`, `reinforced`, `superseded`, `contradicted`, `quarantined`, `forgotten`, `restored`) guarded by `UPDATE`/`DELETE` triggers. |
+| `memory_lifecycle` | Bitemporal event-time and transaction-time intervals (`valid_from`, `valid_to`, `known_from`, `known_to`, `status`) enabling point-in-time (`known_at`, `as_of`) reconstruction. |
+| `memory_fts` | Standalone FTS5 virtual table (`tokenize='unicode61'`, `memory_id UNINDEXED`) with shadow tables for fast BM25 lexical candidate retrieval. |
+| `memory_relations` | Directed typed edges (`supersedes`, `derived_from`, `related`, etc.) scoped per `scope_key`. |
+| `memory_evidence` | Source-memory evidence links tied to records and events. |
+| `memory_history` | Per-memory chronological projection of lifecycle transitions. |
+| `memory_commitments` | Per-memory 256-bit cryptographic salts (`content_salt`) and domain-separated SHA-256 commitments (`content_hash`), enabling content-free verification and cryptographic erasure. |
+| `audit_journal` | Per-scope append-only SHA-256 (or optional HMAC-SHA256) hash-chained journal guarded by immutability triggers (`trg_audit_journal_immutable_update`, `trg_audit_journal_immutable_delete`). |
+| `memory_utility` | Global Beta posterior counters (`alpha`, `beta`, `helped_count`, `harmed_count`, `neutral_count`, `distinct_harmful_tasks`, `retired`, `dormant`). |
+| `memory_utility_context` | Hierarchical context posteriors keyed by `(memory_id, scope_key, situation_key, model_id, agent_id)` driving per-model hiding (`hidden`). |
+| `memory_outcome_observations` | Verified (`counterfactual`, `verified_check`) and unverified (`online`) outcome observations with idempotency keys. |
+| `memory_blocks` | Pinned core memory blocks (`label`, `value`, `description`, `char_limit`, `read_only`, `version`, `updated_at`) for agent directives/persona. |
+| `memory_block_owners` | Optional single-writer ownership side table (`scope_key`, `label`, `owner_agent_id`, `updated_at`), allowlisted as an optional Schema v3 object. |
 
-<details><summary>ASCII version</summary>
+### Exact `MemoryScope` Isolation
 
-```
-User Input -> TextEncoder.encode() -> BinaryHDV
-    -> HAIMEngine.store()
-        -> TierManager.store_hot() (initial placement)
-        -> MemoryNode created with LTP=0.5
-        -> Event emitted: memory.created
-        -> Background: SubconsciousAI may process
-```
-</details>
+Every query, index, and trigger enforces exact `scope_key` boundaries (`tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`):
 
-### Memory Query Flow
-
-```mermaid
-sequenceDiagram
-    participant Client
-    participant Engine as HAIMEngine
-    participant Enc as TextEncoder
-    participant Tier as TierManager
-    participant RR as ReconstructiveRecall
-
-    Client->>Engine: query(text, top_k)
-    Engine->>Enc: encode(text)
-    Enc-->>Engine: Query HDV
-    Engine->>Tier: search_all_tiers(hdv)
-    par HOT tier
-        Tier->>Tier: dict scan (Hamming)
-    and WARM tier
-        Tier->>Tier: Redis / Qdrant search
-    and COLD tier
-        Tier->>Tier: Qdrant ANN search
-    end
-    Tier-->>Engine: ranked results (distance + LTP)
-    opt Reconstruction enabled
-        Engine->>RR: reconstruct(results)
-        RR-->>Engine: synthesized memory
-    end
-    Engine-->>Client: MemoryNode list
-```
-
-<details><summary>ASCII version</summary>
-
-```
-Query Text -> TextEncoder.encode() -> Query HDV
-    -> HAIMEngine.query()
-        -> TierManager.search_all_tiers()
-            -> HOT: dict scan (Hamming distance)
-            -> WARM: Redis/Qdrant vector search
-            -> COLD: Qdrant ANN search
-        -> Results ranked by distance + LTP
-        -> Optional: ReconstructiveRecall for synthesis
-    -> Return ranked MemoryNode list
-```
-</details>
-
-### Dream Pipeline Flow
-
-```mermaid
-flowchart LR
-    Idle["Idle Detected"] --> Sched["DreamScheduler"]
-    Sched --> S1["1. EpisodicClusterer<br/>Group by time"]
-    S1 --> S2["2. PatternExtractor<br/>Find patterns"]
-    S2 --> S3["3. DreamSynthesizer<br/>Create abstractions"]
-    S3 --> S4["4. ContradictionResolver<br/>Fix conflicts"]
-    S4 --> S5["5. SemanticPromoter<br/>Promote to WARM"]
-    S5 --> S6["6. ReportGenerator<br/>Output report"]
-    S6 --> Done["Events emitted<br/>Report persisted"]
-```
-
-<details><summary>ASCII version</summary>
-
-```
-Idle Detected -> DreamScheduler.trigger_dream()
-    -> DreamPipeline.run()
-        -> Stage 1: EpisodicClusterer (group by time)
-        -> Stage 2: PatternExtractor (find patterns)
-        -> Stage 3: DreamSynthesizer (create abstractions)
-        -> Stage 4: ContradictionResolver (fix conflicts)
-        -> Stage 5: SemanticPromoter (promote to WARM)
-        -> Stage 6: DreamReportGenerator (output report)
-    -> Results persisted, events emitted
-```
-</details>
-
-### Tier Transition Flow
-
-```mermaid
-stateDiagram-v2
-    [*] --> HOT: store()
-    HOT --> WARM: LRU eviction<br/>or capacity full
-    WARM --> COLD: LTP below threshold<br/>- hysteresis
-    COLD --> WARM: Access count + LTP<br/>> threshold + hysteresis
-    WARM --> HOT: High access frequency<br/>+ recent access
-    HOT --> [*]: delete()
-    WARM --> [*]: delete()
-    COLD --> [*]: delete()
-```
+- **SQL-level partitioning**: All reads (`get`, `recall`, `list`, `history`, `stats`, `compile-context`, `export`) filter explicitly by `scope_key`.
+- **SQLite trigger guards**: `trg_memory_utility_scope_*`, `trg_memory_utility_context_scope_*`, and `trg_memory_outcome_scope_*` abort cross-scope inserts/updates with `sqlite3.IntegrityError`.
+- **Scoped caches & indexes**: `ScopedFTSIndex` and `ScopedHDVCache` isolate both lexical postings and 4,096-bit `BinaryHDV` vectors strictly per `scope_key` so foreign-scope content never leaks across tenant/user/agent/project boundaries.
 
 ---
 
-## Key Files
+## Retrieval & Context Compilation Pipeline
 
-| Component | Path | Purpose |
-|-----------|------|---------|
-| **Engine** | `src/mnemocore/core/engine.py` | Central coordinator (3 mixins) |
-| **Container** | `src/mnemocore/core/container.py` | DI wiring for all services |
-| **Config** | `src/mnemocore/core/config.py` | 41 frozen dataclasses, YAML loader |
-| **BinaryHDV** | `src/mnemocore/core/binary_hdv.py` | 16384-dim binary vector math |
-| **TierManager** | `src/mnemocore/core/tier_manager.py` | HOT/WARM/COLD orchestration |
-| **Pulse** | `src/mnemocore/core/pulse.py` | 11-phase cognitive heartbeat |
-| **StrategyBank** | `src/mnemocore/core/strategy_bank.py` | Strategy distillation loop |
-| **KnowledgeGraph** | `src/mnemocore/core/knowledge_graph.py` | Semantic graph + activation |
-| **MemoryScheduler** | `src/mnemocore/core/memory_scheduler.py` | Priority job scheduler |
-| **SAMEP** | `src/mnemocore/core/memory_exchange.py` | Multi-agent memory exchange |
-| **WorkingMemory** | `src/mnemocore/core/working_memory.py` | Active slot buffer |
-| **EpisodicStore** | `src/mnemocore/core/episodic_store.py` | Temporal episode chains |
-| **SemanticStore** | `src/mnemocore/core/semantic_store.py` | Qdrant concept persistence |
-| **ProceduralStore** | `src/mnemocore/core/procedural_store.py` | Skill library |
-| **MetaMemory** | `src/mnemocore/core/meta_memory.py` | Anomaly detection |
-| **DreamPipeline** | `src/mnemocore/subconscious/dream/` | Multi-stage consolidation |
-| **ReconstructiveRecall** | `src/mnemocore/cognitive/memory_reconstructor.py` | Memory synthesis |
-| **ContextOptimizer** | `src/mnemocore/cognitive/context_optimizer.py` | Token-aware prioritization |
-| **FutureThinking** | `src/mnemocore/cognitive/future_thinking.py` | Episode simulation |
-| **ForgettingManager** | `src/mnemocore/core/forgetting/` | SM-2 spaced repetition |
-| **API** | `src/mnemocore/api/main.py` | FastAPI REST interface |
-| **MCP Server** | `src/mnemocore/mcp/server.py` | MCP protocol adapter |
-| **LLM Integration** | `src/mnemocore/llm/` | Multi-provider LLM support |
+1. **Bitemporal Eligibility**: Each memory carries `[valid_from, valid_to)` (event-time validity) and transaction-time `known_from`/`known_to`. Queries default to current active facts while supporting historical point-in-time queries (`as_of`, `known_at`).
+2. **Multi-Lane Hybrid Retrieval (`HybridRetriever`)**:
+   - **Lexical BM25**: `ScopedFTSIndex` / SQLite `memory_fts` (`unicode61` tokenizer).
+   - **Hyperdimensional Similarity**: Per-scope `ScopedHDVCache` encoding `BinaryHDV` signatures over normalized tokens/n-grams.
+   - **Associative Bitemporal PPR**: Personalized PageRank over `graph_builder` co-entity and `memory_relations` graphs filtered by `is_retrievable(record, historical=...)`.
+   - **Temporal Query Parsing**: `parse_temporal_query()` resolves relative phrases (`last 7 days`, `yesterday`) and `between ... and ...` clauses into valid half-open windows.
+3. **Abstention Before Utility & Kind-Aware Decay**:
+   - Score-shape & coverage abstention (`AbstentionConfig`) fires **before** counterfactual utility reranking so off-topic or unanswerable queries cannot be rescued by stale utility scores.
+   - `DecayConfig.kind_aware()` applies Ebbinghaus decay differentiated by `MemoryKind` (fast decay for `observation` / `episode`, slow for `fact` / `decision` / `procedure`, zero decay for `preference`).
+4. **Prompt-Cache-Stable Context Compilation**:
+   - `pack_context()` performs token-budgeted submodular diversity packing (`MAX_CONTEXT_TOKENS`).
+   - `CacheStableContextCompiler` lays out an append-only prefix (`memory_blocks` capped at `25 KiB` / `200` lines + append-only `ACTIVE` observations sorted by `(created_at, id)`) followed by a `CACHE_BREAKPOINT_MARKER` and dynamic per-turn recall tail, preserving 100% byte-for-byte prefix stability across turns.
 
 ---
 
-## Tier System Details
+## Integrity, Provenance & Learning Loops
 
-### HOT Tier
-- **Storage**: In-memory Python dict
-- **Capacity**: 2,000 memories (configurable via `hot_tier_max`)
-- **Latency**: <1ms access
-- **Eviction**: LRU/LFU to WARM when full
-- **Use Case**: Active working memories, recent accesses
-
-### WARM Tier
-- **Storage**: Redis or memory-mapped files
-- **Capacity**: ~100,000 memories
-- **Latency**: <10ms access
-- **Backend**: Configurable (mmap or Qdrant)
-- **Use Case**: Medium-term storage, frequent access patterns
-
-### COLD Tier
-- **Storage**: Qdrant vector DB or filesystem
-- **Capacity**: Unlimited
-- **Latency**: <100ms access
-- **Compression**: gzip (filesystem mode)
-- **Use Case**: Long-term archive, rare access
-
-### Tier Transitions
-- **Promotion**: Access count + LTP exceeds threshold + hysteresis delta
-- **Demotion**: LTP below threshold - hysteresis delta
-- **Hysteresis**: Prevents thrashing at tier boundaries
+- **OWASP ASI06 Provenance Anti-Laundering**: `Provenance` records (`source_trust`, `derived_from`, `origin`, `caveats`) enforce monotonic minimum trust (`derive_provenance` / `remember_derived`) so unverified `EXTERNAL_UNTRUSTED` inputs can never be laundered into `USER_DIRECT` or `VERIFIED_CODE` through summarization.
+- **Quarantine & Blast Radius Forensics**: `quarantine()` partitions compromised memories out of default `get()`, `recall()`, `list()`, `export_bundle()`, `remember_derived()`, and `MemoryReviewSession`, while `trace_downstream()` runs cycle-safe BFS (`DownstreamBlastRadius`) over `derived_from` and `memory_relations`. `restore()` cleanly re-admits verified records.
+- **Counterfactual Utility & Sleep-with-Ground-Truth**: `UtilityLedger` maintains `ONLINE_RANK_WEIGHT == 0.0` so noisy online signals never mutate rank; verified `counterfactual` / `verified_check` outcomes require `>= 2` distinct harmful tasks before retiring or per-model hiding.
+- **Portable Bundles & Assisted Review**: `export_bundle` / `import_bundle` produce canonical integer-milli JSON bundles (`mnemocore.portable/1`) with optional HMAC-SHA256 signatures and secret scanning; `--memory-review assisted` exposes 3 strictly read-only, budget-bounded proposal tools over out-of-band approved IDs.
 
 ---
 
-## MCP Integration
+## Further Reading
 
-The Model Context Protocol (MCP) server enables AI agents to interact with MnemoCore:
-
-```
-AI Agent (MCP Client) <-> MnemoCore MCP Server <-> HAIM Engine
-```
-
-### Available Tools
-- `memory_store`: Store new memories with metadata
-- `memory_query`: Semantic search across all tiers
-- `memory_get`: Retrieve specific memory by ID
-- `memory_delete`: Remove memories
-- `memory_stats`: System statistics
-- `memory_health`: Health check
-
-### Transport Modes
-- **stdio**: Recommended for local clients (Claude Desktop, etc.)
-- **tcp**: For remote access (configurable host/port)
-
----
-
-## Configuration
-
-All configuration lives in `config.yaml` and is loaded into a hierarchy of frozen dataclasses by `load_config()`. The 41 config classes are organized into 9 sections:
-
-1. **Section 1 Infrastructure** - Redis, Qdrant, paths, performance
-2. **Section 2 API & Security** - CORS, rate limits, API keys
-3. **Section 3 Encoding & Core** - HDV dimensions, LTP params, tiering
-4. **Section 4 Subconscious** - Dream worker, consolidation, self-improvement
-5. **Section 5 Performance** - Batch sizes, concurrency, HNSW
-6. **Section 6 Cognitive** - WM, episodic, semantic, procedural, meta
-7. **Section 7 Extensions** - StrategyBank, KnowledgeGraph, MemoryScheduler, SAMEP
-8. **Section 8 Root Composite** - `HAIMConfig` aggregating all sections
-9. **Section 9 Loader** - YAML parsing + environment variable overrides
-
-Sensitive values (API keys, passwords) are always read from environment variables, never stored in YAML.
-
-See `docs/CONFIGURATION.md` for complete reference.
-
----
-
-## Testing
-
-- **2,200+ tests** across unit, integration, and regression suites
-- `pytest` with `asyncio_mode=auto` for async test support
-- Key test files: `test_cognitive_services.py` (65), `test_self_improvement_worker.py` (60+), `test_pulse_phases.py` (50+), `test_store_integration.py` (25+), `test_phase6_*.py` (85)
-
----
-
-## Observability
-
-- Prometheus metrics at `/metrics`
-- Grafana dashboard: `grafana-dashboard.json`
-- Structured logging via `loguru` (services) and stdlib `logging` (pulse/API)
-- Per-phase timing in pulse loop stats
-- Dream pipeline reports in `data/dream_reports/`
-
----
-
-*Architecture document maintained alongside code. See `CHANGELOG.md` for version history.*
+- [AGENT_MEMORY_QUICKSTART.md](AGENT_MEMORY_QUICKSTART.md) — Python quickstart and core usage patterns
+- [V3_HYBRID_RUNTIME.md](V3_HYBRID_RUNTIME.md) — Hybrid retrieval, PPR, and Sleep-with-Ground-Truth details
+- [CONFIGURATION.md](CONFIGURATION.md) — Typed dataclasses, CLI flags, and MCP flags
+- [FORGETTING.md](FORGETTING.md) — Admission, decay, quarantine, and cryptographic erasure
+- [EVENTS.md](EVENTS.md) — Immutable event log, rebuild, and hash-chained audit journal
+- [PERFORMANCE.md](PERFORMANCE.md) — Measured benchmarks and scaling characteristics

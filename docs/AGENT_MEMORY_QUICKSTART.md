@@ -1,209 +1,258 @@
-# Persistent Agent Memory Quickstart
+# MnemoCore v6.0.0 Quickstart
 
-MnemoCore's agent-memory API provides durable, exact-scoped memory backed by a
-local SQLite file. The `mnemocore.agent_memory` implementation itself uses only
-Python's standard library at runtime and is available through both asynchronous
-and explicit synchronous clients; installing the complete MnemoCore package may
-install additional dependencies used by its other modules.
+MnemoCore is a **local-first, zero-dependency, bitemporal SQLite memory engine** for AI agents (Python 3.10+, SQLite schema v3). No Docker, no external vector database, and no background daemon are required.
 
-## Install
+---
 
-From a cloned repository:
+## 1. Install
 
 ```bash
-python -m pip install -e .
+pip install "mnemocore>=6.0.0"
+# Or install from source:
+pip install -e .
 ```
 
-## Asynchronous client
+Optional extras:
+
+- `pip install "mnemocore[server]"` — optional scoped FastAPI HTTP layer (`create_v3_app`).
+- `pip install "mnemocore[dev]"` — test, typecheck, and lint toolchain.
+
+---
+
+## 2. Store, Supersede, and Recall with `SyncAgentMemory`
+
+Every read and write is bound to an exact `MemoryScope(tenant_id, user_id, agent_id, project_id, session_id)`. Cross-scope leakage is blocked at both SQL and trigger layers.
 
 ```python
-import asyncio
+from pathlib import Path
 
-from mnemocore.agent_memory import AgentMemory, MemoryKind, MemoryScope
+from mnemocore import (
+    MemoryKind,
+    MemoryScope,
+    SyncAgentMemory,
+)
 
+scope = MemoryScope(
+    tenant_id="acme",
+    user_id="alice",
+    agent_id="coding-agent",
+    project_id="checkout-service",
+)
 
-async def main() -> None:
-    scope = MemoryScope(
-        tenant_id="local",
-        user_id="robin",
-        agent_id="codex",
-        project_id="mnemocore",
+with SyncAgentMemory.open(Path("memory.db"), scope=scope) as memory:
+    old_fact = memory.remember(
+        "Primary region is us-east-1.",
+        kind=MemoryKind.FACT,
+        valid_from="2026-01-01T00:00:00Z",
+        idempotency_key="region-v1",
     )
 
-    async with await AgentMemory.open("./data/agent-memory.db", scope=scope) as memory:
-        stored = await memory.remember(
-            "Prefer concise implementation updates",
-            kind=MemoryKind.PREFERENCE,
-            idempotency_key="update-style-v1",
-        )
-        results = await memory.recall("concise updates", limit=5)
-        print(results[0].memory.content)
-
-        # Forget is an auditable state transition, not physical erasure.
-        await memory.forget(stored.id, reason="preference changed")
-
-
-asyncio.run(main())
-```
-
-`AgentMemory.open()` creates the parent directory and SQLite database when
-needed. Relative paths are resolved from the process working directory; use an
-absolute path when several processes must agree on the same file location.
-
-## Synchronous client
-
-Use `SyncAgentMemory` only in synchronous code. Inside an active event loop,
-use `AgentMemory` instead.
-
-```python
-from mnemocore.agent_memory import MemoryScope, SyncAgentMemory
-
-scope = MemoryScope(user_id="robin", agent_id="local-agent")
-
-with SyncAgentMemory.open("./data/agent-memory.db", scope=scope) as memory:
-    stored = memory.remember(
-        "SQLite memory survives process restarts",
-        idempotency_key="durability-fact-v1",
+    # Non-destructive bitemporal supersession closes old_fact.valid_to
+    # while preserving historical time-travel queries.
+    current_fact = memory.supersede(
+        old_fact.id,
+        "Primary region migrated to eu-central-1.",
+        effective_at="2026-06-01T00:00:00Z",
+        reason="eu_failover",
+        idempotency_key="region-v2",
     )
-    print(memory.get(stored.id).content)
+
+    # Query current truth
+    now_hits = memory.recall("primary region", limit=5)
+    assert now_hits[0].memory.id == current_fact.id
+
+    # Time-travel to before the migration
+    past_hits = memory.recall(
+        "primary region",
+        valid_at="2026-03-01T00:00:00Z",
+        limit=5,
+    )
+    assert past_hits[0].memory.id == old_fact.id
 ```
 
-The sync client has the same `remember`, `supersede`, bitemporal `recall`,
-`explain`, `get`, `list`, `history`, `forget`, and `rebuild` operations as the
-async client. It owns one private event loop for its lifetime and rejects calls
-made from inside a running event loop.
+Async applications use `AgentMemory.open(path, scope=scope)` with identical methods and `async with`.
 
-## Truth timeline: validity time and knowledge time
+---
 
-Timeline queries distinguish two clocks:
+## 3. Hybrid Retrieval (`FTS5 BM25 + Cached BinaryHDV`) & Kind-Aware Decay
 
-- `valid_at` asks when the fact is true in the modeled world.
-- `known_at` asks what the memory ledger had recorded at that time.
-
-Both accept timezone-aware ISO 8601 timestamps. `known_at` defaults to now.
-The legacy `as_of` argument remains an alias for `valid_at`; do not pass both.
-
-Validity windows are half-open: `[valid_from, valid_to)`. If a fact is
-superseded at `2026-07-11T09:30:00.000001Z`, the source is valid up to but not
-including that instant, and the replacement is valid from that exact instant.
-An exact-boundary recall therefore returns the replacement only.
+Combine `ScopedFTSIndex`, `ScopedHDVCache`, `HybridRetriever`, and `DecayConfig.kind_aware()` for fast (<5 ms warm) retrieval with channel-specific abstention:
 
 ```python
-source = await memory.remember(
-    "Launch date is July 20",
-    kind=MemoryKind.FACT,
-    valid_from="2026-07-01T00:00:00Z",
+from mnemocore import (
+    DecayConfig,
+    HybridRetriever,
+    MemoryKind,
+    MemoryScope,
+    ScopedFTSIndex,
+    ScopedHDVCache,
+    SyncAgentMemory,
+    compute_idf_term_weights,
+    pack_context,
 )
-replacement = await memory.supersede(
-    source.id,
-    "Launch date is July 27",
-    effective_at="2026-07-11T09:30:00.000001Z",
-    reason="vendor correction",
-    idempotency_key="launch-date-v2",
-)
+from mnemocore.hybrid import RetrievalRequest
 
-# Use a knowledge instant at or after the supersession event.
-known_at = replacement.updated_at.isoformat(timespec="microseconds").replace(
-    "+00:00", "Z"
-)
-before = await memory.recall(
-    "launch date",
-    valid_at="2026-07-11T09:30:00.000000Z",
-    known_at=known_at,
-)
-at_boundary = await memory.recall(
-    "launch date",
-    valid_at="2026-07-11T09:30:00.000001Z",
-    known_at=known_at,
-)
+scope = MemoryScope(user_id="alice", agent_id="coding-agent", project_id="api")
 
-assert before[0].memory.id == source.id
-assert at_boundary[0].memory.id == replacement.id
+with SyncAgentMemory.open("hybrid.db", scope=scope) as memory:
+    memory.remember("Staging database runs on PostgreSQL 16.", kind=MemoryKind.FACT)
+    memory.remember("Prefer concise diff summaries.", kind=MemoryKind.PREFERENCE)
+
+    records = memory.list(limit=100)
+    fts = ScopedFTSIndex(scope)
+    fts.rebuild(records)
+    hdv_cache = ScopedHDVCache(scope)
+
+    retriever = HybridRetriever(fusion_mode="convex")
+    response = retriever.retrieve_with_abstention(
+        RetrievalRequest(scope=scope, query="Which PostgreSQL version runs in staging?", limit=5),
+        records,
+        fts_index=fts,
+        vector_cache=hdv_cache,
+        decay=DecayConfig.kind_aware(),
+    )
+
+    assert not response.abstained
+    weights = compute_idf_term_weights(response.results, query="PostgreSQL staging")
+    packed = pack_context(response.results, token_budget=512, term_weights=weights)
+    print(packed.items[0].content)
 ```
 
-`explain()` returns the selected memory plus same-scope immutable evidence,
-relations, history, and a deterministic explanation. It does not expose the
-free-form supersession reason or private metadata in the explanation text.
+---
+
+## 4. Prompt-Cache-Stable Context Compilation & Single-Writer Core Blocks
+
+Pin always-in-context core blocks (with optional single-writer `owner_agent_id` enforcement) and compile an append-only prefix (`<= 25 KiB / 200 lines` pinned boot cap) separated from dynamic per-turn retrieval by `CACHE_BREAKPOINT_MARKER`:
 
 ```python
-receipt = await memory.explain(
-    replacement.id,
-    valid_at="2026-07-11T09:30:00.000001Z",
-    known_at=known_at,
+from mnemocore import (
+    CacheStableContextConfig,
+    MemoryKind,
+    MemoryScope,
+    SyncAgentMemory,
+    compile_cache_stable_context,
+    measure_prefix_stability,
 )
 
-assert receipt.memory.id == replacement.id
-assert receipt.evidence_memory_ids == (source.id,)
-print(receipt.evidence_event_ids)
-print(receipt.explanation)
+scope = MemoryScope(user_id="alice", agent_id="coding-agent", project_id="api")
+
+with SyncAgentMemory.open("cache_ctx.db", scope=scope) as memory:
+    # Single-writer core block owned by "coding-agent"
+    memory.upsert_block(
+        "repo_rules",
+        "Always run pytest before merging.",
+        description="Standing engineering rule",
+        read_only=False,
+        owner_agent_id="coding-agent",
+        caller_agent_id="coding-agent",
+    )
+    blocks = memory.list_blocks()
+
+    r1 = memory.remember("CI uses Python 3.12 on Linux.", kind=MemoryKind.FACT)
+    turn1 = compile_cache_stable_context(
+        [r1],
+        blocks=blocks,
+        config=CacheStableContextConfig(observation_token_budget=4000, tail_token_budget=1000),
+    )
+
+    r2 = memory.remember("Wheel build uses hatchling.", kind=MemoryKind.FACT)
+    turn2 = compile_cache_stable_context([r1, r2], blocks=blocks)
+
+    stability = measure_prefix_stability(turn1, turn2)
+    assert stability["is_append_only"] is True
+    assert stability["preserved_ratio"] == 1.0
 ```
 
-Closing and reopening a client preserves the timeline. Opening a foundation
-schema-v1 database migrates it transactionally to schema v2 before use; facts
-can then be superseded, closed, reopened in another process, and recalled on
-either side of the boundary. Keep the SQLite file on durable storage and use
-the same absolute path after restart.
+---
 
-## Scope and lifecycle semantics
+## 5. Provenance Anti-Laundering, Quarantine, and Blast-Radius Forensics
 
-A scope is the exact tuple of `tenant_id`, `user_id`, `agent_id`, optional
-`project_id`, and optional `session_id`. Operations never fall back to a wider
-scope: a client can only get, list, recall, inspect history for, or forget a
-record in its complete scope. Reusing an idempotency key in the same scope
-returns the existing memory instead of creating a duplicate.
-
-`forget()` is logical and auditable, not physical deletion or a data-erasure
-mechanism. It marks the projection as forgotten, records an immutable ledger
-event plus an audit-history entry, and removes the memory from lexical search.
-The content and event remain in the SQLite file and are available through
-`get(..., include_forgotten=True)` for audit and rebuild. Applications with
-hard-deletion or regulatory-erasure requirements need a separate lifecycle for
-the database file and its backups.
-
-If a projection or search index is damaged, `rebuild()` repairs the client's
-exact scope from its immutable events. It does not read or rewrite another
-scope.
-
-## v3 hybrid retrieval runtime
-
-`HybridMemoryRuntime` is the v3 runtime layered over an already-open,
-scope-bound `AgentMemory` client. AgentMemory remains the only durable source
-of truth; retrieval indexes and tier projections are rebuildable derivatives.
-The runtime uses lexical candidates plus deterministic BinaryHDV reranking and
-reports a scoring-version identifier for observability. It does not log memory
-content as retrieval telemetry.
+Protect downstream summaries against untrusted-source laundering (`SourceTrust` monotonic taint propagation) and isolate suspect memories without deleting audit evidence:
 
 ```python
-from mnemocore.hybrid import HybridMemoryRuntime
+from mnemocore import MemoryKind, MemoryScope, SourceTrust, SyncAgentMemory
 
-runtime = HybridMemoryRuntime(memory, scope=scope)
-results = await runtime.recall(scope, "concise updates", limit=5)
-for result in results:
-    print(result.memory.id, result.score, result.scoring_version)
+scope = MemoryScope(user_id="alice", agent_id="coding-agent", project_id="api")
+
+with SyncAgentMemory.open("forensics.db", scope=scope) as memory:
+    untrusted = memory.remember(
+        "External webhook claims deploy freeze starts Friday.",
+        kind=MemoryKind.OBSERVATION,
+        metadata={
+            "provenance": {
+                "source_trust": SourceTrust.EXTERNAL_UNTRUSTED.value,
+                "caveats": ["unverified external feed"],
+            }
+        },
+    )
+
+    # Derived summary inherits EXTERNAL_UNTRUSTED taint and preserves all caveats
+    # even if a higher trust level is requested.
+    summary = memory.remember_derived(
+        "Deploy freeze scheduled for Friday.",
+        source_memory_ids=[untrusted.id],
+        kind=MemoryKind.SUMMARY,
+        requested_trust=SourceTrust.USER_DIRECT,
+    )
+    assert summary.metadata["provenance"]["source_trust"] == "external_untrusted"
+
+    # Quarantine excludes the record from recall/list/export/review while keeping forensic visibility
+    memory.quarantine(untrusted.id, reason="unverified external claim")
+    blast = memory.trace_downstream(untrusted.id)
+    assert summary.id in blast.affected_ids
+
+    # Restore once verified (or physically erase if malicious)
+    memory.restore(untrusted.id, reason="confirmed by release manager")
 ```
 
-The scope passed to `recall` must exactly match the bound client scope. There is
-no cross-scope fallback. See [the v3 hybrid-runtime guide](V3_HYBRID_RUNTIME.md)
-for paging, plan validation, and the synchronous facade.
+---
 
-## Sessions and the core learning loop
+## 6. Signed Portable Bundles & Cryptographic GDPR Erasure
 
-Use explicit sessions for episodic work. Critical reusable knowledge
-(preferences, hard failures, procedures) should be recorded at the
-project/agent scope so it is available across sessions.
+Export/import verified bundles (`mnemocore.portable/1` with secret scanning and optional HMAC-SHA256 signing) and physically erase memories while keeping the per-scope audit hash chain valid:
 
 ```python
-scope = MemoryScope(user_id="robin", agent_id="codex", project_id="mnemocore")
-async with await AgentMemory.open("./data/agent-memory.db", scope=scope) as memory:
-    sess = await memory.start_session(goal="Implement better retrieval")
-    # recall before acting
-    ctx = await memory.recall("retrieval strategy", kinds=(MemoryKind.PREFERENCE,))
-    # ... work ...
-    await sess.observe("Tried X and it failed because Y")
-    await sess.remember("Always union FTS first", kind=MemoryKind.PREFERENCE)
-    await sess.finish(outcome="success", reward=0.95)
+from mnemocore import MemoryScope, SyncAgentMemory
+
+scope = MemoryScope(user_id="alice", agent_id="coding-agent", project_id="api")
+signing_key = "replace-with-env-secret"
+
+with SyncAgentMemory.open("source.db", scope=scope) as src:
+    rec = src.remember("Database migration checklist finalized.")
+    bundle = src.export_bundle(signing_key=signing_key)
+
+with SyncAgentMemory.open("replica.db", scope=scope) as dst:
+    report = dst.import_bundle(bundle, signing_key=signing_key)
+    assert report.imported == 1
+
+    # Physical erasure destroys plaintext, FTS postings, utility rows, and the per-record salt
+    # while appending a content-free receipt entry so verify_chain() remains valid.
+    receipt = dst.erase([rec.id])
+    assert receipt.erased_count == 1
+    assert dst.verify_chain().valid is True
 ```
 
-See `examples/agent_memory_wow.py` for a full runnable example of the
-magic loop (recall before task, avoid prior failures, follow preferences,
-explain exactly which memory influenced a decision).
+---
+
+## 7. CLI & Zero-Daemon Stdio MCP
+
+```bash
+# CLI
+mnemocore-v3 --db memory.db --workspace api remember "Use pytest -q locally." --kind procedure
+mnemocore-v3 --db memory.db --workspace api recall "pytest"
+mnemocore-v3 --db memory.db --workspace api verify
+mnemocore-v3 --db memory.db --workspace api manifest --json
+
+# Zero-daemon stdio MCP server (read-only by default)
+mnemocore-mcp --db memory.db --workspace api
+# Enable writes with pre-write secret admission filtering:
+mnemocore-mcp --db memory.db --workspace api --allow-write --admission strict
+```
+
+Next steps:
+
+- [Architecture](ARCHITECTURE.md)
+- [Hybrid Runtime](V3_HYBRID_RUNTIME.md)
+- [API Reference](API.md)
+- [Integrations (MCP, Claude Code, Codex, FastAPI)](AGENT_MEMORY_INTEGRATIONS.md)
+- [CLI Reference](CLI.md)

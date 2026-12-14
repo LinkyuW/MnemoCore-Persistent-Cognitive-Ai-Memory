@@ -1,297 +1,51 @@
-# MnemoCore Roadmap — Detailed Design Explorations
+# MnemoCore Roadmap
 
-> **Note:** The canonical roadmap lives at [ROADMAP.md](../ROADMAP.md) in the project root.
-> This document preserves detailed design explorations for future phases.
+> **Current Release**: **v6.0.0** (Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents)
 
----
-
-## Version History
-
-| Version | Phase | Status | Key Features |
-|---------|-------|--------|--------------|
-| 3.x | Core Architecture | ✅ Complete | Binary HDV, 3-Tier Storage, LTP/Decay |
-| 4.0 | Cognitive Enhancements | ✅ Complete | XOR Attention, Bayesian LTP, Gap Detection, Immunology |
-| 4.1 | Observability | ✅ Complete | Prometheus metrics, distributed tracing, project isolation |
-| 4.2 | Stability | ✅ Complete | Async lock fixes, test suite hardening |
-| 4.3 | Temporal Recall | ✅ Complete | Episodic chaining, chrono-weighting, sequential context |
-| 4.5 | Subconscious | ✅ Complete | Dream daemon, DI container, HNSW, batch ops, meta-cognition |
-| 5.0–5.4 | Cognitive Architecture | ✅ Complete | WM, Episodic, Semantic, Procedural, Meta, SelfImprovement, Pulse |
-| 6.0 | Research Services | ✅ Complete | StrategyBank, KnowledgeGraph, MemoryScheduler, SAMEP |
+This document tracks MnemoCore's shipped milestones and planned next phases. All core capabilities run on Python 3.10+ standard library alone (`dependencies = []`) against a single local SQLite file.
 
 ---
 
-## Design Explorations for Future Phases
+## Shipped Milestones
 
-### 5.0 Multi-Modal Memory
+### v3.0 – v5.0: Zero-Dependency Bitemporal SQLite Foundation
 
-**Goal:** Enable storage and retrieval of images, audio, code structures, and cross-modal associations.
+- **Exact-Scope SQLite Storage**: Fail-closed `MemoryScope(tenant_id, user_id, agent_id, project_id, session_id)` enforced at both SQL and trigger levels across an acyclic 5-module SQLite store DAG.
+- **Bitemporal Truth & Audit History**: Half-open `[valid_from, valid_to)` validity windows, `known_at` knowledge-time cutoffs, non-destructive `supersede()` with retroactive prior-interval replay, and full event `history()`.
+- **Hybrid FTS5 + BinaryHDV Retrieval**: Rebuildable `ScopedFTSIndex` (SQLite FTS5 BM25 with pure-Python Okapi BM25 fallback), bounded exact-scope `ScopedHDVCache`, convex/RRF fusion, and channel-specific score-shape abstention.
+- **Submodular Packing, Conformal Risk Control & Bitemporal PPR**: Order-invariant `pack_context()` with IDF term weights, distribution-free `calibrate_conformal_threshold()` / `apply_conformal_gate()`, and multi-hop `bitemporal_ppr()` over active relation graphs.
+- **Zero-Daemon Stdio MCP & Lightweight CLI**: Pure-stdlib `mnemocore-mcp` (read-only by default, `untrusted-stored-content` payload tagging) and `mnemocore-v3` CLI.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  CURRENT: Text-only encoding                                    │
-│  ────────────────────────────────────────────────────────────── │
-│  store("User reported bug") → BinaryHDV                         │
-│                                                                 │
-│  FUTURE: Multi-modal encoding                                   │
-│  ────────────────────────────────────────────────────────────── │
-│  store("Screenshot of error", image=bytes) → CrossModalHDV      │
-│  store("Voice note", audio=bytes) → AudioHDV                    │
-│  bind(text_id, image_id, relation="illustrates")                │
-│                                                                 │
-│  query("API error", modality="image") → screenshot.png          │
-│  query(image=bytes, modality="text") → "Related conversation"   │
-└─────────────────────────────────────────────────────────────────┘
-```
+### v6.0.0: Merit Frontier, Prompt-Cache Stability, OWASP ASI06 Provenance & Assisted Review
 
-**Implementation Plan:**
-
-| Component | Description | Dependencies |
-|-----------|-------------|--------------|
-| `MultiModalEncoder` | Abstract encoder protocol | - |
-| `CLIPEncoder` | Vision encoding via CLIP | `transformers`, `torch` |
-| `WhisperEncoder` | Audio encoding via Whisper | `openai-whisper` |
-| `CodeEncoder` | AST-aware code encoding | `tree-sitter` |
-| `CrossModalBinding` | VSA operations across modalities | BinaryHDV |
-
-**New API Endpoints:**
-```
-POST /store/multi          - Store with multiple modalities
-POST /query/cross-modal    - Cross-modal semantic search
-POST /bind                 - Bind modalities together
-GET  /memory/{id}/related  - Get cross-modal related memories
-```
+- **SQLite Schema v3 & Provable Forgetting**: Canonical JSON serialization, per-scope immutable SHA-256 / optional HMAC-SHA256 `audit_journal`, 256-bit salted content commitments, self-hashing content-free `StoreManifest`, and cryptographic GDPR `erase()` (salt deletion, FTS5 `rebuild` + `optimize`, `VACUUM`, `0o600` atomic file swap, optional `erase_blocks=True`) preserving hash-chain continuity.
+- **Counterfactual Utility Ledger & Sleep-with-Ground-Truth**: `UtilityLedger` tracking Beta posteriors across global, situation, and per-`(model, agent)` contexts (`online` outcomes carry zero ranking/retirement weight), deterministic `run_sleep_cycle()` with leave-one-out / add-one / promotion probes and `continue_on_error`, 2-distinct-harmful-tasks retirement, per-model `hidden_for()` isolation, and `verdict_from_checks()`.
+- **Prompt-Cache-Stable Context Compiler**: `compile_cache_stable_context()` and `measure_prefix_stability()` producing a deterministic append-only prefix (`< 25 KiB / 200 lines` pinned budget + explicit cache breakpoint) separated from the dynamic per-turn query tail.
+- **OWASP ASI06 Provenance, Monotonic Taint & Quarantine**: `SourceTrust` hierarchy, `remember_derived()` monotonic taint propagation, `quarantine()` / `restore()` excluding suspect records from recall/export/review, and `trace_downstream()` transitive blast-radius analysis.
+- **Pinned Core Memory Blocks & Single-Writer Ownership**: Always-in-context `memory_blocks` with `char_limit`, `read_only` immutable directives, optimistic CAS `expected_version`, and optional `owner_agent_id` single-writer enforcement.
+- **Kind-Aware Decay, Graph Builder & NL Temporal Query Parser**: `DecayConfig.kind_aware()` per-kind half-lives, rank-space RRF strategy boosting, zero-LLM `extract_entities()` (Unicode-aware) + `infer_associative_edges()` (`max_entity_df_ratio` scaling), signal-scored `parse_temporal_query()`, 5-mode `matches_tags()`, and parameterized SQLite `compile_metadata_filter()`.
+- **Portable Signed Bundles (`mnemocore.portable/1`)**: Secret-scanned export/import (`AdmissionFilter`), scope enforcement (`allow_rescope=False` default), optional HMAC-SHA256 signing (`--signing-key-env`), depth/overflow guards, and `trust_ledger=False` anti-poisoning defaults.
+- **Assisted Memory Review Mode (Opt-In, Proposals-Only)**: Read-only `mnemocore-mcp --memory-review assisted` exposing only `memory_maintenance_status`, `memory_review_next`, and `memory_review_submit` over out-of-band approved IDs (`--review-approved-ids` / `--review-approved-file`) with NFKC/zero-width-hardened delimiter framing and strict token/batch/session budgets.
+- **Runtime Performance**: Attached per-scope `ScopedHDVCache` to `HybridMemoryRuntime` / `SyncHybridMemoryRuntime` (`hybrid` warm p50 reduced ~20× from ~260 ms to ~12.7 ms) with pre-truncation `hidden_memory_ids` and `kind` filtering.
 
 ---
 
-### 5.1 Emotional/Affective Layer
+## Planned Roadmap (v6.1+ / v7)
 
-**Goal:** Enable emotion-weighted memory storage, retrieval, and decay - mimicking how biological memory prioritizes emotionally significant events.
+All future additions will preserve MnemoCore's **zero-dependency stdlib core** (`dependencies = []`); heavier accelerators or neural components will remain strictly opt-in extras.
 
-```
-┌─────────────────────────────────────────────────────────────────┐
-│  EMOTIONAL DIMENSIONS                                           │
-│  ────────────────────────────────────────────────────────────── │
-│                                                                 │
-│  Valence:  [-1.0 ──────────────── +1.0]                         │
-│            (negative/unpleasant)  (positive/pleasant)           │
-│                                                                 │
-│  Arousal:  [0.0 ────────────────── 1.0]                         │
-│            (calm/neutral)         (intense/urgent)              │
-│                                                                 │
-│  EFFECT ON MEMORY:                                              │
-│  ────────────────────────────────────────────────────────────── │
-│  High Arousal + Negative = "Flashbulb memory" (never forget)    │
-│  High Arousal + Positive = Strong consolidation                 │
-│  Low Arousal = Faster decay (forgettable)                       │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
+### v6.1 — Optional Semantic & Scale Extras
 
-**MemoryNode Extensions:**
-```python
-@dataclass
-class MemoryNode:
-    # ... existing fields ...
+- **Optional Semantic Embeddings & Quantized Index Extra (`mnemocore[semantic]`)**: Pluggable dense-embedding + binary/RaBitQ quantization adapters for large corpora (> 10k records) where lexical + BinaryHDV alone is insufficient, keeping exact-scope and bitemporal guarantees intact.
+- **Optional Vectorized / Accelerated HDV Encoding**: Optional NumPy/C-accelerated `BinaryHDV.encode` backend behind the existing pure-stdlib interface to eliminate cold-start encoding cost on large rebuilds while remaining bit-identical to the stdlib encoder.
+- **Persistent Reviewed-Proposal Queue with Scoped Erasure**: Durable storage and human-approval workflow for proposals submitted via `--memory-review assisted`, bound to exact `MemoryScope`, revision-checked on apply, and fully covered by `erase()` and `audit_journal`.
 
-    # Phase 5.1: Emotional tagging
-    emotional_valence: float = 0.0      # -1.0 (negative) to +1.0 (positive)
-    emotional_arousal: float = 0.0      # 0.0 (calm) to 1.0 (intense)
-    emotional_tags: List[str] = field(default_factory=list)  # ["frustration", "joy", "urgency"]
+### v7.0 — Multi-Store Federation & Advanced Evaluation
 
-    def emotional_weight(self) -> float:
-        """Calculate memory importance based on emotional factors."""
-        # Arousal amplifies retention regardless of valence
-        # High arousal creates "flashbulb memories"
-        return abs(self.emotional_valence) * self.emotional_arousal
-```
-
-**Modified LTP Formula:**
-```
-S = I × log(1+A) × e^(-λT) × (1 + E)
-
-Where E = emotional_weight() ∈ [0, 1]
-```
-
-**Use Cases:**
-- B2B outreach: "Customer was almost in tears when we fixed their issue" → HIGH priority
-- Support tickets: "User furious about data loss" → Never forget, prioritize retrieval
-- Positive feedback: "User loved the new feature" → Moderate retention
+- **External Audit Anchoring Helpers**: Standardized hooks for publishing periodic `StoreManifest` / `audit_journal` head hashes to external append-only logs or transparency anchors.
+- **Expanded Multi-Session Evaluation Harness**: Larger synthetic and community-contributed multi-hop, temporal-shift, and taint-containment benchmarks runnable offline with zero API cost.
+- **Typed Framework Adapters**: Lightweight, zero-overhead adapter packages for LangGraph, CrewAI, PydanticAI, and coding-agent ecosystems built directly on `SyncAgentMemory` / `AgentMemory` and `mnemocore-mcp`.
 
 ---
 
-### 5.2 Working Memory Layer
-
-**Goal:** Active cognitive workspace for goal-directed reasoning, not just passive storage.
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    COGNITIVE ARCHITECTURE                        │
-│                                                                 │
-│    ┌─────────────────────────────────────────────────────────┐  │
-│    │              WORKING MEMORY (Active)                     │  │
-│    │              Capacity: 7 ± 2 items                       │  │
-│    │  ┌─────────┐ ┌─────────┐ ┌─────────┐ ┌─────────┐        │  │
-│    │  │  Goal   │ │ Context │ │  Focus  │ │ Hold    │        │  │
-│    │  │         │ │         │ │         │ │         │        │  │
-│    │  └─────────┘ └─────────┘ └─────────┘ └─────────┘        │  │
-│    └─────────────────────────────────────────────────────────┘  │
-│                              ↕                                   │
-│    ┌─────────────────────────────────────────────────────────┐  │
-│    │              HOT TIER (Fast Access)                      │  │
-│    │              ~2,000 memories, <1ms access                │  │
-│    └─────────────────────────────────────────────────────────┘  │
-│                              ↕                                   │
-│    ┌─────────────────────────────────────────────────────────┐  │
-│    │              WARM TIER (Qdrant/Redis)                    │  │
-│    │              ~100,000 memories, <10ms access             │  │
-│    └─────────────────────────────────────────────────────────┘  │
-│                              ↕                                   │
-│    ┌─────────────────────────────────────────────────────────┐  │
-│    │              COLD TIER (Archive)                         │  │
-│    │              Unlimited, <100ms access                    │  │
-│    └─────────────────────────────────────────────────────────┘  │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-**Working Memory API:**
-```python
-# Create working memory instance
-wm = engine.working_memory(capacity=7)
-
-# Set active goal
-wm.set_goal("Troubleshoot authentication error")
-
-# Load relevant context
-wm.focus_on(await engine.query("auth error", top_k=5))
-
-# Hold important constraints
-wm.hold("User is on deadline - prioritize speed over elegance")
-
-# Query with working memory context
-results = wm.query("related issues")
-# Results are RE-RANKED based on current goal + focus + held items
-
-# Get context summary for LLM
-context = wm.context_summary()
-# → "Working on: auth troubleshooting
-#    Focus: Recent OAuth errors
-#    Constraint: Time pressure"
-```
-
-**Implementation Components:**
-| Component | Description |
-|-----------|-------------|
-| `WorkingMemory` | Active workspace class |
-| `GoalContext` | Goal tracking and binding |
-| `FocusBuffer` | Currently attended items |
-| `HoldBuffer` | Constraints and important facts |
-| `ContextualQuery` | Goal-directed retrieval |
-
----
-
-### 5.3 Multi-Agent / Collaborative Memory
-
-**Goal:** Enable memory sharing between agents while maintaining provenance and privacy.
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    COLLABORATIVE MEMORY                          │
-│                                                                 │
-│     Agent A          Shared Memory           Agent B            │
-│    ┌────────┐      ┌──────────────┐        ┌────────┐          │
-│    │ Private│      │              │        │ Private│          │
-│    │ Memory │◄────►│  Consensus   │◄──────►│ Memory │          │
-│    └────────┘      │   Layer      │        └────────┘          │
-│                    │              │                             │
-│    Agent C         │  Provenance  │         Agent D             │
-│    ┌────────┐      │  Tracking    │        ┌────────┐          │
-│    │ Private│◄────►│              │◄──────►│ Private│          │
-│    │ Memory │      │  Privacy     │        │ Memory │          │
-│    └────────┘      │  Filtering   │        └────────┘          │
-│                    └──────────────┘                             │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
-
-**Features:**
-- Memory provenance: Track which agent created/modified each memory
-- Privacy levels: Private, shared-with-group, public
-- Conflict resolution: When agents disagree on facts
-- Collective intelligence: Aggregate insights across agents
-
----
-
-### 5.4 Continual Learning
-
-**Goal:** Enable online adaptation without catastrophic forgetting.
-
-```
-┌─────────────────────────────────────────────────────────────────┐
-│                    CONTINUAL LEARNING                            │
-│                                                                 │
-│  Traditional ML:     Train → Deploy → (forget) → Retrain        │
-│                                                                 │
-│  MnemoCore 5.4:      Learn → Consolidate → Adapt → Learn → ...  │
-│                           ↑______________|                       │
-│                                                                 │
-│  KEY MECHANISMS:                                                │
-│  ─────────────────────────────────────────────────────────────  │
-│  • Elastic Weight Consolidation (EWC) for encoder               │
-│  • Replay-based consolidation during "sleep" cycles             │
-│  • Progressive neural networks for new domains                  │
-│  • Meta-learning for rapid adaptation                           │
-│                                                                 │
-└─────────────────────────────────────────────────────────────────┘
-```
-
----
-
-## Integration Priorities
-
-### Agent Frameworks
-| Framework | Priority | Use Case |
-|-----------|----------|----------|
-| Open Claw | ⭐⭐⭐⭐⭐ | Primary use case, deep integration |
-| LangChain | ⭐⭐⭐⭐ | Memory provider plugin |
-| CrewAI | ⭐⭐⭐⭐ | Shared memory between agents |
-| AutoGen | ⭐⭐⭐ | Conversation memory backend |
-| LlamaIndex | ⭐⭐⭐ | Vector store adapter |
-
-### AI Platforms
-| Platform | Priority | Integration Type |
-|----------|----------|------------------|
-| Claude (Anthropic) | ⭐⭐⭐⭐⭐ | MCP server (existing) |
-| OpenAI Codex | ⭐⭐⭐⭐⭐ | API + function calling |
-| Ollama | ⭐⭐⭐⭐ | Native memory backend |
-| LM Studio | ⭐⭐⭐ | Plugin architecture |
-| Gemini | ⭐⭐⭐ | API adapter |
-
----
-
-## Research Opportunities
-
-### Academic Collaborations
-| Area | Institutions | Relevance |
-|------|-------------|-----------|
-| Hyperdimensional Computing | Stanford, IBM Research, Redwood Center | Core HDC/VSA theory |
-| Computational Neuroscience | MIT, UCL, KTH | Biological validation |
-| Cognitive Architecture | Carnegie Mellon, University of Michigan | SOAR/ACT-R comparison |
-| Neuromorphic Computing | Intel Labs, ETH Zürich | Hardware acceleration |
-
-### Publication Opportunities
-1. **"Binary HDC for Long-term AI Memory"** - Novel approach to persistent memory
-2. **"Episodic Chaining in Vector Memory Systems"** - Phase 4.3 temporal features
-3. **"XOR Attention Masking for Memory Isolation"** - Project isolation innovation
-4. **"Bayesian LTP in Artificial Memory Systems"** - Biological plausibility
-
----
-
-## Status Note
-
-The design explorations above for Multi-Modal Memory (5.0), Emotional Layer (5.1), Working Memory (5.2), Multi-Agent Memory (5.3), and Continual Learning (5.4) informed the Phase 5 and Phase 6 implementations. Many concepts were realized differently than originally envisioned here — see `IMPLEMENTATION_PROGRESS.md` for what was actually built.
-
----
-
-*Last Updated: 2026-03-01*
-*Current Version: 2.0.0*
+*For historical pre-v3 HAIM design notes, see [docs/archive/README.md](archive/README.md).*

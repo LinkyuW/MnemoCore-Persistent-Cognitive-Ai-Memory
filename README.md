@@ -271,8 +271,21 @@ PYTHONPATH=src python benchmarks/consequence_eval.py
 
 ## Documentation & Optional HTTP API
 
-- **v3 Quickstart & Migration**: [docs/AGENT_MEMORY_QUICKSTART.md](docs/AGENT_MEMORY_QUICKSTART.md)
-- **v3 Hybrid Runtime**: [docs/V3_HYBRID_RUNTIME.md](docs/V3_HYBRID_RUNTIME.md)
+- **Quickstart**: [docs/AGENT_MEMORY_QUICKSTART.md](docs/AGENT_MEMORY_QUICKSTART.md)
+- **Architecture**: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
+- **Hybrid Runtime**: [docs/V3_HYBRID_RUNTIME.md](docs/V3_HYBRID_RUNTIME.md)
+- **API Reference**: [docs/API.md](docs/API.md)
+- **CLI Reference**: [docs/CLI.md](docs/CLI.md)
+- **Configuration**: [docs/CONFIGURATION.md](docs/CONFIGURATION.md)
+- **Forgetting & Erasure**: [docs/FORGETTING.md](docs/FORGETTING.md)
+- **Event Ledger & Audit Journal**: [docs/EVENTS.md](docs/EVENTS.md)
+- **Performance & Benchmarks**: [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
+- **Deployment Guide**: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
+- **Integrations (MCP, Claude Code, Codex, FastAPI)**: [docs/AGENT_MEMORY_INTEGRATIONS.md](docs/AGENT_MEMORY_INTEGRATIONS.md)
+- **Roadmap**: [docs/ROADMAP.md](docs/ROADMAP.md)
+- **Test Lanes & CI**: [docs/TEST_LANES.md](docs/TEST_LANES.md)
+- **Glossary**: [docs/GLOSSARY.md](docs/GLOSSARY.md)
+- **Archived Pre-v3 Notes**: [docs/archive/README.md](docs/archive/README.md)
 - **Optional v3 REST API**: install `pip install "mnemocore[server]"` and construct `mnemocore.api.create_v3_app(sqlite_path, scope_authorizer=...)`.
 
 ## License
