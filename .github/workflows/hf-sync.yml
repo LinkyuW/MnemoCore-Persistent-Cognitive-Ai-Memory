@@ -136,7 +136,7 @@ jobs:
           )
           print(f"Synced Granis87/MnemoCore: {commit_info}")
 
-      - name: Deploy interactive Gradio Space to Hugging Face
+      - name: Deploy interactive Static Space to Hugging Face
         shell: python
         env:
           HF_TOKEN: ${{ secrets.HF_TOKEN }}
@@ -150,9 +150,9 @@ jobs:
           except ImportError:
               from huggingface_hub.utils import HfHubHTTPError
 
-          space_dir = Path("spaces/hf_demo")
+          space_dir = Path("spaces/hf_static")
           if not space_dir.is_dir():
-              print("spaces/hf_demo not found; skipping Hugging Face Space deployment.")
+              print("spaces/hf_static not found; skipping Hugging Face Space deployment.")
               raise SystemExit(0)
 
           token = os.environ.get("HF_TOKEN", "").strip()
@@ -170,7 +170,7 @@ jobs:
               api.create_repo(
                   repo_id="Granis87/MnemoCore-Demo",
                   repo_type="space",
-                  space_sdk="gradio",
+                  space_sdk="static",
                   exist_ok=True,
               )
               space_commit = api.upload_folder(
@@ -178,15 +178,15 @@ jobs:
                   repo_id="Granis87/MnemoCore-Demo",
                   repo_type="space",
                   delete_patterns=["*"],
-                  commit_message=f"Deploy MnemoCore v{version} interactive Gradio demo",
+                  commit_message=f"Deploy MnemoCore v{version} interactive static demo",
               )
               print(f"Deployed Granis87/MnemoCore-Demo: {space_commit}")
           except HfHubHTTPError as exc:
               status = getattr(getattr(exc, "response", None), "status_code", None)
-              if status == 403 or "403" in str(exc):
+              if status in (402, 403) or "402" in str(exc) or "403" in str(exc):
                   print(
                       "::warning::Skipping Granis87/MnemoCore-Demo Space deployment "
-                      f"(HF_TOKEN lacks Space write permissions: {exc})"
+                      f"(HTTP {status}: {exc})"
                   )
               else:
                   raise

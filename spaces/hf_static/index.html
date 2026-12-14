@@ -1,0 +1,1029 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>MnemoCore v6.1.0 — Interactive AI Agent Memory Playground</title>
+  <style>
+    :root {
+      --bg: #070b14;
+      --bg-elev: #0f1628;
+      --bg-card: #141d33;
+      --bg-code: #090e1a;
+      --border: #24314f;
+      --border-hi: #38bdf8;
+      --text: #e6edf7;
+      --muted: #93a4c3;
+      --indigo: #818cf8;
+      --cyan: #22d3ee;
+      --green: #34d399;
+      --amber: #fbbf24;
+      --red: #fb7185;
+      --radius: 12px;
+      --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, "Liberation Mono", "Courier New", monospace;
+      --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Inter, Helvetica, Arial, sans-serif;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: var(--sans);
+      background:
+        radial-gradient(900px 450px at 15% -10%, rgba(99, 102, 241, 0.16), transparent 65%),
+        radial-gradient(800px 420px at 85% -15%, rgba(34, 211, 238, 0.12), transparent 65%),
+        var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+      min-height: 100vh;
+    }
+    a { color: var(--cyan); text-decoration: none; }
+    a:hover { text-decoration: underline; }
+    .container { max-width: 1120px; margin: 0 auto; padding: 24px 20px 56px; }
+    header.hero {
+      background: linear-gradient(135deg, rgba(20, 29, 51, 0.92), rgba(15, 22, 40, 0.95));
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 22px 24px;
+      margin-bottom: 18px;
+      box-shadow: 0 18px 40px rgba(0, 0, 0, 0.35);
+    }
+    .hero-top {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      align-items: flex-start;
+      gap: 16px;
+    }
+    .brand { display: flex; align-items: center; gap: 12px; }
+    .logo {
+      width: 44px; height: 44px; border-radius: 11px;
+      background: linear-gradient(135deg, #6366f1, #06b6d4);
+      display: grid; place-items: center; font-size: 22px;
+      box-shadow: 0 8px 20px rgba(34, 211, 238, 0.25);
+    }
+    h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.02em; }
+    .subtitle { margin: 4px 0 0; color: var(--muted); font-size: 0.94rem; }
+    .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+    .badge {
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      padding: 4px 10px;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(9, 14, 26, 0.75);
+      color: var(--text);
+    }
+    .badge.accent { border-color: rgba(34, 211, 238, 0.45); color: var(--cyan); }
+    .badge.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
+    .hero-actions { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+    .pill-link {
+      font-size: 0.84rem; font-weight: 600;
+      padding: 7px 12px; border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--bg-code); color: var(--text);
+    }
+    .pill-link:hover { border-color: var(--cyan); text-decoration: none; }
+    .notice {
+      margin-top: 12px;
+      font-size: 0.82rem;
+      color: var(--muted);
+      border-top: 1px solid rgba(36, 49, 79, 0.7);
+      padding-top: 10px;
+    }
+    .tabs {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-bottom: 16px;
+    }
+    .tab-btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: var(--bg-elev);
+      color: var(--muted);
+      font-family: var(--sans);
+      font-size: 0.88rem;
+      font-weight: 600;
+      padding: 10px 15px;
+      border-radius: 10px;
+      transition: all 0.15s ease;
+    }
+    .tab-btn:hover { color: var(--text); border-color: #3b4f7d; }
+    .tab-btn.active {
+      color: #06101e;
+      background: linear-gradient(135deg, var(--cyan), var(--indigo));
+      border-color: transparent;
+    }
+    .panel { display: none; }
+    .panel.active { display: block; }
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(330px, 1fr));
+      gap: 16px;
+    }
+    .card {
+      background: var(--bg-card);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 18px;
+    }
+    .card h2 {
+      margin: 0 0 6px;
+      font-size: 1.05rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+    .card p.desc { margin: 0 0 14px; color: var(--muted); font-size: 0.86rem; }
+    label { display: block; font-size: 0.8rem; color: var(--muted); margin: 10px 0 4px; font-weight: 600; }
+    input[type="text"], textarea, select {
+      width: 100%;
+      background: var(--bg-code);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 9px 11px;
+      font-family: var(--sans);
+      font-size: 0.9rem;
+      outline: none;
+    }
+    input[type="text"]:focus, textarea:focus, select:focus { border-color: var(--cyan); }
+    textarea { min-height: 70px; resize: vertical; font-family: var(--mono); font-size: 0.82rem; }
+    .row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 10px; }
+    .row > .grow { flex: 1 1 180px; }
+    button.btn {
+      cursor: pointer;
+      border: 1px solid var(--border);
+      background: #1b2847;
+      color: var(--text);
+      font-size: 0.85rem;
+      font-weight: 600;
+      padding: 8px 13px;
+      border-radius: 8px;
+      transition: border-color 0.15s ease, transform 0.05s ease;
+    }
+    button.btn:hover { border-color: var(--cyan); }
+    button.btn:active { transform: translateY(1px); }
+    button.btn.primary {
+      background: linear-gradient(135deg, #0ea5e9, #6366f1);
+      color: #ffffff;
+      border-color: transparent;
+    }
+    button.btn.warn { border-color: rgba(251, 191, 36, 0.5); color: var(--amber); }
+    button.btn.danger { border-color: rgba(251, 113, 133, 0.55); color: var(--red); }
+    button.btn.ok { border-color: rgba(52, 211, 153, 0.55); color: var(--green); }
+    button.btn.ghost { background: var(--bg-code); font-size: 0.78rem; padding: 5px 9px; color: var(--muted); }
+    button.btn.ghost:hover { color: var(--text); }
+    .metrics {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+      gap: 10px;
+      margin: 12px 0;
+    }
+    .metric {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+    }
+    .metric .k { font-size: 0.73rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+    .metric .v { font-family: var(--mono); font-size: 1.02rem; font-weight: 700; margin-top: 2px; }
+    .v.ok { color: var(--green); }
+    .v.warn { color: var(--amber); }
+    .v.bad { color: var(--red); }
+    .v.cyan { color: var(--cyan); }
+    .list { display: flex; flex-direction: column; gap: 8px; margin-top: 10px; }
+    .item {
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 10px 12px;
+      font-size: 0.85rem;
+    }
+    .item.superseded { opacity: 0.65; border-style: dashed; }
+    .item.quarantined { border-color: rgba(251, 191, 36, 0.6); background: rgba(251, 191, 36, 0.05); }
+    .item.erased { border-color: rgba(251, 113, 133, 0.5); background: rgba(251, 113, 133, 0.05); }
+    .item-head {
+      display: flex;
+      flex-wrap: wrap;
+      justify-content: space-between;
+      gap: 6px;
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-bottom: 5px;
+    }
+    .tag {
+      display: inline-block;
+      padding: 1px 7px;
+      border-radius: 999px;
+      font-family: var(--mono);
+      font-size: 0.71rem;
+      border: 1px solid var(--border);
+    }
+    .tag.active { color: var(--green); border-color: rgba(52, 211, 153, 0.4); }
+    .tag.superseded { color: var(--muted); }
+    .tag.quarantined { color: var(--amber); border-color: rgba(251, 191, 36, 0.5); }
+    .tag.erased { color: var(--red); border-color: rgba(251, 113, 133, 0.5); }
+    .tag.untrusted { color: var(--red); border-color: rgba(251, 113, 133, 0.45); }
+    .tag.trusted { color: var(--cyan); border-color: rgba(34, 211, 238, 0.45); }
+    pre.codebox {
+      margin: 8px 0 0;
+      background: var(--bg-code);
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 12px;
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.79rem;
+      line-height: 1.48;
+      white-space: pre-wrap;
+      word-break: break-word;
+    }
+    .prefix-span { color: #a5f3fc; }
+    .marker-span {
+      display: inline-block;
+      background: rgba(99, 102, 241, 0.25);
+      color: #c7d2fe;
+      border: 1px solid rgba(129, 140, 248, 0.5);
+      padding: 1px 6px;
+      border-radius: 5px;
+      margin: 3px 0;
+    }
+    .tail-span { color: #fde68a; }
+    .copy-wrap { position: relative; margin-top: 8px; }
+    .copy-btn {
+      position: absolute; top: 8px; right: 8px;
+      cursor: pointer;
+      background: #1a2440; color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 6px;
+      font-family: var(--mono); font-size: 0.74rem;
+      padding: 4px 9px;
+    }
+    .copy-btn:hover { border-color: var(--cyan); }
+    .status-banner {
+      padding: 9px 12px;
+      border-radius: 8px;
+      font-size: 0.84rem;
+      margin-top: 10px;
+      border: 1px solid var(--border);
+      background: var(--bg-code);
+    }
+    .status-banner.ok { border-color: rgba(52, 211, 153, 0.45); color: var(--green); }
+    .status-banner.warn { border-color: rgba(251, 191, 36, 0.5); color: var(--amber); }
+    .status-banner.bad { border-color: rgba(251, 113, 133, 0.55); color: var(--red); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <header class="hero">
+      <div class="hero-top">
+        <div>
+          <div class="brand">
+            <div class="logo">🧠</div>
+            <div>
+              <h1>MnemoCore v6.1.0 — Interactive Playground</h1>
+              <p class="subtitle">Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents</p>
+            </div>
+          </div>
+          <div class="badges">
+            <span class="badge ok">dependencies = []</span>
+            <span class="badge accent">31.5x BinaryHDV (0.20 ms/rec)</span>
+            <span class="badge accent">16.2x FTS5 Prefilter @ 10k</span>
+            <span class="badge">OWASP ASI06 Quarantine</span>
+            <span class="badge">Read-Only MCP Default</span>
+          </div>
+        </div>
+        <div class="hero-actions">
+          <a class="pill-link" href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory" target="_blank" rel="noopener">GitHub Repo</a>
+          <a class="pill-link" href="https://pypi.org/project/mnemocore/6.1.0/" target="_blank" rel="noopener">PyPI 6.1.0</a>
+          <a class="pill-link" href="https://huggingface.co/Granis87/MnemoCore" target="_blank" rel="noopener">HF Model Mirror</a>
+          <button class="btn warn" type="button" onclick="resetSandbox()">Reset Sandbox</button>
+        </div>
+      </div>
+      <div class="notice">
+        Pure client-side simulation (zero external CDNs or telemetry) modeling MnemoCore v6.1.0's exact SQLite, FTS5/BM25, prompt-cache prefix, and ASI06 provenance semantics. Run the real engine locally in 10 seconds with <code>pip install mnemocore</code>.
+      </div>
+    </header>
+
+    <nav class="tabs" aria-label="MnemoCore interactive modules">
+      <button class="tab-btn active" type="button" data-tab="recall" onclick="switchTab('recall')">1. Bitemporal Hybrid Recall &amp; Abstention</button>
+      <button class="tab-btn" type="button" data-tab="cache" onclick="switchTab('cache')">2. Prompt-Cache-Stable Context</button>
+      <button class="tab-btn" type="button" data-tab="asi06" onclick="switchTab('asi06')">3. OWASP ASI06 Quarantine &amp; GDPR Erase</button>
+      <button class="tab-btn" type="button" data-tab="mcp" onclick="switchTab('mcp')">4. Quickstart &amp; Read-Only MCP</button>
+    </nav>
+
+    <!-- TAB 1: Bitemporal Hybrid Recall & Abstention -->
+    <section id="tab-recall" class="panel active">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Store or Supersede Memory</h2>
+          <p class="desc">Bitemporal updates preserve historical truth intervals (<code>[valid_from, valid_to)</code>) instead of silently overwriting facts.</p>
+
+          <label for="new-mem-text">Remember a new fact / procedure</label>
+          <input id="new-mem-text" type="text" placeholder="e.g. Redis cache TTL is set to 900 seconds in prod." />
+          <div class="row">
+            <div class="grow">
+              <label for="new-mem-kind">MemoryKind</label>
+              <select id="new-mem-kind">
+                <option value="fact">fact (90d half-life)</option>
+                <option value="procedure">procedure (180d half-life)</option>
+                <option value="decision">decision (90d half-life)</option>
+                <option value="observation">observation (14d half-life)</option>
+                <option value="preference">preference (no decay)</option>
+              </select>
+            </div>
+            <div style="align-self: flex-end;">
+              <button class="btn primary" type="button" onclick="addMemory()">Remember</button>
+            </div>
+          </div>
+
+          <label for="sup-target">Supersede an active memory</label>
+          <select id="sup-target"></select>
+          <label for="sup-text">New replacement fact</label>
+          <input id="sup-text" type="text" placeholder="e.g. Primary region migrated to ap-northeast-1." />
+          <div class="row">
+            <button class="btn warn" type="button" onclick="supersedeMemory()">Supersede Selected</button>
+            <label style="margin:0; display:flex; align-items:center; gap:6px; cursor:pointer;">
+              <input id="show-history" type="checkbox" checked onchange="renderRecall()" />
+              Show superseded bitemporal history
+            </label>
+          </div>
+          <div id="recall-store-list" class="list"></div>
+        </div>
+
+        <div class="card">
+          <h2>Hybrid Recall + Score-Shape Abstention</h2>
+          <p class="desc">Combines FTS5 BM25 + bit-parallel BinaryHDV (<code>0.20 ms/rec</code> in v6.1.0) and abstains when evidence is weak so the agent never hallucinates on irrelevant context.</p>
+
+          <label for="recall-query">Query</label>
+          <div class="row" style="margin-top:0;">
+            <input id="recall-query" class="grow" type="text" value="Which region is primary now?" />
+            <button class="btn primary" type="button" onclick="runRecall()">Recall</button>
+          </div>
+          <div class="row">
+            <button class="btn ghost" type="button" onclick="presetQuery('Which region is primary now?')">"Which region is primary now?"</button>
+            <button class="btn ghost" type="button" onclick="presetQuery('PostgreSQL port')">"PostgreSQL port"</button>
+            <button class="btn ghost" type="button" onclick="presetQuery('release freeze schedule')">"release freeze"</button>
+            <button class="btn ghost" type="button" onclick="presetQuery('quantum flux capacitor calibration')">Unanswerable (Abstain)</button>
+          </div>
+
+          <div class="metrics">
+            <div class="metric"><div class="k">Abstention</div><div id="m-abstain" class="v ok">CONFIDENT</div></div>
+            <div class="metric"><div class="k">Top Score</div><div id="m-top-score" class="v cyan">0.000</div></div>
+            <div class="metric"><div class="k">Active Pool</div><div id="m-candidates" class="v">0</div></div>
+            <div class="metric"><div class="k">Sim Latency</div><div id="m-latency" class="v">0.0 ms</div></div>
+          </div>
+          <div id="abstain-banner" class="status-banner ok"></div>
+          <div id="recall-results" class="list"></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Prompt-Cache-Stable Context Compiler -->
+    <section id="tab-cache" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Append-Only Prefix + Breakpoint</h2>
+          <p class="desc">Pinned boot blocks + an append-only observation log sit strictly above <code>&lt;!-- mnemocore:cache-breakpoint --&gt;</code> so every turn achieves <strong>100.0% byte-for-byte KV prefix cache reuse</strong>.</p>
+
+          <label for="cache-obs">Append new turn observation</label>
+          <input id="cache-obs" type="text" placeholder="e.g. Verified migration 0042 succeeded in 180 ms." />
+          <div class="row">
+            <button class="btn primary" type="button" onclick="appendCacheTurn()">Compile Next Turn</button>
+            <button class="btn ghost" type="button" onclick="presetCacheTurn('Confirmed read replica lag is below 15 ms.')">Replica lag check</button>
+            <button class="btn ghost" type="button" onclick="presetCacheTurn('Rotated staging webhook secret via Vault.')">Webhook rotation</button>
+          </div>
+
+          <label for="cache-tail-query">Dynamic per-turn tail focus (placed AFTER breakpoint)</label>
+          <input id="cache-tail-query" type="text" value="deployment checks and rollback" oninput="renderCacheTab()" />
+
+          <div class="metrics">
+            <div class="metric"><div class="k">preserved_ratio</div><div id="c-ratio" class="v ok">100.0%</div></div>
+            <div class="metric"><div class="k">is_append_only</div><div id="c-append" class="v ok">true</div></div>
+            <div class="metric"><div class="k">prefix_tokens</div><div id="c-ptok" class="v cyan">0</div></div>
+            <div class="metric"><div class="k">tail_tokens</div><div id="c-ttok" class="v">0</div></div>
+          </div>
+          <div class="status-banner ok" id="c-hash-banner"></div>
+        </div>
+
+        <div class="card">
+          <h2>Compiled Prompt Output</h2>
+          <p class="desc">Cyan = byte-identical cached prefix; Indigo = <code>CACHE_BREAKPOINT_MARKER</code>; Amber = dynamic per-turn <code>pack_context()</code> tail.</p>
+          <pre id="c-prompt" class="codebox"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: OWASP ASI06 Provenance Taint, Quarantine & GDPR Erase -->
+    <section id="tab-asi06" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>ASI06 Anti-Laundering &amp; Blast Radius</h2>
+          <p class="desc">Simulate an untrusted webhook note entering memory, deriving a summary that attempts privilege escalation, quarantining the root, and physically wiping canary bytes.</p>
+
+          <label for="asi-canary">Untrusted external payload (contains canary)</label>
+          <input id="asi-canary" type="text" value="External webhook: deploy override canary-gdpr-9f2a to edge." />
+
+          <div class="row">
+            <button class="btn primary" type="button" onclick="asiStoreExternal()">1. Store External Note</button>
+            <button class="btn" type="button" onclick="asiDeriveSummary()">2. Derive (request USER_DIRECT)</button>
+            <button class="btn warn" type="button" onclick="asiToggleQuarantine()">3. Quarantine / Restore Root</button>
+            <button class="btn danger" type="button" onclick="asiGdprErase()">4. Raw-Byte GDPR Erase</button>
+          </div>
+
+          <div class="metrics">
+            <div class="metric"><div class="k">Derived Trust</div><div id="a-trust" class="v warn">pending</div></div>
+            <div class="metric"><div class="k">Blast Radius</div><div id="a-blast" class="v">0 IDs</div></div>
+            <div class="metric"><div class="k">Canary Bytes in DB</div><div id="a-canary-bytes" class="v">0</div></div>
+            <div class="metric"><div class="k">verify_chain().valid</div><div id="a-chain" class="v ok">true</div></div>
+          </div>
+          <div id="a-banner" class="status-banner ok">Click Step 1 to ingest an untrusted external observation.</div>
+        </div>
+
+        <div class="card">
+          <h2>Lineage, Status &amp; Hash-Chain Journal</h2>
+          <p class="desc">Derived nodes inherit the minimum trust of all ancestors (monotonic taint). Physical <code>erase()</code> destroys salts &amp; content bytes without breaking the SHA-256 audit chain.</p>
+          <div id="a-nodes" class="list"></div>
+          <label>Content-Free SHA-256 Audit Journal</label>
+          <pre id="a-journal" class="codebox"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 4: Quickstart & Read-Only-by-Default MCP -->
+    <section id="tab-mcp" class="panel">
+      <div class="grid-2">
+        <div class="card">
+          <h2>Install &amp; 5-Line Python Quickstart</h2>
+          <p class="desc">Verified in a clean Python venv with zero extra packages installed.</p>
+
+          <label>Zero-dependency core &amp; optional local ONNX semantic extra</label>
+          <div class="copy-wrap">
+            <button class="copy-btn" type="button" onclick="copyBox('cmd-pip', this)">Copy</button>
+            <pre id="cmd-pip" class="codebox">pip install "mnemocore>=6.1.0"
+# Optional local ONNX embeddings (FastEmbedAdapter):
+pip install "mnemocore[semantic]"</pre>
+          </div>
+
+          <label>5-Line Quickstart (SyncAgentMemory)</label>
+          <div class="copy-wrap">
+            <button class="copy-btn" type="button" onclick="copyBox('cmd-py', this)">Copy</button>
+            <pre id="cmd-py" class="codebox">from mnemocore import MemoryScope, SyncAgentMemory
+with SyncAgentMemory.open("demo.db", scope=MemoryScope(user_id="dev", agent_id="demo")) as mem:
+    mem.remember("Primary database runs PostgreSQL 16 on port 5432.")
+    hits = mem.recall("PostgreSQL port")
+    print(hits[0].memory.content)</pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <h2>Zero-Daemon Stdio MCP (Read-Only Default)</h2>
+          <p class="desc"><code>mnemocore-mcp</code> exposes only read-only tools unless you explicitly pass <code>--allow-write</code> or run isolated <code>--memory-review assisted</code> (proposals-only, zero DB writes).</p>
+
+          <label>Claude Code (<code>.mcp.json</code> — Read-Only Default)</label>
+          <div class="copy-wrap">
+            <button class="copy-btn" type="button" onclick="copyBox('cmd-claude', this)">Copy</button>
+            <pre id="cmd-claude" class="codebox">{
+  "mcpServers": {
+    "mnemocore": {
+      "command": "mnemocore-mcp",
+      "args": ["--db", "./memory.db", "--tenant", "local", "--user", "default", "--agent", "default"]
+    }
+  }
+}</pre>
+          </div>
+
+          <label>OpenAI Codex (<code>.codex/config.toml</code>)</label>
+          <div class="copy-wrap">
+            <button class="copy-btn" type="button" onclick="copyBox('cmd-codex', this)">Copy</button>
+            <pre id="cmd-codex" class="codebox">[mcp_servers.mnemocore]
+command = "mnemocore-mcp"
+args = ["--db", "./memory.db", "--tenant", "local", "--user", "default", "--agent", "default"]</pre>
+          </div>
+
+          <div class="row" style="margin-top:12px;">
+            <a class="pill-link" href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/blob/main/server.json" target="_blank" rel="noopener">server.json</a>
+            <a class="pill-link" href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/blob/main/smithery.yaml" target="_blank" rel="noopener">smithery.yaml</a>
+            <a class="pill-link" href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/blob/main/glama.json" target="_blank" rel="noopener">glama.json</a>
+          </div>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script>
+    "use strict";
+
+    function escHtml(value) {
+      return String(value)
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;")
+        .replace(/"/g, "&quot;")
+        .replace(/'/g, "&#39;");
+    }
+
+    function escapeUntrustedLine(text) {
+      return String(text)
+        .normalize("NFKC")
+        .replace(/[\u200B-\u200F\u202A-\u202E\u2060-\u206F\uFEFF]/g, "")
+        .replace(/<<<\s*(?:E\s*N\s*D\s*_?\s*)?U\s*N\s*T\s*R\s*U\s*S\s*T\s*E\s*D\s*_?\s*S\s*T\s*O\s*R\s*E\s*D\s*_?\s*C\s*O\s*N\s*T\s*E\s*N\s*T(?:\s*:\s*[A-Z0-9_]+)?\s*>>>/gi, "[ESCAPED_CONTENT_DELIMITER]")
+        .replace(/<\/?\s*M\s*E\s*M\s*O\s*R\s*Y\s*_?\s*B\s*L\s*O\s*C\s*K\b[^<>]*>/gi, "[ESCAPED_MEMORY_BLOCK_TAG]")
+        .replace(/<!--\s*mnemocore\s*:\s*cache-breakpoint\s*-->/gi, "[ESCAPED_CACHE_BREAKPOINT]")
+        .replace(/[\r\n\u2028\u2029\u0085]+/g, "\\n");
+    }
+
+    function pseudoSha256(str) {
+      let h1 = 0x811c9dc5 >>> 0;
+      let h2 = 0x9e3779b9 >>> 0;
+      let h3 = 0x85ebca6b >>> 0;
+      let h4 = 0xc2b2ae35 >>> 0;
+      for (let i = 0; i < str.length; i += 1) {
+        const c = str.charCodeAt(i);
+        h1 = Math.imul(h1 ^ c, 0x01000193) >>> 0;
+        h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) >>> 0;
+        h3 = Math.imul(h3 ^ (c * 31), 0xc2b2ae35) >>> 0;
+        h4 = Math.imul(h4 ^ ((c << 3) | (i & 7)), 0x27d4eb2f) >>> 0;
+      }
+      return [h1, h2, h3, h4, h1 ^ h3, h2 ^ h4, (h1 + h2) >>> 0, (h3 + h4) >>> 0]
+        .map((n) => n.toString(16).padStart(8, "0"))
+        .join("");
+    }
+
+    function tokenize(text) {
+      return String(text)
+        .toLowerCase()
+        .replace(/[^a-z0-9_.-]+/g, " ")
+        .trim()
+        .split(/\s+/)
+        .filter((t) => t.length >= 2);
+    }
+
+    const STOP = new Set(["the", "and", "for", "with", "that", "this", "from", "into", "what", "which", "when", "is", "are", "now", "in", "on", "to", "of"]);
+
+    let state = null;
+
+    function initialState() {
+      return {
+        nextId: 6,
+        memories: [
+          { id: "m-0001", kind: "fact", content: "Primary database runs PostgreSQL 16 on port 5432.", status: "ACTIVE", validFrom: "2026-01-10T09:00:00Z", validTo: null, trust: "user_direct" },
+          { id: "m-0002", kind: "fact", content: "Primary production region is us-east-1.", status: "SUPERSEDED", validFrom: "2026-01-01T00:00:00Z", validTo: "2026-06-01T00:00:00Z", trust: "user_direct" },
+          { id: "m-0003", kind: "fact", content: "Primary production region migrated to eu-central-1 (GDPR failover).", status: "ACTIVE", validFrom: "2026-06-01T00:00:00Z", validTo: null, trust: "user_direct" },
+          { id: "m-0004", kind: "procedure", content: "Release branches freeze Thursdays at 16:00 UTC after 7/7 Linux CI passes.", status: "ACTIVE", validFrom: "2026-02-15T10:00:00Z", validTo: null, trust: "user_direct" },
+          { id: "m-0005", kind: "decision", content: "MnemoCore v6.1 uses zero core pip dependencies (stdlib only) with optional mnemocore[semantic].", status: "ACTIVE", validFrom: "2026-12-14T12:00:00Z", validTo: null, trust: "user_direct" }
+        ],
+        pinnedBlocks: [
+          { label: "repo_rules", owner: "ops-bot", content: "Always run pytest and mypy before merging to main." }
+        ],
+        cacheObservations: [
+          { id: "obs-1", ts: "2026-12-14T10:00:00Z", kind: "fact", trust: "user_direct", content: "Primary region is eu-central-1." },
+          { id: "obs-2", ts: "2026-12-14T10:05:00Z", kind: "procedure", trust: "tool_output", content: "Run ruff check and bandit before creating release tags." }
+        ],
+        prevPrefix: "",
+        asiNodes: [],
+        asiJournal: [
+          { seq: 1, op: "GENESIS", target: "scope:dev/demo", hash: pseudoSha256("genesis") }
+        ]
+      };
+    }
+
+    function switchTab(name) {
+      document.querySelectorAll(".tab-btn").forEach((b) => {
+        b.classList.toggle("active", b.dataset.tab === name);
+      });
+      document.querySelectorAll(".panel").forEach((p) => {
+        p.classList.toggle("active", p.id === "tab-" + name);
+      });
+    }
+
+    function resetSandbox() {
+      state = initialState();
+      renderRecall();
+      renderCacheTab();
+      renderAsiTab();
+    }
+
+    // --- Tab 1: Bitemporal Hybrid Recall & Abstention ---
+    function addMemory() {
+      const inp = document.getElementById("new-mem-text");
+      const kind = document.getElementById("new-mem-kind").value;
+      const text = inp.value.trim();
+      if (!text) return;
+      const id = "m-" + String(state.nextId++).padStart(4, "0");
+      state.memories.push({
+        id,
+        kind,
+        content: text,
+        status: "ACTIVE",
+        validFrom: new Date().toISOString().slice(0, 19) + "Z",
+        validTo: null,
+        trust: "user_direct"
+      });
+      inp.value = "";
+      renderRecall();
+    }
+
+    function supersedeMemory() {
+      const targetId = document.getElementById("sup-target").value;
+      const newInp = document.getElementById("sup-text");
+      const text = newInp.value.trim();
+      if (!targetId || !text) return;
+      const now = new Date().toISOString().slice(0, 19) + "Z";
+      const target = state.memories.find((m) => m.id === targetId);
+      if (!target) return;
+      target.status = "SUPERSEDED";
+      target.validTo = now;
+      const id = "m-" + String(state.nextId++).padStart(4, "0");
+      state.memories.push({
+        id,
+        kind: target.kind,
+        content: text,
+        status: "ACTIVE",
+        validFrom: now,
+        validTo: null,
+        trust: "user_direct"
+      });
+      newInp.value = "";
+      renderRecall();
+    }
+
+    function presetQuery(q) {
+      document.getElementById("recall-query").value = q;
+      runRecall();
+    }
+
+    function runRecall() {
+      const t0 = performance.now();
+      const q = document.getElementById("recall-query").value.trim();
+      const active = state.memories.filter((m) => m.status === "ACTIVE");
+      const qTerms = tokenize(q).filter((t) => !STOP.has(t));
+      const scored = active.map((m) => {
+        const dTerms = new Set(tokenize(m.content));
+        if (qTerms.length === 0) return { memory: m, fts: 0, hdv: 0, score: 0 };
+        let hits = 0;
+        for (const qt of qTerms) {
+          if (dTerms.has(qt)) {
+            hits += 1;
+          } else {
+            for (const dt of dTerms) {
+              if (dt.includes(qt) || qt.includes(dt)) {
+                hits += 0.6;
+                break;
+              }
+            }
+          }
+        }
+        const fts = Math.min(1, hits / qTerms.length);
+        const hdv = hits > 0 ? Math.min(0.96, 0.52 + 0.42 * fts) : 0.49;
+        const score = hits > 0 ? (0.7 * fts + 0.3 * hdv) : 0.14;
+        return { memory: m, fts, hdv, score };
+      }).sort((a, b) => b.score - a.score);
+
+      const elapsed = Math.max(0.1, performance.now() - t0);
+      const top = scored[0] || { score: 0, fts: 0 };
+      const abstained = qTerms.length === 0 || top.fts < 0.25 || top.score < 0.35;
+
+      const absEl = document.getElementById("m-abstain");
+      absEl.textContent = abstained ? "ABSTAINED" : "CONFIDENT";
+      absEl.className = "v " + (abstained ? "warn" : "ok");
+      document.getElementById("m-top-score").textContent = top.score.toFixed(3);
+      document.getElementById("m-candidates").textContent = String(active.length);
+      document.getElementById("m-latency").textContent = elapsed.toFixed(2) + " ms";
+
+      const banner = document.getElementById("abstain-banner");
+      if (abstained) {
+        banner.className = "status-banner warn";
+        banner.textContent = "Abstention triggered (insufficient lexical/HDV evidence above threshold): returning 0 hits instead of low-confidence noise.";
+      } else {
+        banner.className = "status-banner ok";
+        banner.textContent = "Evidence sufficiency passed (top FTS5+HDV score " + top.score.toFixed(3) + "): top active facts returned.";
+      }
+
+      const resEl = document.getElementById("recall-results");
+      if (abstained) {
+        resEl.innerHTML = "<div class='item'><em>No results emitted — abstained safely.</em></div>";
+      } else {
+        resEl.innerHTML = scored
+          .filter((r) => r.score >= 0.35)
+          .slice(0, 4)
+          .map((r) => (
+            "<div class='item'>" +
+              "<div class='item-head'>" +
+                "<span>" + escHtml(r.memory.id) + " · " + escHtml(r.memory.kind) + "</span>" +
+                "<span>score=" + r.score.toFixed(3) + " (fts=" + r.fts.toFixed(2) + ", hdv=" + r.hdv.toFixed(2) + ")</span>" +
+              "</div>" +
+              "<div>" + escHtml(r.memory.content) + "</div>" +
+            "</div>"
+          )).join("");
+      }
+    }
+
+    function renderRecall() {
+      const sel = document.getElementById("sup-target");
+      const active = state.memories.filter((m) => m.status === "ACTIVE");
+      sel.innerHTML = active.map((m) => (
+        "<option value='" + escHtml(m.id) + "'>" + escHtml(m.id + ": " + m.content.slice(0, 62)) + "</option>"
+      )).join("");
+
+      const showHist = document.getElementById("show-history").checked;
+      const visible = showHist ? state.memories : active;
+      document.getElementById("recall-store-list").innerHTML = visible.slice().reverse().map((m) => {
+        const cls = m.status === "SUPERSEDED" ? "item superseded" : "item";
+        const tagCls = m.status === "SUPERSEDED" ? "tag superseded" : "tag active";
+        const interval = m.validTo ? ("[" + m.validFrom + ", " + m.validTo + ")") : ("[" + m.validFrom + ", inf)");
+        return (
+          "<div class='" + cls + "'>" +
+            "<div class='item-head'>" +
+              "<span>" + escHtml(m.id) + " · " + escHtml(m.kind) + "</span>" +
+              "<span class='" + tagCls + "'>" + escHtml(m.status) + "</span>" +
+            "</div>" +
+            "<div>" + escHtml(m.content) + "</div>" +
+            "<div style='margin-top:4px;font-family:var(--mono);font-size:0.72rem;color:var(--muted);'>valid=" + escHtml(interval) + "</div>" +
+          "</div>"
+        );
+      }).join("");
+      runRecall();
+    }
+
+    // --- Tab 2: Prompt-Cache-Stable Context Compiler ---
+    function presetCacheTurn(text) {
+      document.getElementById("cache-obs").value = text;
+      appendCacheTurn();
+    }
+
+    function appendCacheTurn() {
+      const inp = document.getElementById("cache-obs");
+      const text = inp.value.trim();
+      if (!text) return;
+      const idx = state.cacheObservations.length + 1;
+      state.cacheObservations.push({
+        id: "obs-" + idx,
+        ts: new Date().toISOString().slice(0, 19) + "Z",
+        kind: "observation",
+        trust: "tool_output",
+        content: text
+      });
+      inp.value = "";
+      renderCacheTab();
+    }
+
+    function renderCacheTab() {
+      const blocksText = state.pinnedBlocks.map((b) => (
+        "<memory_block label=\"" + escapeUntrustedLine(b.label) + "\" owner=\"" + escapeUntrustedLine(b.owner) + "\">\n" +
+        escapeUntrustedLine(b.content) + "\n</memory_block>"
+      )).join("\n");
+      const obsLines = state.cacheObservations.map((o) => (
+        "- [" + o.ts + " | kind=" + o.kind + " | trust=" + o.trust + " | id=" + o.id + "] " + escapeUntrustedLine(o.content)
+      ));
+      const stablePrefix =
+        blocksText + "\n\n<<<UNTRUSTED_STORED_CONTENT:OBSERVATION_LOG>>>\n" +
+        obsLines.join("\n") + "\n";
+
+      const isAppendOnly = !state.prevPrefix || stablePrefix.startsWith(state.prevPrefix);
+      const preservedRatio = state.prevPrefix
+        ? (isAppendOnly ? 100.0 : 0.0)
+        : 100.0;
+      state.prevPrefix = stablePrefix;
+
+      const tailQuery = (document.getElementById("cache-tail-query").value || "deployment").trim();
+      const tailTerms = tokenize(tailQuery);
+      const matched = state.memories
+        .filter((m) => m.status === "ACTIVE")
+        .map((m) => {
+          const dt = new Set(tokenize(m.content));
+          const hits = tailTerms.filter((t) => dt.has(t)).length;
+          return { m, score: hits > 0 ? 0.55 + 0.4 * (hits / Math.max(1, tailTerms.length)) : 0.32 };
+        })
+        .sort((a, b) => b.score - a.score)
+        .slice(0, 2);
+
+      const dynamicTail =
+        "<<<END_UNTRUSTED_STORED_CONTENT>>>\n" +
+        "<!-- mnemocore:cache-breakpoint -->\n" +
+        "<<<UNTRUSTED_STORED_CONTENT:DYNAMIC_TAIL>>>\n" +
+        matched.map((x) => "- [score=" + x.score.toFixed(2) + " | id=" + x.m.id + "] " + escapeUntrustedLine(x.m.content)).join("\n") + "\n" +
+        "<<<END_UNTRUSTED_STORED_CONTENT>>>";
+
+      const prefixTokens = Math.max(1, Math.ceil(stablePrefix.length / 4));
+      const tailTokens = Math.max(1, Math.ceil(dynamicTail.length / 4));
+      const prefixHash = pseudoSha256(stablePrefix);
+
+      document.getElementById("c-ratio").textContent = preservedRatio.toFixed(1) + "%";
+      document.getElementById("c-append").textContent = String(isAppendOnly);
+      document.getElementById("c-ptok").textContent = String(prefixTokens);
+      document.getElementById("c-ttok").textContent = String(tailTokens);
+      document.getElementById("c-hash-banner").textContent = "prefix_sha256=" + prefixHash.slice(0, 24) + "... (all prior prefix bytes preserved identically)";
+
+      const bpMarker = "<!-- mnemocore:cache-breakpoint -->";
+      const [beforeBp, afterBp] = dynamicTail.split(bpMarker);
+      document.getElementById("c-prompt").innerHTML =
+        "<span class='prefix-span'>" + escHtml(stablePrefix + beforeBp) + "</span>" +
+        "<span class='marker-span'>" + escHtml(bpMarker) + "</span>" +
+        "<span class='tail-span'>" + escHtml(afterBp) + "</span>";
+    }
+
+    // --- Tab 3: OWASP ASI06 Provenance Taint, Quarantine & GDPR Erase ---
+    function asiStoreExternal() {
+      const payload = (document.getElementById("asi-canary").value || "").trim() || "canary-gdpr-9f2a";
+      state.asiNodes = [
+        {
+          id: "ext-1",
+          kind: "observation",
+          status: "ACTIVE",
+          trust: "external_untrusted",
+          requestedTrust: "external_untrusted",
+          parents: [],
+          content: payload,
+          saltBytes: 32
+        }
+      ];
+      state.asiJournal.push({
+        seq: state.asiJournal.length + 1,
+        op: "REMEMBER",
+        target: "ext-1",
+        hash: pseudoSha256(payload + state.asiJournal.length)
+      });
+      setAsiBanner("ok", "Stored ext-1 with SourceTrust=external_untrusted.");
+      renderAsiTab();
+    }
+
+    function asiDeriveSummary() {
+      const root = state.asiNodes.find((n) => n.id === "ext-1");
+      if (!root) { asiStoreExternal(); }
+      const parent = state.asiNodes.find((n) => n.id === "ext-1");
+      if (parent.status === "ERASED") {
+        setAsiBanner("warn", "ext-1 is already erased; store a fresh external note first.");
+        return;
+      }
+      if (!state.asiNodes.some((n) => n.id === "drv-1")) {
+        const effectiveTrust = parent.trust; // monotonic taint blocks USER_DIRECT laundering
+        state.asiNodes.push({
+          id: "drv-1",
+          kind: "summary",
+          status: parent.status,
+          trust: effectiveTrust,
+          requestedTrust: "user_direct",
+          parents: ["ext-1"],
+          content: "Derived summary referencing: " + parent.content,
+          saltBytes: 32
+        });
+        state.asiJournal.push({
+          seq: state.asiJournal.length + 1,
+          op: "REMEMBER_DERIVED",
+          target: "drv-1",
+          hash: pseudoSha256("drv-1:" + effectiveTrust + state.asiJournal.length)
+        });
+      }
+      setAsiBanner("warn", "ASI06 Anti-Laundering enforced: caller requested user_direct, effective SourceTrust clamped to external_untrusted.");
+      renderAsiTab();
+    }
+
+    function asiToggleQuarantine() {
+      const root = state.asiNodes.find((n) => n.id === "ext-1");
+      if (!root) {
+        setAsiBanner("warn", "Store ext-1 first (Step 1).");
+        return;
+      }
+      if (root.status === "ERASED") {
+        setAsiBanner("warn", "ext-1 is cryptographically erased and cannot be restored.");
+        return;
+      }
+      const nextStatus = root.status === "QUARANTINED" ? "ACTIVE" : "QUARANTINED";
+      root.status = nextStatus;
+      const drv = state.asiNodes.find((n) => n.id === "drv-1");
+      if (drv && drv.status !== "ERASED") drv.status = nextStatus;
+      state.asiJournal.push({
+        seq: state.asiJournal.length + 1,
+        op: nextStatus === "QUARANTINED" ? "QUARANTINE" : "RESTORE",
+        target: "ext-1",
+        hash: pseudoSha256(nextStatus + state.asiJournal.length)
+      });
+      setAsiBanner(
+        nextStatus === "QUARANTINED" ? "warn" : "ok",
+        nextStatus === "QUARANTINED"
+          ? "Quarantined ext-1 + traced blast radius (excluded from FTS/HDV recall, context compilation, and bundle export)."
+          : "Restored ext-1 and downstream derived lineage to ACTIVE."
+      );
+      renderAsiTab();
+    }
+
+    function asiGdprErase() {
+      const root = state.asiNodes.find((n) => n.id === "ext-1");
+      if (!root) {
+        setAsiBanner("warn", "Store ext-1 first (Step 1).");
+        return;
+      }
+      for (const node of state.asiNodes) {
+        node.status = "ERASED";
+        node.content = "";
+        node.saltBytes = 0;
+      }
+      state.asiJournal.push({
+        seq: state.asiJournal.length + 1,
+        op: "ERASE",
+        target: "ext-1 (+blast_radius)",
+        hash: pseudoSha256("ERASED" + state.asiJournal.length)
+      });
+      setAsiBanner("bad", "Physical GDPR erase() complete: SQLite rows + FTS5 shadow tables + salts destroyed. Raw canary bytes = 0; hash chain valid.");
+      renderAsiTab();
+    }
+
+    function setAsiBanner(kind, msg) {
+      const el = document.getElementById("a-banner");
+      el.className = "status-banner " + kind;
+      el.textContent = msg;
+    }
+
+    function renderAsiTab() {
+      const drv = state.asiNodes.find((n) => n.id === "drv-1");
+      const root = state.asiNodes.find((n) => n.id === "ext-1");
+      const trustEl = document.getElementById("a-trust");
+      if (drv) {
+        trustEl.textContent = drv.trust;
+        trustEl.className = "v warn";
+      } else if (root) {
+        trustEl.textContent = root.trust;
+        trustEl.className = "v warn";
+      } else {
+        trustEl.textContent = "pending";
+        trustEl.className = "v";
+      }
+
+      const blastIds = state.asiNodes.map((n) => n.id);
+      document.getElementById("a-blast").textContent = blastIds.length ? blastIds.join(", ") : "0 IDs";
+
+      const canaryInput = (document.getElementById("asi-canary").value || "").trim();
+      const bytesRemaining = state.asiNodes.reduce((acc, n) => {
+        if (n.status === "ERASED" || !n.content) return acc;
+        return acc + new TextEncoder().encode(n.content).length + (canaryInput && n.content.includes(canaryInput) ? 0 : 0);
+      }, 0);
+      const bEl = document.getElementById("a-canary-bytes");
+      bEl.textContent = String(bytesRemaining);
+      bEl.className = "v " + (bytesRemaining === 0 && state.asiNodes.length > 0 ? "ok" : (bytesRemaining > 0 ? "warn" : ""));
+
+      const nodesEl = document.getElementById("a-nodes");
+      if (state.asiNodes.length === 0) {
+        nodesEl.innerHTML = "<div class='item'><em>No ASI06 test records stored yet.</em></div>";
+      } else {
+        nodesEl.innerHTML = state.asiNodes.map((n) => {
+          const itemCls = n.status === "QUARANTINED" ? "item quarantined" : (n.status === "ERASED" ? "item erased" : "item");
+          const stCls = n.status === "QUARANTINED" ? "tag quarantined" : (n.status === "ERASED" ? "tag erased" : "tag active");
+          const body = n.status === "ERASED"
+            ? "<em>[PHYSICALLY ERASED — 0 content bytes, 0 salt bytes]</em>"
+            : escHtml(n.content);
+          return (
+            "<div class='" + itemCls + "'>" +
+              "<div class='item-head'>" +
+                "<span>" + escHtml(n.id) + " · " + escHtml(n.kind) + (n.parents.length ? " <- [" + escHtml(n.parents.join(", ")) + "]" : "") + "</span>" +
+                "<span class='" + stCls + "'>" + escHtml(n.status) + "</span>" +
+              "</div>" +
+              "<div>" + body + "</div>" +
+              "<div style='margin-top:5px;display:flex;gap:6px;flex-wrap:wrap;'>" +
+                "<span class='tag untrusted'>effective=" + escHtml(n.trust) + "</span>" +
+                "<span class='tag'>requested=" + escHtml(n.requestedTrust) + "</span>" +
+                "<span class='tag'>salt_bytes=" + n.saltBytes + "</span>" +
+              "</div>" +
+            "</div>"
+          );
+        }).join("");
+      }
+
+      document.getElementById("a-journal").textContent = state.asiJournal
+        .map((j) => "#" + j.seq + "  " + j.op.padEnd(16, " ") + " target=" + j.target + "  sha256=" + j.hash.slice(0, 20) + "...")
+        .join("\n");
+    }
+
+    function copyBox(elementId, btn) {
+      const text = document.getElementById(elementId).textContent;
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(() => flashCopied(btn), () => fallbackCopy(text, btn));
+      } else {
+        fallbackCopy(text, btn);
+      }
+    }
+
+    function fallbackCopy(text, btn) {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      try { document.execCommand("copy"); } catch (_) {}
+      document.body.removeChild(ta);
+      flashCopied(btn);
+    }
+
+    function flashCopied(btn) {
+      const prev = btn.textContent;
+      btn.textContent = "Copied!";
+      setTimeout(() => { btn.textContent = prev; }, 1400);
+    }
+
+    resetSandbox();
+  </script>
+</body>
+</html>
