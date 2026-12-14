@@ -1,6 +1,6 @@
-# MnemoCore Performance — v6.1.0
+# MnemoCore Performance — v6.2.0
 
-MnemoCore v6.0.0 ships a pure-stdlib local SQLite + BinaryHDV + FTS5 benchmark suite with zero external services, zero Docker containers, and zero network dependencies. See [benchmarks/README.md](../benchmarks/README.md) for benchmark contracts and options.
+MnemoCore v6.2.0 ships a pure-stdlib local SQLite + BinaryHDV + FTS5 benchmark suite with zero external services, zero Docker containers, and zero network dependencies. See [benchmarks/README.md](../benchmarks/README.md) for benchmark contracts and options.
 
 ---
 

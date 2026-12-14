@@ -1,6 +1,6 @@
-# MnemoCore v6.0.0 API Reference
+# MnemoCore v6.2.0 API Reference
 
-This reference covers the v6.0.0 public Python API, the `mnemocore-mcp` stdio JSON-RPC tool contract, and the optional `mnemocore[server]` FastAPI endpoints.
+This reference covers the v6.2.0 public Python API, the `mnemocore-mcp` stdio JSON-RPC tool contract, and the optional `mnemocore[server]` FastAPI endpoints.
 
 ---
 

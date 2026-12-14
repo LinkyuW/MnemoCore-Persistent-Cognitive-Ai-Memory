@@ -12,8 +12,9 @@ class Memory:
 
     ``Memory`` accepted unscoped calls and could construct the legacy HAIM
     persistence stack. That is unsafe under v3's exact-scope contract, so all
-    invocations fail closed. Direct ``HAIMEngine`` users retain the documented
-    v2 compatibility surface; v3 users must compose AgentMemory explicitly.
+    invocations fail closed. The legacy v2 stack has been removed; callers must
+    use ``AgentMemory``, ``SyncAgentMemory``, or ``HybridMemoryRuntime`` with
+    an explicit ``MemoryScope``.
     """
 
     def __init__(self, profile: str = "lite", **engine_kwargs) -> None:

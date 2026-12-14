@@ -1,4 +1,4 @@
-# MnemoCore v6.1.0 Hybrid Runtime & Retrieval Reference
+# MnemoCore v6.2.0 Hybrid Runtime & Retrieval Reference
 
 MnemoCore's hybrid retrieval layer (`mnemocore.hybrid`) runs 100% offline using only the Python standard library over SQLite `AgentMemory`. It combines lexical BM25 (`ScopedFTSIndex`), cached 256-bit `BinaryHDV` vectors (`ScopedHDVCache`), bitemporal associative graph traversal (`bitemporal_ppr`), temporal/metadata query parsing, kind-aware decay, and counterfactual ground-truth sleep.
 

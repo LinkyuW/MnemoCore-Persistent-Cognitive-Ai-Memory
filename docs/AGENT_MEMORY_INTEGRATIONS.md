@@ -1,4 +1,4 @@
-# MnemoCore v6.0.0 Integrations Guide
+# MnemoCore v6.2.0 Integrations Guide
 
 MnemoCore integrates cleanly with coding agents and web services through a **zero-daemon stdio MCP server** (`mnemocore-mcp`), project-scoped **Claude Code** and **OpenAI Codex** templates, and an optional **scoped FastAPI** HTTP layer (`mnemocore[server]`).
 

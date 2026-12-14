@@ -51,7 +51,6 @@ data/warm_tier/*.npy
 data/cold_archive/*.gz
 data/vector_cache.sqlite
 data/test_eviction/
-vector_core/corpus_ready.json
 
 # Logs
 *.log

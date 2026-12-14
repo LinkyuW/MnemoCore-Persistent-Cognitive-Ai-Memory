@@ -1,6 +1,6 @@
-# MnemoCore Architecture — v6.0.0
+# MnemoCore Architecture — v6.2.0
 
-MnemoCore v6.0.0 is a **zero-dependency Python 3.10+ stdlib cognitive memory engine** backed by local SQLite (**Schema v3**). It provides exact multi-tenant scope isolation, bitemporal validity, hybrid lexical + hyperdimensional + associative retrieval, prompt-cache-stable context compilation, counterfactual utility learning, OWASP ASI06 provenance anti-laundering & quarantine forensics, and cryptographic GDPR erasure with zero external services required.
+MnemoCore v6.2.0 is a **zero-dependency Python 3.10+ stdlib cognitive memory engine** backed by local SQLite (**Schema v3**). It provides exact multi-tenant scope isolation, bitemporal validity, hybrid lexical + hyperdimensional + associative retrieval, prompt-cache-stable context compilation, counterfactual utility learning, OWASP ASI06 provenance anti-laundering & quarantine forensics, and cryptographic GDPR erasure with zero external services required.
 
 ---
 
@@ -23,7 +23,7 @@ flowchart TD
     CLI --> Py
     HTTP --> Py
 
-    subgraph Engine["Pure-Stdlib Cognitive Engine (v6.0.0)"]
+    subgraph Engine["Pure-Stdlib Cognitive Engine (v6.2.0)"]
         Admission["Admission Control<br/>AdmissionFilter"]
         Store["SQLiteMemoryStore<br/>Schema v3 + WAL"]
         Hybrid["HybridRetriever<br/>FTS5 BM25 + ScopedHDVCache + Bitemporal PPR"]

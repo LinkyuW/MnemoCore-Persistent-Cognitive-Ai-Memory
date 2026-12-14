@@ -1,6 +1,6 @@
-# MnemoCore Configuration — v6.0.0
+# MnemoCore Configuration — v6.2.0
 
-MnemoCore v6.0.0 uses **typed Python dataclasses** and **explicit CLI / MCP flags**—there is no required external daemon config file, Redis/Qdrant connection string, or external API key.
+MnemoCore v6.2.0 uses **typed Python dataclasses** and **explicit CLI / MCP flags**—there is no required external daemon config file, Redis/Qdrant connection string, or external API key.
 
 ---
 
@@ -139,7 +139,7 @@ decay = DecayConfig.kind_aware(
 - `--agent AGENT` — Exact agent scope ID (default: `default`)
 - `--workspace WORKSPACE` — Optional project/workspace scope ID
 - `--json` — Emit machine-readable JSON output
-- `--version` — Print CLI version (`6.0.0`) and exit
+- `--version` — Print CLI version (`6.2.0`) and exit
 
 Key subcommand flags:
 

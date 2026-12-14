@@ -270,7 +270,7 @@ def create_v3_app(
     scope_authorizer: ScopeAuthorizer | None = None,
     max_body_bytes: int = DEFAULT_MAX_BODY_BYTES,
 ) -> FastAPI:
-    """Build the v3-only app without starting legacy HAIM infrastructure.
+    """Build the standalone MnemoCore HTTP app with zero external infrastructure.
 
     A deployment must inject an authorizer that binds authenticated credentials
     to the exact requested ``MemoryScope``.  Without one the v3 routes remain

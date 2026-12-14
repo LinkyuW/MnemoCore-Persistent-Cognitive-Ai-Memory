@@ -2,7 +2,7 @@
 
 **Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents**
 
-Version: 6.1.0 · License: MIT · **This file is the single canonical roadmap.**
+Version: 6.2.0 · License: MIT · **This file is the single canonical roadmap.**
 
 ---
 
@@ -15,7 +15,7 @@ retrieval, abstention, and graph reasoning.
 
 ---
 
-## Current Status (`v6.1.0`)
+## Current Status (`v6.2.0`)
 
 Evidence: the full suite (`tests/agent_memory`, `tests/hybrid`, `tests/integrations`,
 `tests/api`, `tests/deployment`, `benchmarks/test_agent_memory_baseline.py`,
@@ -25,8 +25,8 @@ reproducible offline, and the packaging smoke (wheel + sdist, clean venv,
 entry points, `py.typed`) is green.
 
 See [`docs/status/2026-12-14-v6.1.0-status.md`](status/2026-12-14-v6.1.0-status.md)
-for the detailed status snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
-per-release record.
+for the v6.1.0 baseline snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
+v6.2.0 per-release record.
 
 | Component | Status |
 | --- | --- |
@@ -46,6 +46,12 @@ per-release record.
 | Kind-Aware Decay `DecayConfig.kind_aware()` (v6.0.0) | ✅ Stable |
 | Bit-Parallel `BinaryHDV` + 2-Stage FTS5 Scaling + pluggable `SemanticEmbedder` (v6.1.0) | ✅ Stable |
 | Zero-LLM Associative Graph (`infer_associative_edges`, corpus-scaled hub cap) | ✅ Stable |
+| Intent-Aware Hybrid Runtime, Warm FTS5/PPR & SQLite Pooling (v6.2.0) | ✅ Stable |
+| 1-Bit Binary Semantic Quantization & Incremental Graph Sidecar (v6.2.0) | ✅ Stable |
+| Zero-LLM Write-Time Contradiction Detection (v6.2.0) | ✅ Stable |
+| Guided Onboarding (`mnemocore.onboarding`, CLI `onboard`) (v6.2.0) | ✅ Stable |
+| Bounded Memory Dreamer (`hybrid/dream.py`, opt-in OFF by default) (v6.2.0) | ✅ Stable |
+| Consistent-Snapshot `verify_commitments()` & Erasure Cascade (v6.2.0) | ✅ Stable |
 | Optional FastAPI v3 REST API (`create_v3_app`, lifespan-initialised) | ✅ Stable |
 | Packaging Smoke CI (wheel+sdist, clean venv, entry points, py.typed) | ✅ Active |
 | Public MIT Distribution (GitHub & PyPI) | ✅ Active |
@@ -89,9 +95,17 @@ per-release record.
 - Security hardening pass (P0-1..P0-11, P1-2): API error mapping, admission/id validation, session hardening, unicode-safe untrusted escaping
 - Packaging smoke CI job: wheel+sdist build, clean-venv install, entry-point `--version`, `py.typed` presence
 
+### v6.2.0 Intent Planning, Sidecars, Guided Onboarding & Bounded Dreamer ✅
+- Intent-aware retrieval planning (`plan_retrieval`), warm FTS5/PPR runtime caching, and SQLite connection pooling with WAL tuning
+- 1-bit binary semantic quantization screening with persisted float32 + bitmask embeddings and incremental SQLite graph sidecar (`<db>.hybrid.db`) with GDPR erasure scrubbing
+- Zero-LLM write-time contradiction detection (`detect_contradictions` / `find_contradictions` with optional `auto_supersede`)
+- Guided onboarding (`mnemocore.onboarding`, `mnemocore-v3 onboard`): dry-run-first, secret-scanned setup creating pinned core blocks and seed facts
+- Bounded Memory Dreamer (`hybrid/dream.py`, `hybrid/dream_providers.py`, `mnemocore-v3 dream`): opt-in (`MNEMOCORE_DREAM=off` by default) deterministic planner, hard call/token/USD budget ceilings, zero-dependency HTTP proposers, and `gate=` hook for `run_sleep_cycle()`
+- Consistent-snapshot `verify_commitments()`, downstream `derived_from` erasure cascade, supersession trust reset, unsigned bundle protections, and MCP outcome model enforcement
+
 ---
 
-## Planned Roadmap (v6.1+ / v7)
+## Planned Roadmap (v6.2+ / v7)
 
 All future additions preserve the **zero-dependency stdlib core**
 (`dependencies = []`); heavier accelerators or neural components remain strictly
@@ -122,7 +136,7 @@ opt-in extras.
 MnemoCore is open source under the **MIT License**.
 
 - **GitHub:** https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory
-- **Install from PyPI:** `pip install "mnemocore>=6.1.0"`
+- **Install from PyPI:** `pip install "mnemocore>=6.2.0"`
 - **Install from Source:** `pip install -e .`
 - **Issues & PRs:** welcome via GitHub Issues and Pull Requests
 
