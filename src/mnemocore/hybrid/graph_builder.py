@@ -149,7 +149,7 @@ _TICKET_ID_RE = re.compile(
     r"\b(?:CVE-\d{4}-\d{4,7}|(?:PR|GH|ISSUE|RFC|ADR|INC|BUG|TICKET|JIRA|[A-Z]{2,8})(?:-|#[ ]?)\d+)\b"
 )
 _FILE_PATH_RE = re.compile(
-    r"(?<![A-Za-z0-9:/])(?:\.{1,2}/)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}\b"
+    r"(?<![A-Za-z0-9_.:/-])(?:\.{1,2}/)?(?:[A-Za-z0-9_.-]+/)+[A-Za-z0-9_.-]+\.[A-Za-z0-9]{1,10}\b"
 )
 _CAMEL_CASE_RE = re.compile(
     r"\b(?:[a-z]+[A-Z][A-Za-z0-9]*|[A-Z][a-z0-9]+[A-Z][A-Za-z0-9]*|[A-Z]{2,}[a-z][A-Za-z0-9]*)\b"
@@ -161,7 +161,6 @@ _WORD_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _CJK_SPAN_RE = re.compile(
     r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\uac00-\ud7af]{2,16}"
 )
-_SENTENCE_BOUNDARY_RE = re.compile(r"(?:^|[.!?\n:]\s*)$")
 _URL_RE = re.compile(r"https?://\S+")
 
 _FOLLOWS_CONFIDENCE = 0.85
@@ -171,6 +170,61 @@ _FOLLOWS_CONFIDENCE = 0.85
 # O(df^2) pair generation blow up at scale.
 _PAIR_BUDGET_BASE = 100_000
 _PAIR_BUDGET_PER_DOC = 64
+
+
+def _is_at_sentence_boundary(text: str, pos: int) -> bool:
+    """Return True if *pos* is at start-of-text or immediately follows sentence punctuation."""
+    idx = pos - 1
+    while idx >= 0 and text[idx].isspace():
+        if text[idx] == "\n":
+            return True
+        idx -= 1
+    if idx < 0:
+        return True
+    return text[idx] in ".!?\n:"
+
+
+def _consider_edge(
+    best_candidates: dict[tuple[str, str, str], RelationEdge],
+    edge: RelationEdge,
+) -> None:
+    key = (edge.source_id, edge.target_id, edge.relation_type)
+    prev = best_candidates.get(key)
+    if prev is None or edge.confidence > prev.confidence:
+        best_candidates[key] = edge
+
+
+def _evaluate_hdv_pair(
+    vectors: Sequence[tuple[MemoryRecord, int]],
+    idx_i: int,
+    idx_j: int,
+    *,
+    synonymy_threshold: float,
+    duplicate_ceiling: float,
+    scope_key: str,
+    best_candidates: dict[tuple[str, str, str], RelationEdge],
+) -> None:
+    left_rec, left_vec = vectors[idx_i]
+    right_rec, right_vec = vectors[idx_j]
+    sim = BinaryHDV.similarity_from_vectors(left_vec, right_vec)
+    if synonymy_threshold <= sim < duplicate_ceiling:
+        bounds = _edge_temporal_bounds(left_rec, right_rec)
+        if bounds is None:
+            return
+        valid_from, valid_to, created_at = bounds
+        _consider_edge(
+            best_candidates,
+            RelationEdge(
+                source_id=left_rec.id,
+                target_id=right_rec.id,
+                relation_type="similar_to",
+                confidence=round(sim, 6),
+                valid_from=valid_from,
+                valid_to=valid_to,
+                created_at=created_at,
+                scope_key=scope_key,
+            ),
+        )
 
 
 def _is_title_word(word: str) -> bool:
@@ -314,8 +368,7 @@ def extract_entities(text: str) -> tuple[str, ...]:
             if _is_valid_entity(cand):
                 entities.add(cand)
         else:
-            prefix = scrubbed[:span_start]
-            at_sentence_start = bool(_SENTENCE_BOUNDARY_RE.search(prefix))
+            at_sentence_start = _is_at_sentence_boundary(scrubbed, span_start)
             cand = words[0].casefold()
             if not at_sentence_start and len(cand) >= 3 and _is_valid_entity(cand):
                 entities.add(cand)
@@ -344,11 +397,11 @@ def _edge_temporal_bounds(
 
 
 def _extract_session_id(record: MemoryRecord) -> str | None:
+    if record.scope.session_id is not None and record.scope.session_id.strip():
+        return record.scope.session_id.strip()
     raw = record.metadata.get("session_id")
     if isinstance(raw, str) and raw.strip():
         return raw.strip()
-    if record.scope.session_id is not None:
-        return record.scope.session_id
     return None
 
 
@@ -435,16 +488,17 @@ def infer_associative_edges(
         max_hdv_candidates=max_hdv_candidates,
     )
 
-    # Partition eligible records strictly by exact scope_key.
-    by_scope: dict[str, list[MemoryRecord]] = defaultdict(list)
-    seen_ids_per_scope: dict[str, set[str]] = defaultdict(set)
+    # Deduplicate keeping the latest record per (scope_key, id) BEFORE
+    # eligibility filtering so a later QUARANTINED/FORGOTTEN revision
+    # cleanly suppresses any earlier ACTIVE snapshot.
+    latest_by_scope_and_id: dict[tuple[str, str], MemoryRecord] = {}
     for record in records:
+        latest_by_scope_and_id[(record.scope.scope_key, record.id)] = record
+
+    by_scope: dict[str, list[MemoryRecord]] = defaultdict(list)
+    for (skey, _rid), record in latest_by_scope_and_id.items():
         if not is_retrievable(record, historical=True):
             continue
-        skey = record.scope.scope_key
-        if record.id in seen_ids_per_scope[skey]:
-            continue
-        seen_ids_per_scope[skey].add(record.id)
         by_scope[skey].append(record)
 
     all_edges: list[RelationEdge] = []
@@ -458,12 +512,6 @@ def infer_associative_edges(
         rec_by_id = {rec.id: rec for rec in scope_records}
         # Deduplicated best candidate per (source_id, target_id, relation_type)
         best_candidates: dict[tuple[str, str, str], RelationEdge] = {}
-
-        def _consider_edge(edge: RelationEdge) -> None:
-            key = (edge.source_id, edge.target_id, edge.relation_type)
-            prev = best_candidates.get(key)
-            if prev is None or edge.confidence > prev.confidence:
-                best_candidates[key] = edge
 
         # 1. IDF-weighted co_entity edges via inverted entity index
         rec_entities: dict[str, frozenset[str]] = {}
@@ -531,6 +579,7 @@ def infer_associative_edges(
                 min(1.0, max(0.05, 0.5 * overlap + 0.5 * mean_rarity)), 6
             )
             _consider_edge(
+                best_candidates,
                 RelationEdge(
                     source_id=left_id,
                     target_id=right_id,
@@ -540,7 +589,7 @@ def infer_associative_edges(
                     valid_to=valid_to,
                     created_at=created_at,
                     scope_key=scope_key,
-                )
+                ),
             )
 
         # 2. Chronological session lineage ("follows")
@@ -563,6 +612,7 @@ def infer_associative_edges(
                     continue
                 valid_from, valid_to, created_at = bounds
                 _consider_edge(
+                    best_candidates,
                     RelationEdge(
                         source_id=prev_rec.id,
                         target_id=next_rec.id,
@@ -572,7 +622,7 @@ def infer_associative_edges(
                         valid_to=valid_to,
                         created_at=created_at,
                         scope_key=scope_key,
-                    )
+                    ),
                 )
 
         # 3. BinaryHDV synonymy edges ("similar_to")
@@ -584,32 +634,18 @@ def infer_associative_edges(
                 vec = BinaryHDV.encode(rec.content)
             vectors.append((rec, vec))
 
-        def _evaluate_hdv_pair(idx_i: int, idx_j: int) -> None:
-            left_rec, left_vec = vectors[idx_i]
-            right_rec, right_vec = vectors[idx_j]
-            sim = BinaryHDV.similarity_from_vectors(left_vec, right_vec)
-            if synonymy_threshold <= sim < duplicate_ceiling:
-                bounds = _edge_temporal_bounds(left_rec, right_rec)
-                if bounds is None:
-                    return
-                valid_from, valid_to, created_at = bounds
-                _consider_edge(
-                    RelationEdge(
-                        source_id=left_rec.id,
-                        target_id=right_rec.id,
-                        relation_type="similar_to",
-                        confidence=round(sim, 6),
-                        valid_from=valid_from,
-                        valid_to=valid_to,
-                        created_at=created_at,
-                        scope_key=scope_key,
-                    )
-                )
-
         if n_docs <= max_hdv_candidates:
             for idx_i in range(n_docs):
                 for idx_j in range(idx_i + 1, n_docs):
-                    _evaluate_hdv_pair(idx_i, idx_j)
+                    _evaluate_hdv_pair(
+                        vectors,
+                        idx_i,
+                        idx_j,
+                        synonymy_threshold=synonymy_threshold,
+                        duplicate_ceiling=duplicate_ceiling,
+                        scope_key=scope_key,
+                        best_candidates=best_candidates,
+                    )
         else:
             # Prefilter candidate pairs by shared 4-char token prefixes (skipping
             # hub prefixes; a prefix shared by more than max_hdv_candidates docs
@@ -647,19 +683,32 @@ def infer_associative_edges(
                 else:
                     candidate_indices = sorted(peer_overlap.keys())
                 for idx_j in candidate_indices:
-                    _evaluate_hdv_pair(idx_i, idx_j)
+                    _evaluate_hdv_pair(
+                        vectors,
+                        idx_i,
+                        idx_j,
+                        synonymy_threshold=synonymy_threshold,
+                        duplicate_ceiling=duplicate_ceiling,
+                        scope_key=scope_key,
+                        best_candidates=best_candidates,
+                    )
 
-        # 4. Cap outgoing edges per source node by descending confidence.
-        outgoing: dict[str, list[RelationEdge]] = defaultdict(list)
-        for edge in best_candidates.values():
-            outgoing[edge.source_id].append(edge)
-
-        for src_id in sorted(outgoing.keys()):
-            ranked = sorted(
-                outgoing[src_id],
-                key=lambda e: (-e.confidence, e.relation_type, e.target_id),
-            )
-            all_edges.extend(ranked[:max_edges_per_node])
+        # 4. Enforce max_edges_per_node symmetrically on total incident degree
+        # (both endpoints) in descending confidence order to eliminate ID bias
+        # and prevent unbounded in-degree hubs.
+        ranked_edges = sorted(
+            best_candidates.values(),
+            key=lambda e: (-e.confidence, e.relation_type, e.source_id, e.target_id),
+        )
+        incident_degree: dict[str, int] = defaultdict(int)
+        for edge in ranked_edges:
+            if (
+                incident_degree[edge.source_id] < max_edges_per_node
+                and incident_degree[edge.target_id] < max_edges_per_node
+            ):
+                incident_degree[edge.source_id] += 1
+                incident_degree[edge.target_id] += 1
+                all_edges.append(edge)
 
     all_edges.sort(
         key=lambda e: (

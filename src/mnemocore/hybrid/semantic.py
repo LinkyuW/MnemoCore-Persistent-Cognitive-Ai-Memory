@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import math
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -20,8 +21,23 @@ from typing import Any, Protocol, runtime_checkable
 from mnemocore.agent_memory import MemoryRecord, MemoryScope
 
 from .contracts import ExactScopeError
+from .eligibility import is_retrievable
 
-EmbeddingCacheKey = tuple[str, str, str]
+EmbeddingCacheKey = tuple[str, str, str, str]
+
+
+def _embedder_identity(embedder: SemanticEmbedder | None) -> str:
+    """Return a deterministic identity tag distinguishing embedding models/spaces."""
+    if embedder is None:
+        return ""
+    model_name = getattr(embedder, "model_name", None)
+    if isinstance(model_name, str) and model_name.strip():
+        return f"{type(embedder).__qualname__}:{model_name.strip()}"
+    if isinstance(embedder, CallableEmbedder):
+        fn = embedder._fn
+        fn_name = getattr(fn, "__qualname__", type(fn).__qualname__)
+        return f"CallableEmbedder:{fn_name}:{id(fn)}"
+    return f"{type(embedder).__module__}.{type(embedder).__qualname__}:{id(embedder)}"
 
 
 def _content_sha256(content: str) -> str:
@@ -74,30 +90,30 @@ class CallableEmbedder:
         return _validate_vector(self._fn(text), name="embedding")
 
 
-def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
-    """Compute clamped cosine similarity in ``[0.0, 1.0]`` using pure stdlib.
-
-    Validates that *left* and *right* are non-empty sequences of finite floats
-    with matching dimensions. Raw cosine similarity in ``[-1.0, 1.0]`` is
-    clamped via ``max(0.0, min(1.0, raw_cos))`` so orthogonal or opposite
-    vectors score ``0.0`` and identical non-zero vectors score ``1.0``.
-    Zero-norm vectors return ``0.0``.
-    """
-    vec_left = _validate_vector(left, name="left")
-    vec_right = _validate_vector(right, name="right")
+def _cosine_similarity_validated(
+    vec_left: tuple[float, ...], vec_right: tuple[float, ...]
+) -> float:
+    """Compute overflow-safe clamped cosine similarity on pre-validated tuples."""
     if len(vec_left) != len(vec_right):
         raise ValueError(
             f"vector dimension mismatch: left has {len(vec_left)}, "
             f"right has {len(vec_right)}"
         )
 
+    max_left = max(abs(x) for x in vec_left)
+    max_right = max(abs(x) for x in vec_right)
+    if max_left == 0.0 or max_right == 0.0:
+        return 0.0
+
     dot = 0.0
     norm_left_sq = 0.0
     norm_right_sq = 0.0
-    for a, b in zip(vec_left, vec_right):
-        dot += a * b
-        norm_left_sq += a * a
-        norm_right_sq += b * b
+    for a, b in zip(vec_left, vec_right, strict=True):
+        sa = a / max_left
+        sb = b / max_right
+        dot += sa * sb
+        norm_left_sq += sa * sa
+        norm_right_sq += sb * sb
 
     if norm_left_sq == 0.0 or norm_right_sq == 0.0:
         return 0.0
@@ -109,6 +125,20 @@ def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
     if not math.isfinite(raw_cos):
         return 0.0
     return max(0.0, min(1.0, raw_cos))
+
+
+def cosine_similarity(left: Sequence[float], right: Sequence[float]) -> float:
+    """Compute clamped cosine similarity in ``[0.0, 1.0]`` using pure stdlib.
+
+    Validates that *left* and *right* are non-empty sequences of finite floats
+    with matching dimensions. Raw cosine similarity in ``[-1.0, 1.0]`` is
+    clamped via ``max(0.0, min(1.0, raw_cos))`` so orthogonal or opposite
+    vectors score ``0.0`` and identical non-zero vectors score ``1.0``.
+    Zero-norm vectors return ``0.0``.
+    """
+    vec_left = _validate_vector(left, name="left")
+    vec_right = _validate_vector(right, name="right")
+    return _cosine_similarity_validated(vec_left, vec_right)
 
 
 @dataclass(frozen=True, slots=True)
@@ -153,6 +183,7 @@ class ScopedEmbeddingCache:
 
         self._scope = scope
         self._max_entries = max_entries
+        self._lock = threading.RLock()
         self._entries: OrderedDict[str, tuple[EmbeddingCacheKey, tuple[float, ...]]] = (
             OrderedDict()
         )
@@ -169,7 +200,8 @@ class ScopedEmbeddingCache:
         return self._max_entries
 
     def __len__(self) -> int:
-        return len(self._entries)
+        with self._lock:
+            return len(self._entries)
 
     def _check_record(self, record: MemoryRecord) -> None:
         if not isinstance(record, MemoryRecord):
@@ -179,13 +211,18 @@ class ScopedEmbeddingCache:
                 "record scope does not match the ScopedEmbeddingCache scope"
             )
 
-    def make_key(self, record: MemoryRecord) -> EmbeddingCacheKey:
-        """Build the immutable cache key for *record*."""
+    def make_key(
+        self,
+        record: MemoryRecord,
+        embedder: SemanticEmbedder | None = None,
+    ) -> EmbeddingCacheKey:
+        """Build the immutable cache key for *record* (and optional *embedder*)."""
         self._check_record(record)
         return (
             record.id,
             record.updated_at.isoformat(),
             _content_sha256(record.content),
+            _embedder_identity(embedder),
         )
 
     def get_or_embed(
@@ -197,60 +234,73 @@ class ScopedEmbeddingCache:
         if not callable(getattr(embedder, "embed", None)):
             raise TypeError("embedder must implement SemanticEmbedder")
 
-        key = self.make_key(record)
-        existing = self._entries.get(record.id)
-        if existing is not None and existing[0] == key:
-            self._entries.move_to_end(record.id)
-            self._hits += 1
-            return existing[1]
+        key = self.make_key(record, embedder)
+        with self._lock:
+            existing = self._entries.get(record.id)
+            if existing is not None and existing[0] == key:
+                self._entries.move_to_end(record.id)
+                self._hits += 1
+                return existing[1]
 
         vector = _validate_vector(embedder.embed(record.content), name="embedding")
-        self._misses += 1
-        self._entries[record.id] = (key, vector)
-        self._entries.move_to_end(record.id)
 
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
-            self._evictions += 1
+        with self._lock:
+            existing = self._entries.get(record.id)
+            if existing is not None and existing[0] == key:
+                self._entries.move_to_end(record.id)
+                self._hits += 1
+                return existing[1]
+            self._misses += 1
+            self._entries[record.id] = (key, vector)
+            self._entries.move_to_end(record.id)
 
-        return vector
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+                self._evictions += 1
+
+            return vector
 
     def invalidate(self, memory_id: str) -> bool:
         """Remove *memory_id* from the cache if present."""
         if not isinstance(memory_id, str) or not memory_id:
             raise ValueError("memory_id must be a non-empty string")
-        removed = self._entries.pop(memory_id, None)
-        return removed is not None
+        with self._lock:
+            removed = self._entries.pop(memory_id, None)
+            return removed is not None
 
     def sync_with(self, active_records: Iterable[MemoryRecord]) -> int:
-        """Evict cached IDs not present in *active_records* (e.g. after forget/erasure)."""
+        """Evict cached IDs not retrievable in *active_records* (e.g. after forget/quarantine)."""
         active_ids: set[str] = set()
         for record in active_records:
             self._check_record(record)
-            active_ids.add(record.id)
+            if is_retrievable(record):
+                active_ids.add(record.id)
 
-        stale_ids = [mid for mid in self._entries if mid not in active_ids]
-        for mid in stale_ids:
-            del self._entries[mid]
-        return len(stale_ids)
+        with self._lock:
+            stale_ids = [mid for mid in self._entries if mid not in active_ids]
+            for mid in stale_ids:
+                del self._entries[mid]
+            return len(stale_ids)
 
     def clear(self, *, reset_stats: bool = False) -> None:
         """Clear all cached embeddings (and optionally reset counters)."""
-        self._entries.clear()
-        if reset_stats:
-            self._hits = 0
-            self._misses = 0
-            self._evictions = 0
+        with self._lock:
+            self._entries.clear()
+            if reset_stats:
+                self._hits = 0
+                self._misses = 0
+                self._evictions = 0
 
     def stats(self) -> EmbeddingCacheStats:
         """Return a content-free snapshot of cache counters."""
-        return EmbeddingCacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            evictions=self._evictions,
-            size=len(self._entries),
-            max_entries=self._max_entries,
-        )
+        with self._lock:
+            return EmbeddingCacheStats(
+                hits=self._hits,
+                misses=self._misses,
+                evictions=self._evictions,
+                size=len(self._entries),
+                max_entries=self._max_entries,
+            )
 
 
 class FastEmbedAdapter:

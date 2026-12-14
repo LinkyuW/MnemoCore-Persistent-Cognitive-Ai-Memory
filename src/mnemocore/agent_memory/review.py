@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import hashlib
 import secrets
+import unicodedata
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -100,22 +101,50 @@ def _normalize_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc)
 
 
-def _has_forbidden_metadata(
-    mapping: Mapping[str, Any], forbidden_keys: frozenset[str]
+_MAX_METADATA_DEPTH = 32
+
+
+def _normalize_metadata_key(key: Any) -> str:
+    raw = unicodedata.normalize("NFKD", str(key))
+    cleaned = "".join(
+        ch for ch in raw if unicodedata.category(ch) not in ("Cf", "Cc", "Mn")
+    )
+    return cleaned.strip().casefold()
+
+
+def _has_forbidden_control_or_format(
+    text: str, *, allow_multiline: bool = False
 ) -> bool:
-    for key, value in mapping.items():
-        if str(key).strip().casefold() in forbidden_keys:
-            if value not in (None, False, "", (), [], {}):
-                return True
-        if isinstance(value, Mapping):
-            if _has_forbidden_metadata(value, forbidden_keys):
-                return True
-        elif isinstance(value, (list, tuple)):
-            for item in value:
-                if isinstance(item, Mapping) and _has_forbidden_metadata(
-                    item, forbidden_keys
-                ):
+    for ch in text:
+        cat = unicodedata.category(ch)
+        if cat == "Cf":
+            return True
+        if cat == "Cc":
+            if allow_multiline and ch in ("\n", "\t"):
+                continue
+            return True
+    return False
+
+
+def _has_forbidden_metadata(
+    value: Any,
+    forbidden_keys: frozenset[str],
+    *,
+    _depth: int = 0,
+) -> bool:
+    if _depth > _MAX_METADATA_DEPTH:
+        return True
+    if isinstance(value, Mapping):
+        for key, item_value in value.items():
+            if _normalize_metadata_key(key) in forbidden_keys:
+                if item_value not in (None, False, "", (), [], {}):
                     return True
+            if _has_forbidden_metadata(item_value, forbidden_keys, _depth=_depth + 1):
+                return True
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            if _has_forbidden_metadata(item, forbidden_keys, _depth=_depth + 1):
+                return True
     return False
 
 
@@ -130,9 +159,10 @@ def frame_untrusted_text(text: str) -> str:
 def compute_record_revision(record: MemoryRecord) -> str:
     """Return a deterministic content-free revision fingerprint for *record*."""
     content_hash = hashlib.sha256(record.content.encode("utf-8")).hexdigest()
+    metadata_hash = canonical_sha256(dict(record.metadata))
     material = (
         f"{record.updated_at.isoformat(timespec='microseconds')}:"
-        f"{content_hash}:{record.status.value}:{record.kind.value}"
+        f"{content_hash}:{metadata_hash}:{record.status.value}:{record.kind.value}"
     )
     return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
@@ -258,9 +288,9 @@ class ReviewPolicy:
                 "forbidden_metadata_keys must be an iterable of strings"
             )
         normalized_forbidden = frozenset(
-            str(k).strip().casefold()
+            _normalize_metadata_key(k)
             for k in self.forbidden_metadata_keys
-            if isinstance(k, str) and k.strip()
+            if isinstance(k, str) and _normalize_metadata_key(k)
         )
         object.__setattr__(self, "forbidden_metadata_keys", normalized_forbidden)
 
@@ -401,6 +431,10 @@ class ReviewFinding:
             if not isinstance(item, str) or not item.strip():
                 raise ValidationError("evidence_ids must contain non-blank strings")
             cleaned = item.strip()
+            if _has_forbidden_control_or_format(cleaned, allow_multiline=False):
+                raise ValidationError(
+                    "evidence_ids must not contain control or format characters"
+                )
             if cleaned not in seen:
                 seen.add(cleaned)
                 deduped.append(cleaned)
@@ -413,6 +447,10 @@ class ReviewFinding:
         if not isinstance(self.summary, str) or not self.summary.strip():
             raise ValidationError("summary must be a non-blank string")
         summary_clean = self.summary.strip()
+        if _has_forbidden_control_or_format(summary_clean, allow_multiline=True):
+            raise ValidationError(
+                "summary must not contain control or format characters"
+            )
         if len(summary_clean) > MAX_SUMMARY_LENGTH:
             raise ValidationError(
                 f"summary exceeds maximum length of {MAX_SUMMARY_LENGTH} characters"
@@ -422,6 +460,10 @@ class ReviewFinding:
         if not isinstance(self.suggestion, str) or not self.suggestion.strip():
             raise ValidationError("suggestion must be a non-blank string")
         suggestion_clean = self.suggestion.strip()
+        if _has_forbidden_control_or_format(suggestion_clean, allow_multiline=True):
+            raise ValidationError(
+                "suggestion must not contain control or format characters"
+            )
         if len(suggestion_clean) > MAX_SUGGESTION_LENGTH:
             raise ValidationError(
                 f"suggestion exceeds maximum length of {MAX_SUGGESTION_LENGTH} characters"
@@ -506,6 +548,12 @@ class MemoryReviewSession:
             raise ValidationError("policy must be a ReviewPolicy")
         if not isinstance(memory, AgentMemory):
             raise ValidationError("memory must be an AgentMemory")
+        if admission_filter is not None and not isinstance(
+            admission_filter, AdmissionFilter
+        ):
+            raise ValidationError("admission_filter must be an AdmissionFilter or None")
+        if clock is not None and not callable(clock):
+            raise ValidationError("clock must be callable or None")
         if policy.enabled:
             if policy.approved_scope is None or memory._scope != policy.approved_scope:
                 raise ScopeError(
@@ -593,14 +641,21 @@ class MemoryReviewSession:
 
         self._require_enabled()
         eligible, pending, excluded = await self._scan_candidates()
+        fit_pending = [
+            rec
+            for rec in pending
+            if estimate_tokens(rec.content) <= budget.max_input_tokens
+        ]
+        oversized_skipped = len(pending) - len(fit_pending)
         remaining_reviews = max(
             0, budget.max_reviews_per_session - self._reviews_issued
         )
         return {
             "enabled": True,
-            "eligible": remaining_reviews > 0 and len(pending) > 0,
+            "eligible": remaining_reviews > 0 and len(fit_pending) > 0,
             "scope_key": self._policy.approved_scope.scope_key,
-            "pending_approved_count": len(pending),
+            "pending_approved_count": len(fit_pending),
+            "oversized_skipped_count": oversized_skipped,
             "total_approved_count": len(eligible),
             "excluded_count": excluded,
             "remaining_reviews": remaining_reviews,
@@ -681,7 +736,8 @@ class MemoryReviewSession:
         self._require_enabled()
         if not isinstance(review_id, str) or not review_id.strip():
             raise ValidationError("review_id must be a non-blank string")
-        issued = self._issued_batches.get(review_id)
+        clean_review_id = review_id.strip()
+        issued = self._issued_batches.get(clean_review_id)
         if issued is None:
             raise ValidationError("Unknown review_id for this session")
 
@@ -721,11 +777,11 @@ class MemoryReviewSession:
 
         # Idempotent retry handling before expiry check so retrying an already
         # accepted submission has zero additional side effects.
-        previous = self._submitted.get(review_id)
+        previous = self._submitted.get(clean_review_id)
         if previous is not None:
             if previous.digest == submission_digest:
                 return ReviewSubmissionResult(
-                    review_id=review_id,
+                    review_id=clean_review_id,
                     accepted=True,
                     duplicate_replay=True,
                     findings=previous.findings,
@@ -752,7 +808,9 @@ class MemoryReviewSession:
                     continue
                 try:
                     live_record = await self._memory.get(
-                        evidence_id, include_forgotten=True
+                        evidence_id,
+                        include_forgotten=True,
+                        include_quarantined=True,
                     )
                 except MemoryNotFoundError:
                     rejected_reasons.append(f"evidence_not_found:{evidence_id}")
@@ -771,19 +829,19 @@ class MemoryReviewSession:
 
         if rejected_reasons:
             return ReviewSubmissionResult(
-                review_id=review_id,
+                review_id=clean_review_id,
                 accepted=False,
                 duplicate_replay=False,
                 findings=(),
                 rejected_reasons=tuple(rejected_reasons),
             )
 
-        self._submitted[review_id] = _SubmittedRecord(
+        self._submitted[clean_review_id] = _SubmittedRecord(
             digest=submission_digest,
             findings=parsed_tuple,
         )
         return ReviewSubmissionResult(
-            review_id=review_id,
+            review_id=clean_review_id,
             accepted=True,
             duplicate_replay=False,
             findings=parsed_tuple,

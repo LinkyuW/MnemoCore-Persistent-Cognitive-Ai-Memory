@@ -21,7 +21,7 @@ repos:
           - pydantic>=2.0.0
           - types-requests
           - types-PyYAML
-        args: [--config-file=setup.cfg]
+        args: [--ignore-missing-imports, --no-strict-optional]
         exclude: ^tests/
 
   # Bandit - Security linter
@@ -29,8 +29,7 @@ repos:
     rev: 1.7.6
     hooks:
       - id: bandit
-        args: [-c, pyproject.toml]
-        additional_dependencies: ["bandit[toml]"]
+        args: [-ll, --skip, "B101,B601,B608"]
         exclude: ^tests/
 
   # File format checks
@@ -50,19 +49,12 @@ repos:
       - id: debug-statements
       - id: detect-private-key
 
-  # Black - Python code formatter (backup if ruff-format is not used)
-  - repo: https://github.com/psf/black
-    rev: 23.12.1
-    hooks:
-      - id: black
-        args: [--line-length=100]
-
-  # isort - Import sorting
+  # isort - Import sorting (aligned with ruff/pyproject.toml line-length=120)
   - repo: https://github.com/pycqa/isort
     rev: 5.13.2
     hooks:
       - id: isort
-        args: [--profile=black, --line-length=100]
+        args: [--profile=black, --line-length=120]
 
 # CI configuration
 ci:

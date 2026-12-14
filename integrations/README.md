@@ -59,13 +59,21 @@ Pure-Python adapters built on the public `AgentMemory` API, all sharing the
 policy-controlled `AgentMemoryBridge`:
 
 ```python
-from mnemocore.agent_memory import MemoryScope, SyncAgentMemory
+import asyncio
+from mnemocore.agent_memory import AgentMemory, MemoryScope
 from mnemocore.integrations import AgentMemoryBridge, IntegrationPolicy
 
-scope = MemoryScope(tenant_id="acme", user_id="alice", agent_id="ops-bot")
-with SyncAgentMemory.open("./memory.db", scope=scope) as memory:
-    bridge = AgentMemoryBridge(memory, scope, policy=IntegrationPolicy(allow_writes=True))
-    ...  # async context()/remember()/finish() helpers
+
+async def main() -> None:
+    scope = MemoryScope(tenant_id="acme", user_id="alice", agent_id="ops-bot")
+    async with await AgentMemory.open("./memory.db", scope=scope) as memory:
+        bridge = AgentMemoryBridge(memory, policy=IntegrationPolicy(allow_writes=True))
+        await bridge.remember("Use WAL mode for SQLite.", kind="fact")
+        context = await bridge.context("SQLite journal mode")
+        print(context)
+
+
+asyncio.run(main())
 ```
 
 `LangGraphMemory`, `CrewAIMemoryTools`, `OpenClawMemory`, and `MCPMemoryTools`
@@ -80,18 +88,34 @@ pip install "mnemocore[server]"
 ```
 
 ```python
+import hmac
 from fastapi import Request
 from mnemocore.agent_memory import MemoryScope
 from mnemocore.api.scope_authorization import ScopeAuthorizer
 from mnemocore.api.v3_app import create_v3_app
 
 
-class StaticTokenAuthorizer(ScopeAuthorizer):
+class ScopeTokenAuthorizer(ScopeAuthorizer):
+    def __init__(self, tokens_by_scope_key: dict[str, str]) -> None:
+        self._tokens_by_scope_key = dict(tokens_by_scope_key)
+
     async def authorize(self, request: Request, scope: MemoryScope) -> bool:
-        return request.headers.get("X-Scope-Token") == f"{scope.tenant_id}:{scope.user_id}"
+        expected = self._tokens_by_scope_key.get(scope.scope_key)
+        provided = request.headers.get("X-Scope-Token")
+        if expected is None or provided is None:
+            return False
+        return bool(hmac.compare_digest(provided, expected))
 
 
-app = create_v3_app("memory.db", scope_authorizer=StaticTokenAuthorizer())
+allowed_scope = MemoryScope(
+    tenant_id="acme", user_id="alice", agent_id="ops-bot", project_id="proj-a"
+)
+app = create_v3_app(
+    "memory.db",
+    scope_authorizer=ScopeTokenAuthorizer(
+        {allowed_scope.scope_key: "replace-with-random-secret"}
+    ),
+)
 ```
 
 Without a configured `scope_authorizer`, all `/v3/memories` routes fail closed
@@ -102,9 +126,6 @@ module-level `app`. See [docs/API.md](../docs/API.md) for route schemas.
 ## 5. Client templates in this directory
 
 - **Claude Code**: [claude_code/README.md](claude_code/README.md) — project-scoped
-  assisted-review subagent (`memory-reviewer.md`, `mcp.review.example.json`)
+  stdio config (`mcp_config.json`) and assisted-review subagent
+  (`memory-reviewer.md`, `mcp.review.example.json`)
 - **OpenAI Codex**: [codex/README.md](codex/README.md) — `memory-reviewer.toml`
-
-> **Legacy note:** `claude_code/mcp_config.json` targets the removed pre-v3
-> HTTP/REST module and is kept only for historical reference — do not use it.
-> Use the stdio `mnemocore-mcp` configuration in section 1 instead.

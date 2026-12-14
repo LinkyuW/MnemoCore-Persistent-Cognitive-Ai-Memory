@@ -19,13 +19,16 @@ are hidden per model rather than retired globally.
 
 from __future__ import annotations
 
+import hashlib
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
 
-from mnemocore.agent_memory.models import MemoryRecord
+from mnemocore.agent_memory.models import MemoryRecord, MemoryScope
+from mnemocore.hybrid.contracts import ExactScopeError
+from mnemocore.hybrid.eligibility import is_retrievable
 from mnemocore.hybrid.retrieval import BinaryHDV, lexical_similarity
 
 PROBE_TYPES = frozenset({"leave_one_out", "add_one", "promotion"})
@@ -197,23 +200,48 @@ class SleepReport:
 Runner = Callable[[SleepTask, Sequence[MemoryRecord]], RunResult]
 
 
-def select_task_context(
-    task: SleepTask,
+def _validate_and_filter_pool(
     pool: Sequence[MemoryRecord],
     *,
-    context_size: int = 3,
+    scope: MemoryScope | None = None,
+) -> list[MemoryRecord]:
+    """Validate exact-scope uniformity, deduplicate keeping latest, and filter retrievable."""
+    if scope is not None and not isinstance(scope, MemoryScope):
+        raise TypeError("scope must be a MemoryScope or None")
+
+    expected_scope_key: str | None = scope.scope_key if scope is not None else None
+    deduped: dict[str, MemoryRecord] = {}
+    for record in pool:
+        if not isinstance(record, MemoryRecord):
+            raise TypeError("pool must contain MemoryRecord instances")
+        rec_scope_key = record.scope.scope_key
+        if expected_scope_key is None:
+            expected_scope_key = rec_scope_key
+        elif rec_scope_key != expected_scope_key:
+            raise ExactScopeError(
+                "pool records must belong to a single exact MemoryScope"
+            )
+        # Keep the latest record per ID so status transitions (e.g. QUARANTINED)
+        # supersede earlier snapshots before eligibility filtering.
+        deduped[record.id] = record
+
+    return [record for record in deduped.values() if is_retrievable(record)]
+
+
+def _rank_task_context(
+    task: SleepTask,
+    eligible_pool: Sequence[MemoryRecord],
+    *,
+    context_size: int,
     pool_vectors: Mapping[str, int] | None = None,
 ) -> tuple[MemoryRecord, ...]:
-    """Deterministically rank ``pool`` for ``task.prompt`` and take top ``context_size``."""
-    if not _is_real_int(context_size) or context_size < 1:
-        raise ValueError("context_size must be a positive integer")
-    if not pool:
+    if not eligible_pool:
         return ()
 
     query_vec = BinaryHDV.encode(task.prompt)
 
     scored: list[tuple[float, str, MemoryRecord]] = []
-    for record in pool:
+    for record in eligible_pool:
         lex = lexical_similarity(task.prompt, record.content)
         rec_vec = (
             pool_vectors[record.id]
@@ -226,6 +254,31 @@ def select_task_context(
 
     scored.sort(key=lambda item: (item[0], item[1]))
     return tuple(item[2] for item in scored[:context_size])
+
+
+def select_task_context(
+    task: SleepTask,
+    pool: Sequence[MemoryRecord],
+    *,
+    context_size: int = 3,
+    pool_vectors: Mapping[str, int] | None = None,
+    scope: MemoryScope | None = None,
+) -> tuple[MemoryRecord, ...]:
+    """Deterministically rank ``pool`` for ``task.prompt`` and take top ``context_size``."""
+    if not _is_real_int(context_size) or context_size < 1:
+        raise ValueError("context_size must be a positive integer")
+    if scope is not None and not isinstance(scope, MemoryScope):
+        raise TypeError("scope must be a MemoryScope or None")
+    if not pool:
+        return ()
+
+    eligible_pool = _validate_and_filter_pool(pool, scope=scope)
+    return _rank_task_context(
+        task,
+        eligible_pool,
+        context_size=context_size,
+        pool_vectors=pool_vectors,
+    )
 
 
 def _resolve_policy(prune_policy: Any | None) -> SleepPrunePolicy:
@@ -369,6 +422,7 @@ def run_sleep_cycle(
     pool: Sequence[MemoryRecord],
     runner: Runner,
     *,
+    scope: MemoryScope | None = None,
     context_size: int = 3,
     model_id: str = "",
     agent_id: str = "",
@@ -387,11 +441,13 @@ def run_sleep_cycle(
       ``max_promotion_candidates`` top-ranked records when ``len(pool)`` exceeds
       the cap): ``run([m, *(promo_pool \\ {m})]) - run(promo_pool \\ {m})``.
 
-    All ``runner`` invocations are deduplicated by ``(task_id, tuple(r.id for r in ctx))``
+    All ``runner`` invocations are deduplicated by ``(task_id, prompt_hash, tuple(r.id for r in ctx))``
     within each cycle, and ``total_replays`` reports the exact count of ``runner`` calls.
     When ``continue_on_error=True``, runner exceptions on an individual task are
     recorded in :attr:`SleepReport.failed_task_ids` without aborting the remaining tasks.
     """
+    if scope is not None and not isinstance(scope, MemoryScope):
+        raise TypeError("scope must be a MemoryScope or None")
     if not _is_real_int(context_size) or context_size < 1:
         raise ValueError("context_size must be a positive integer")
     if not _is_real_int(max_promotion_candidates) or max_promotion_candidates < 1:
@@ -405,14 +461,7 @@ def run_sleep_cycle(
     if not callable(runner):
         raise TypeError("runner must be callable")
 
-    unique_pool: list[MemoryRecord] = []
-    seen_ids: set[str] = set()
-    for record in pool:
-        if not isinstance(record, MemoryRecord):
-            raise TypeError("pool must contain MemoryRecord instances")
-        if record.id not in seen_ids:
-            seen_ids.add(record.id)
-            unique_pool.append(record)
+    unique_pool = _validate_and_filter_pool(pool, scope=scope)
 
     task_list = tuple(tasks)
     for task in task_list:
@@ -441,13 +490,15 @@ def run_sleep_cycle(
         )
 
     pool_vectors = {rec.id: BinaryHDV.encode(rec.content) for rec in unique_pool}
-    replay_cache: dict[tuple[str, tuple[str, ...]], RunResult] = {}
+    replay_cache: dict[tuple[str, str, tuple[str, ...]], RunResult] = {}
     total_replays = 0
 
-    def evaluate_slice(task: SleepTask, ctx: Sequence[MemoryRecord]) -> RunResult:
+    def evaluate_slice(
+        task: SleepTask, prompt_digest: str, ctx: Sequence[MemoryRecord]
+    ) -> RunResult:
         nonlocal total_replays
         ctx_tuple = tuple(ctx)
-        cache_key = (task.task_id, tuple(r.id for r in ctx_tuple))
+        cache_key = (task.task_id, prompt_digest, tuple(r.id for r in ctx_tuple))
         cached = replay_cache.get(cache_key)
         if cached is not None:
             return cached
@@ -463,6 +514,11 @@ def run_sleep_cycle(
 
     def _run_task(task: SleepTask) -> list[CounterfactualObservation]:
         task_obs: list[CounterfactualObservation] = []
+        prompt_digest = hashlib.sha256(
+            f"{task.prompt}\x00{task.situation_key}\x00{task.expected_answer}".encode(
+                "utf-8"
+            )
+        ).hexdigest()
 
         def record_obs(memory_id: str, probe_type: str, delta: float) -> None:
             task_obs.append(
@@ -477,20 +533,29 @@ def run_sleep_cycle(
                 )
             )
 
-        baseline_ctx = select_task_context(
+        # Score unique_pool once per task to obtain both baseline_ctx and any
+        # capped promotion pool without double-scoring the entire pool.
+        need_promo_ranking = len(unique_pool) > max_promotion_candidates
+        rank_limit = (
+            max(context_size, max_promotion_candidates)
+            if need_promo_ranking
+            else context_size
+        )
+        ranked_ctx = _rank_task_context(
             task,
             unique_pool,
-            context_size=context_size,
+            context_size=rank_limit,
             pool_vectors=pool_vectors,
         )
+        baseline_ctx = ranked_ctx[:context_size]
         baseline_ids = {rec.id for rec in baseline_ctx}
-        baseline_res = evaluate_slice(task, baseline_ctx)
+        baseline_res = evaluate_slice(task, prompt_digest, baseline_ctx)
         baseline_rate = baseline_res.pass_rate
 
         # 1. Leave-one-out probe on every memory in baseline C.
         for candidate in baseline_ctx:
             without_ctx = [rec for rec in baseline_ctx if rec.id != candidate.id]
-            without_res = evaluate_slice(task, without_ctx)
+            without_res = evaluate_slice(task, prompt_digest, without_ctx)
             record_obs(
                 candidate.id,
                 "leave_one_out",
@@ -502,7 +567,7 @@ def run_sleep_cycle(
             if candidate.id in baseline_ids:
                 continue
             added_ctx = (candidate, *baseline_ctx)
-            added_res = evaluate_slice(task, added_ctx)
+            added_res = evaluate_slice(task, prompt_digest, added_ctx)
             record_obs(
                 candidate.id,
                 "add_one",
@@ -511,20 +576,15 @@ def run_sleep_cycle(
 
         # 3. Promotion probe across the bounded promotion pool:
         # [m, *(promo_pool \ {m})] vs (promo_pool \ {m}).
-        if len(unique_pool) <= max_promotion_candidates:
-            promo_pool: Sequence[MemoryRecord] = unique_pool
+        if need_promo_ranking:
+            promo_pool: Sequence[MemoryRecord] = ranked_ctx[:max_promotion_candidates]
         else:
-            promo_pool = select_task_context(
-                task,
-                unique_pool,
-                context_size=max_promotion_candidates,
-                pool_vectors=pool_vectors,
-            )
+            promo_pool = unique_pool
         for candidate in promo_pool:
             others = [rec for rec in promo_pool if rec.id != candidate.id]
             promoted_ctx = (candidate, *others)
-            promoted_res = evaluate_slice(task, promoted_ctx)
-            others_res = evaluate_slice(task, others)
+            promoted_res = evaluate_slice(task, prompt_digest, promoted_ctx)
+            others_res = evaluate_slice(task, prompt_digest, others)
             record_obs(
                 candidate.id,
                 "promotion",

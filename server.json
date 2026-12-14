@@ -13,6 +13,17 @@
       "identifier": "mnemocore",
       "version": "6.1.0",
       "runtimeHint": "uvx",
+      "runtimeArguments": [
+        {
+          "type": "named",
+          "name": "--from",
+          "value": "mnemocore==6.1.0"
+        },
+        {
+          "type": "positional",
+          "value": "mnemocore-mcp"
+        }
+      ],
       "transport": {
         "type": "stdio"
       },

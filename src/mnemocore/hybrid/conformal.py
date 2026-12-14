@@ -19,6 +19,7 @@ from __future__ import annotations
 import math
 from collections.abc import Iterable
 from dataclasses import dataclass
+from fractions import Fraction
 
 DEFAULT_THRESHOLD_GRID: tuple[float, ...] = tuple(i / 100.0 for i in range(101))
 
@@ -91,6 +92,17 @@ class ConformalThresholdResult:
                 _validate_finite_real(self.threshold, "threshold"),
             )
 
+        for rate_name in (
+            "empirical_risk",
+            "finite_sample_upper_bound",
+            "accepted_coverage",
+            "conditional_error_rate",
+        ):
+            rate_val = _validate_finite_real(getattr(self, rate_name), rate_name)
+            if not 0.0 <= rate_val <= 1.0:
+                raise ValueError(f"{rate_name} must be between 0 and 1")
+            object.__setattr__(self, rate_name, rate_val)
+
         if isinstance(self.sample_count, bool) or not isinstance(
             self.sample_count, int
         ):
@@ -157,10 +169,11 @@ def calibrate_conformal_threshold(
 
     sorted_grid = _normalize_grid(grid)
     n = len(sample_list)
+    alpha_frac = Fraction(str(alpha_val))
 
     # Minimum feasible finite-sample upper bound is 1 / (n + 1) (at zero errors).
     # Whenever n < ceil(1 / alpha) - 1, even L_i = 0 everywhere exceeds alpha.
-    if n == 0 or (1.0 / (n + 1)) > alpha_val:
+    if n == 0 or Fraction(1, n + 1) > alpha_frac:
         return ConformalThresholdResult(
             threshold=None,
             abstain_all=True,
@@ -172,17 +185,23 @@ def calibrate_conformal_threshold(
             sample_count=n,
         )
 
-    for threshold in sorted_grid:
-        accepted_count = 0
-        false_accept_count = 0
-        for sample in sample_list:
-            if sample.score >= threshold:
-                accepted_count += 1
-                if not sample.sufficient:
-                    false_accept_count += 1
+    # Sort samples once by score ascending and sweep monotonically across
+    # sorted_grid in O(N log N + |grid|) total time, checking the finite-sample
+    # bound with exact rational arithmetic to eliminate float rounding drift.
+    ordered_samples = sorted(sample_list, key=lambda s: s.score)
+    ptr = 0
+    accepted_count = n
+    false_accept_count = sum(1 for sample in ordered_samples if not sample.sufficient)
 
-        upper_bound = (false_accept_count + 1) / (n + 1)
-        if upper_bound <= alpha_val:
+    for threshold in sorted_grid:
+        while ptr < n and ordered_samples[ptr].score < threshold:
+            accepted_count -= 1
+            if not ordered_samples[ptr].sufficient:
+                false_accept_count -= 1
+            ptr += 1
+
+        if Fraction(false_accept_count + 1, n + 1) <= alpha_frac:
+            upper_bound = (false_accept_count + 1) / (n + 1)
             empirical_risk = false_accept_count / n
             accepted_coverage = accepted_count / n
             conditional_error_rate = (

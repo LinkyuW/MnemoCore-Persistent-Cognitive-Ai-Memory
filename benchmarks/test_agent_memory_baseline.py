@@ -3,14 +3,13 @@ import os
 import socket
 import subprocess
 import sys
-from pathlib import Path
 
 import pytest
 
 from benchmarks.agent_memory_baseline import (
     BenchmarkConfig,
-    _set_network_denial,
     _nearest_rank,
+    _set_network_denial,
     _validate_checkpoint,
     build_corpus,
     corpus_sha256,

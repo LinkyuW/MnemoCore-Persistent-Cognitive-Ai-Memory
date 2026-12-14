@@ -36,6 +36,13 @@ from .fts_index import (
     fts5_available,
 )
 from .graph_builder import extract_entities, infer_associative_edges
+from .planner import (
+    RetrievalIntent,
+    RetrievalPlan,
+    filter_records_by_temporal_plan,
+    plan_retrieval,
+    record_matches_temporal_plan,
+)
 from .query_parser import (
     ParsedTemporalQuery,
     TagMatchMode,
@@ -59,7 +66,12 @@ from .retrieval import (
     evaluate_abstention,
     lexical_similarity,
 )
-from .runtime import HybridMemoryRuntime, PlanApplyReceipt, SyncHybridMemoryRuntime
+from .runtime import (
+    HybridMemoryRuntime,
+    PlanApplyReceipt,
+    PlannedRetrievalResponse,
+    SyncHybridMemoryRuntime,
+)
 from .semantic import (
     CallableEmbedder,
     EmbeddingCacheStats,
@@ -108,8 +120,11 @@ __all__ = [
     "PackedContext",
     "ParsedTemporalQuery",
     "PlanApplyReceipt",
+    "PlannedRetrievalResponse",
     "RelationEdge",
+    "RetrievalIntent",
     "RetrievalObservability",
+    "RetrievalPlan",
     "RetrievalRequest",
     "RunResult",
     "RuntimeFactory",
@@ -136,6 +151,7 @@ __all__ = [
     "evaluate_abstention",
     "evaluate_packed_utility",
     "extract_entities",
+    "filter_records_by_temporal_plan",
     "fts5_available",
     "infer_associative_edges",
     "lexical_similarity",
@@ -143,5 +159,7 @@ __all__ = [
     "matches_tags",
     "pack_context",
     "parse_temporal_query",
+    "plan_retrieval",
+    "record_matches_temporal_plan",
     "run_sleep_cycle",
 ]

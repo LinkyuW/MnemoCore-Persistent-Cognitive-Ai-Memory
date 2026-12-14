@@ -21,11 +21,28 @@ _COMMITMENT_PREFIX = "mnemocore:commit:v1:"
 # enforceable. schema.py builds these triggers under exactly these names, and
 # verify_chain() fails when any of them is missing (they are droppable by a
 # DB writer, so their presence must be re-checked at verification time).
-REQUIRED_AUDIT_TRIGGERS = (
-    "trg_audit_journal_immutable_update",
-    "trg_audit_journal_immutable_delete",
-)
+REQUIRED_AUDIT_TRIGGER_SQL: dict[str, str] = {
+    "trg_audit_journal_immutable_update": """
+        CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_update
+        BEFORE UPDATE ON audit_journal
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_journal is immutable');
+        END
+    """,
+    "trg_audit_journal_immutable_delete": """
+        CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_delete
+        BEFORE DELETE ON audit_journal
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_journal is immutable');
+        END
+    """,
+}
+REQUIRED_AUDIT_TRIGGERS = tuple(REQUIRED_AUDIT_TRIGGER_SQL.keys())
 _REQUIRED_AUDIT_TRIGGERS = REQUIRED_AUDIT_TRIGGERS
+
+
+def _normalize_trigger_sql(sql: str) -> str:
+    return " ".join(sql.casefold().split()).rstrip(";")
 
 
 def _normalize_hmac_key(hmac_key: bytes | str | None) -> bytes | None:
@@ -91,6 +108,8 @@ def salted_commitment(salt: str, content: str) -> str:
     """Compute a domain-separated SHA-256 commitment over ``salt`` and ``content``."""
     if not isinstance(salt, str) or not salt:
         raise ValidationError("salt must be a non-empty string")
+    if "\x00" in salt:
+        raise ValidationError("salt must not contain NUL characters")
     if not isinstance(content, str):
         raise ValidationError("content must be a string")
     material = f"{_COMMITMENT_PREFIX}{salt}\x00{content}".encode("utf-8")
@@ -293,7 +312,7 @@ def verify_chain(
         raise ValidationError(
             "expected_head_seq must be a non-negative integer or None"
         )
-    rows = conn.execute(
+    cursor = conn.execute(
         """
         SELECT seq, entry_id, event_type, memory_id, commitment,
                payload_json, prev_hash, entry_hash, created_at
@@ -302,14 +321,26 @@ def verify_chain(
         ORDER BY seq ASC
         """,
         (scope_key,),
-    ).fetchall()
+    )
 
     expected_seq = 1
     expected_prev_hash = GENESIS
     count = 0
 
-    for row in rows:
-        seq = int(row[0])
+    for row in cursor:
+        raw_seq = row[0]
+        if isinstance(raw_seq, bool) or not isinstance(raw_seq, int):
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=count,
+                head_seq=expected_seq - 1,
+                head_hash=expected_prev_hash,
+                error=f"malformed seq value at position {expected_seq}: {raw_seq!r}",
+                broken_seq=expected_seq,
+                keyed=keyed,
+            )
+        seq = raw_seq
         entry_id = row[1]
         event_type = row[2]
         memory_id = row[3]
@@ -323,10 +354,27 @@ def verify_chain(
             return ChainVerificationResult(
                 scope_key=scope_key,
                 valid=False,
-                entry_count=len(rows),
+                entry_count=count,
                 head_seq=expected_seq - 1,
                 head_hash=expected_prev_hash,
                 error=f"sequence gap or reorder: expected seq {expected_seq}, found {seq}",
+                broken_seq=seq,
+                keyed=keyed,
+            )
+        if (
+            not isinstance(entry_id, str)
+            or not isinstance(event_type, str)
+            or (memory_id is not None and not isinstance(memory_id, str))
+            or (commitment is not None and not isinstance(commitment, str))
+            or not isinstance(created_at, str)
+        ):
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=count,
+                head_seq=expected_seq - 1,
+                head_hash=expected_prev_hash,
+                error=f"malformed column types at seq {seq}",
                 broken_seq=seq,
                 keyed=keyed,
             )
@@ -336,7 +384,7 @@ def verify_chain(
             return ChainVerificationResult(
                 scope_key=scope_key,
                 valid=False,
-                entry_count=len(rows),
+                entry_count=count,
                 head_seq=expected_seq - 1,
                 head_hash=expected_prev_hash,
                 error=f"prev_hash mismatch at seq {seq}",
@@ -350,20 +398,20 @@ def verify_chain(
             recomputed = compute_entry_hash(
                 scope_key=scope_key,
                 seq=seq,
-                entry_id=str(entry_id),
-                event_type=str(event_type),
-                memory_id=None if memory_id is None else str(memory_id),
-                commitment=None if commitment is None else str(commitment),
+                entry_id=entry_id,
+                event_type=event_type,
+                memory_id=memory_id,
+                commitment=commitment,
                 payload=payload,
                 prev_hash=prev_hash,
-                created_at=str(created_at),
+                created_at=created_at,
                 hmac_key=key_bytes,
             )
-        except ValidationError as error:
+        except (ValidationError, TypeError, ValueError) as error:
             return ChainVerificationResult(
                 scope_key=scope_key,
                 valid=False,
-                entry_count=len(rows),
+                entry_count=count,
                 head_seq=expected_seq - 1,
                 head_hash=expected_prev_hash,
                 error=f"invalid payload at seq {seq}: {error}",
@@ -377,7 +425,7 @@ def verify_chain(
             return ChainVerificationResult(
                 scope_key=scope_key,
                 valid=False,
-                entry_count=len(rows),
+                entry_count=count,
                 head_seq=expected_seq - 1,
                 head_hash=expected_prev_hash,
                 error=f"entry_hash mismatch at seq {seq}",
@@ -390,10 +438,10 @@ def verify_chain(
         count += 1
 
     if verify_triggers:
-        present_triggers = {
-            str(r[0])
+        present_triggers: dict[str, str | None] = {
+            str(r[0]): (None if r[1] is None else str(r[1]))
             for r in conn.execute(
-                "SELECT name FROM sqlite_master "
+                "SELECT name, sql FROM sqlite_master "
                 "WHERE type = 'trigger' AND tbl_name = 'audit_journal'"
             ).fetchall()
         }
@@ -410,6 +458,30 @@ def verify_chain(
                 error=(
                     "missing audit_journal immutability trigger(s): "
                     f"{', '.join(missing_triggers)}"
+                ),
+                broken_seq=None,
+                keyed=keyed,
+            )
+        tampered_triggers: list[str] = []
+        for name, canonical_sql in REQUIRED_AUDIT_TRIGGER_SQL.items():
+            actual_sql = present_triggers.get(name)
+            normalized_expected = _normalize_trigger_sql(canonical_sql)
+            accepted = {
+                normalized_expected,
+                normalized_expected.replace(" if not exists", "", 1),
+            }
+            if actual_sql is None or _normalize_trigger_sql(actual_sql) not in accepted:
+                tampered_triggers.append(name)
+        if tampered_triggers:
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=count,
+                head_seq=count,
+                head_hash=expected_prev_hash,
+                error=(
+                    "tampered audit_journal immutability trigger(s): "
+                    f"{', '.join(tampered_triggers)}"
                 ),
                 broken_seq=None,
                 keyed=keyed,
@@ -477,6 +549,7 @@ def verify_chain(
 
 __all__ = [
     "REQUIRED_AUDIT_TRIGGERS",
+    "REQUIRED_AUDIT_TRIGGER_SQL",
     "ChainVerificationResult",
     "GENESIS",
     "JournalEntry",

@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sqlite3
+import stat
 import sys
 import uuid
 from collections.abc import Sequence
@@ -18,6 +20,7 @@ from mnemocore.agent_memory import (
     BundleError,
     CacheStableContextConfig,
     MemoryKind,
+    MemoryNotFoundError,
     MemoryScope,
     MemoryStatus,
     SyncAgentMemory,
@@ -34,6 +37,9 @@ from mnemocore.mcp.v3_stdio import (
     serialize_record,
     serialize_scope,
 )
+
+_MAX_IMPORT_BUNDLE_BYTES = 100 * 1024 * 1024
+_MAX_LIMIT = 1000
 
 
 def _add_common_options(
@@ -313,6 +319,10 @@ def _resolve_common(args: argparse.Namespace) -> tuple[str, MemoryScope, bool]:
         raise ValueError(
             "--db ':memory:' is not supported; provide a persistent SQLite file path"
         )
+    if Path(db_path).is_dir():
+        raise ValueError(
+            f"--db path points to a directory, expected a SQLite database file: {db_path}"
+        )
     tenant = args.tenant if args.tenant is not None else "local"
     user = args.user if args.user is not None else "default"
     agent = args.agent if args.agent is not None else "default"
@@ -425,25 +435,20 @@ def main(
 
         if args.command == "mcp":
             mcp_argv = [
-                "--db",
-                db_path,
-                "--tenant",
-                scope.tenant_id,
-                "--user",
-                scope.user_id,
-                "--agent",
-                scope.agent_id,
-                "--candidate-budget",
-                str(args.candidate_budget),
+                f"--db={db_path}",
+                f"--tenant={scope.tenant_id}",
+                f"--user={scope.user_id}",
+                f"--agent={scope.agent_id}",
+                f"--candidate-budget={args.candidate_budget}",
             ]
             if scope.project_id is not None:
-                mcp_argv.extend(["--workspace", scope.project_id])
+                mcp_argv.append(f"--workspace={scope.project_id}")
             if args.allow_write:
                 mcp_argv.append("--allow-write")
             if args.allow_export:
                 mcp_argv.append("--allow-export")
             if args.model is not None:
-                mcp_argv.extend(["--model", args.model])
+                mcp_argv.append(f"--model={args.model}")
             return int(v3_stdio.main(mcp_argv, stdin=mcp_stdin, stdout=mcp_stdout))
 
         if args.command == "remember":
@@ -474,8 +479,8 @@ def main(
             return 0
 
         if args.command == "recall":
-            if args.limit < 1:
-                raise ValueError("--limit must be >= 1")
+            if not 1 <= args.limit <= _MAX_LIMIT:
+                raise ValueError(f"--limit must be between 1 and {_MAX_LIMIT}")
             with SyncHybridMemoryRuntime.open(db_path, scope=scope) as runtime:
                 kind_filter = MemoryKind(args.kind) if args.kind is not None else None
                 hits = runtime.recall(
@@ -596,7 +601,15 @@ def main(
 
         if args.command == "import":
             signing_key = _read_signing_key_from_env(args.signing_key_env)
-            raw_bundle = json.loads(Path(args.bundle_path).read_text(encoding="utf-8"))
+            bundle_path = Path(args.bundle_path)
+            st = bundle_path.stat()
+            if not stat.S_ISREG(st.st_mode):
+                raise ValueError(f"Bundle path is not a regular file: {bundle_path}")
+            if st.st_size > _MAX_IMPORT_BUNDLE_BYTES:
+                raise ValueError(
+                    f"Bundle file exceeds maximum size of {_MAX_IMPORT_BUNDLE_BYTES} bytes"
+                )
+            raw_bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
                 report = memory.import_bundle(
                     raw_bundle,
@@ -638,6 +651,7 @@ def main(
                         description=args.description,
                         char_limit=args.char_limit,
                         read_only=bool(args.read_only),
+                        caller_agent_id=scope.agent_id,
                     )
                     payload = serialize_block(block)
                     _emit(
@@ -654,6 +668,7 @@ def main(
                         args.label,
                         args.text,
                         expected_version=args.expected_version,
+                        caller_agent_id=scope.agent_id,
                     )
                     payload = serialize_block(block)
                     _emit(
@@ -667,6 +682,8 @@ def main(
                     return 0
 
         if args.command == "compile-context":
+            if not 1 <= args.limit <= _MAX_LIMIT:
+                raise ValueError(f"--limit must be between 1 and {_MAX_LIMIT}")
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
                 active_records = []
                 offset = 0
@@ -680,17 +697,24 @@ def main(
                         break
                     offset += len(batch)
                 blocks = memory.list_blocks()
+                history_by_id: dict[str, Sequence[Any]] = {}
+                for rec in active_records:
+                    try:
+                        history_by_id[rec.id] = memory.history(rec.id)
+                    except MemoryNotFoundError:
+                        continue
                 dynamic_hits: Sequence[Any] = ()
                 if args.query is not None:
-                    with SyncHybridMemoryRuntime(memory, scope=scope) as runtime:
-                        dynamic_hits = runtime.recall(
-                            scope, args.query, limit=args.limit
-                        )
+                    # Do not wrap borrowed `memory` in a context manager here:
+                    # closing the runtime would prematurely close `memory`.
+                    runtime = SyncHybridMemoryRuntime(memory, scope=scope)
+                    dynamic_hits = runtime.recall(scope, args.query, limit=args.limit)
                 compiled = compile_cache_stable_context(
                     active_records,
                     blocks=blocks,
                     dynamic_hits=dynamic_hits,
                     config=CacheStableContextConfig(),
+                    history_by_id=history_by_id,
                 )
             _emit(
                 out,
@@ -745,8 +769,10 @@ def main(
         BundleError,
         FileNotFoundError,
         OSError,
+        RecursionError,
         ValueError,
         json.JSONDecodeError,
+        sqlite3.Error,
     ) as exc:
         err.write(f"Error: {exc}\n")
         err.flush()

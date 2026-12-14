@@ -12,6 +12,9 @@ on:
         default: 'true'
         type: boolean
 
+permissions:
+  contents: read
+
 env:
   REGISTRY_GHCR: ghcr.io
   # OCI image references are lowercase and must include the GHCR namespace.
@@ -24,6 +27,7 @@ jobs:
   build-ghcr:
     name: Build & Push (GHCR)
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     permissions:
       contents: read
       packages: write

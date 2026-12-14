@@ -4,12 +4,11 @@ import sys
 from datetime import datetime, timezone
 from pathlib import Path
 
-import pytest
-
-from mnemocore.agent_memory import MemoryKind, MemoryRecord, MemoryScope
-from mnemocore.agent_memory.fingerprint import _FINGERPRINT_BYTES, fingerprint_similarity
-from mnemocore.agent_memory import sqlite_store
-
+from mnemocore.agent_memory import MemoryKind, MemoryRecord, MemoryScope, sqlite_store
+from mnemocore.agent_memory.fingerprint import (
+    _FINGERPRINT_BYTES,
+    fingerprint_similarity,
+)
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 

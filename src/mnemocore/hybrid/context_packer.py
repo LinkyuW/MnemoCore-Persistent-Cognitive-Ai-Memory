@@ -23,25 +23,49 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
 
+from mnemocore.agent_memory.context import estimate_tokens as _unicode_estimate_tokens
+from mnemocore.agent_memory.untrusted import (
+    _CACHE_BREAKPOINT_RE,
+    _ESCAPED_MEMORY_BLOCK_CLOSE,
+    _EXACT_MEMORY_BLOCK_CLOSE,
+    _MEMORY_BLOCK_TAG_RE,
+    BREAKPOINT_PLACEHOLDER,
+    MEMORY_BLOCK_PLACEHOLDER,
+    neutralize_delimiters,
+)
+
 from .contracts import HybridRecallResult
+from .eligibility import is_retrievable
 from .fts_index import DEFAULT_STOPWORDS
 from .retrieval import BinaryHDV
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 
 
+def _neutralize_untrusted_content(text: str) -> str:
+    """Neutralize prompt framing delimiters, memory_block tags, and breakpoints."""
+    cleaned = neutralize_delimiters(text)
+    cleaned = cleaned.replace(_EXACT_MEMORY_BLOCK_CLOSE, _ESCAPED_MEMORY_BLOCK_CLOSE)
+    cleaned = _MEMORY_BLOCK_TAG_RE.sub(MEMORY_BLOCK_PLACEHOLDER, cleaned)
+    cleaned = _CACHE_BREAKPOINT_RE.sub(BREAKPOINT_PLACEHOLDER, cleaned)
+    return cleaned
+
+
 def estimate_tokens(text: str) -> int:
     """Estimate token count deterministically without external tokenizers.
 
-    Uses a conservative ~4 chars/token heuristic bounded below by word count
-    so short snippets are never under-counted.
+    Combines word count with a Unicode-aware character surcharge (CJK, emoji,
+    and non-ASCII scripts) so neither short ASCII snippets nor multi-byte
+    Unicode content under-counts token budgets.
     """
+    if not isinstance(text, str):
+        raise TypeError("text must be a string")
     stripped = text.strip()
     if not stripped:
         return 1
-    char_est = (len(stripped) + 3) // 4
     word_est = len(stripped.split())
-    return max(1, char_est, word_est)
+    unicode_est = _unicode_estimate_tokens(stripped)
+    return max(1, word_est, unicode_est)
 
 
 def _content_tokens(text: str) -> frozenset[str]:
@@ -87,6 +111,9 @@ class PackableItem:
             or self.token_cost < 1
         ):
             raise ValueError("token_cost must be a positive integer when provided")
+        if not isinstance(self.metadata, Mapping):
+            raise TypeError("metadata must be a mapping")
+        object.__setattr__(self, "metadata", MappingProxyType(dict(self.metadata)))
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,8 +128,14 @@ class PackedContext:
     skipped_over_budget: int
     objective_score: float
 
-    def render(self, separator: str = "\n\n") -> str:
+    def render(self, separator: str = "\n\n", *, escape_untrusted: bool = True) -> str:
         """Join packed item contents in selection order."""
+        if not isinstance(escape_untrusted, bool):
+            raise TypeError("escape_untrusted must be a bool")
+        if escape_untrusted:
+            return separator.join(
+                _neutralize_untrusted_content(item.content) for item in self.items
+            )
         return separator.join(item.content for item in self.items)
 
 
@@ -111,6 +144,7 @@ class _Candidate:
     item: PackableItem
     recall_result: HybridRecallResult | None
     cost: int
+    stripped_content: str
     tokens: frozenset[str]
     hdv: int
 
@@ -119,26 +153,25 @@ def _hdv_hamming_similarity(left: int, right: int) -> float:
     return 1.0 - ((left ^ right).bit_count() / BinaryHDV.bits)
 
 
-def _is_redundant(
+def _is_redundant_pair(
     candidate: _Candidate,
-    selected: Sequence[_Candidate],
+    chosen: _Candidate,
     threshold: float,
 ) -> bool:
-    for chosen in selected:
-        if candidate.item.content.strip() == chosen.item.content.strip():
-            return True
-        if _jaccard(candidate.tokens, chosen.tokens) >= threshold:
-            return True
-        # Require at least minimal token overlap before HDV near-duplicate check
-        # so unrelated short texts with chance Hamming similarity aren't dropped.
-        if (
-            candidate.tokens
-            and chosen.tokens
-            and len(candidate.tokens & chosen.tokens)
-            >= min(2, len(candidate.tokens), len(chosen.tokens))
-            and _hdv_hamming_similarity(candidate.hdv, chosen.hdv) >= threshold
-        ):
-            return True
+    if candidate.stripped_content == chosen.stripped_content:
+        return True
+    if _jaccard(candidate.tokens, chosen.tokens) >= threshold:
+        return True
+    # Require at least minimal token overlap before HDV near-duplicate check
+    # so unrelated short texts with chance Hamming similarity aren't dropped.
+    if (
+        candidate.tokens
+        and chosen.tokens
+        and len(candidate.tokens & chosen.tokens)
+        >= min(2, len(candidate.tokens), len(chosen.tokens))
+        and _hdv_hamming_similarity(candidate.hdv, chosen.hdv) >= threshold
+    ):
+        return True
     return False
 
 
@@ -393,6 +426,8 @@ def pack_context(
     candidates: list[_Candidate] = []
     seen_ids: set[str] = set()
     for entry in hits:
+        if isinstance(entry, HybridRecallResult) and not is_retrievable(entry.memory):
+            continue
         item, recall_result = _extract_item(entry)
         if item.item_id in seen_ids:
             continue
@@ -407,6 +442,7 @@ def pack_context(
                 item=item,
                 recall_result=recall_result,
                 cost=cost,
+                stripped_content=item.content.strip(),
                 tokens=_content_tokens(item.content),
                 hdv=BinaryHDV.encode(item.content),
             )
@@ -452,13 +488,16 @@ def pack_context(
     while remaining:
         best_idx = -1
         best_key: tuple[float, float, str] | None = None
+        last_selected = selected[-1] if selected else None
 
         feasible: list[_Candidate] = []
         for cand in remaining:
             if used_tokens + cand.cost > token_budget:
                 skipped_over_budget += 1
                 continue
-            if _is_redundant(cand, selected, redundancy_threshold):
+            if last_selected is not None and _is_redundant_pair(
+                cand, last_selected, redundancy_threshold
+            ):
                 skipped_redundant += 1
                 continue
             feasible.append(cand)

@@ -8,11 +8,12 @@ import os
 import random
 import sqlite3
 import time
+from collections.abc import Iterator, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
-from typing import BinaryIO, Iterator, Sequence
+from typing import BinaryIO
 from uuid import uuid4
 
 from .errors import (
@@ -23,6 +24,17 @@ from .errors import (
 )
 from .hashchain import append_journal_entry
 from .models import utc_now
+from .schema import _IMMUTABLE_TRIGGER_SQL
+
+_SQL_CHUNK_SIZE = 399
+_SQL_PAIR_CHUNK_SIZE = 199
+
+
+def _iter_chunks(
+    items: Sequence[str], size: int = _SQL_CHUNK_SIZE
+) -> Iterator[Sequence[str]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
 
 
 @dataclass(frozen=True, slots=True)
@@ -124,6 +136,8 @@ def database_operation_lock(path: Path) -> Iterator[None]:
     """
 
     lock_path = Path(f"{path}.lock")
+    if lock_path.is_symlink():
+        raise StorageError(f"Database lock path must not be a symlink: {lock_path}")
     try:
         lock_path.parent.mkdir(parents=True, exist_ok=True)
         handle = lock_path.open("a+b")
@@ -133,6 +147,7 @@ def database_operation_lock(path: Path) -> Iterator[None]:
         ) from error
     _restrict_file_permissions(lock_path)
     locked = False
+    active_exception = False
     try:
         try:
             handle.seek(0, os.SEEK_END)
@@ -148,10 +163,15 @@ def database_operation_lock(path: Path) -> Iterator[None]:
                 fcntl.flock(handle.fileno(), fcntl.LOCK_EX)  # type: ignore[attr-defined]
             locked = True
         except OSError as error:
+            active_exception = True
             raise StorageError(
                 f"Failed to acquire database lock for {path}: {error}"
             ) from error
-        yield
+        try:
+            yield
+        except BaseException:
+            active_exception = True
+            raise
     finally:
         try:
             if locked:
@@ -169,9 +189,10 @@ def database_operation_lock(path: Path) -> Iterator[None]:
 
                     fcntl.flock(handle.fileno(), fcntl.LOCK_UN)  # type: ignore[attr-defined]
         except OSError as error:
-            raise StorageError(
-                f"Failed to release database lock for {path}: {error}"
-            ) from error
+            if not active_exception:
+                raise StorageError(
+                    f"Failed to release database lock for {path}: {error}"
+                ) from error
         finally:
             try:
                 handle.close()
@@ -182,21 +203,25 @@ def database_operation_lock(path: Path) -> Iterator[None]:
 def _component(
     connection: sqlite3.Connection, scope_key: str, requested: set[str]
 ) -> set[str]:
+    edges = connection.execute(
+        """
+        SELECT source_id, target_id FROM memory_relations
+        WHERE scope_key = ? AND relation_type = 'supersedes'
+        """,
+        (scope_key,),
+    ).fetchall()
+    adjacency: dict[str, set[str]] = {}
+    for source_id, target_id in edges:
+        adjacency.setdefault(source_id, set()).add(target_id)
+        adjacency.setdefault(target_id, set()).add(source_id)
     component = set(requested)
-    changed = True
-    while changed:
-        changed = False
-        for source_id, target_id in connection.execute(
-            """
-            SELECT source_id, target_id FROM memory_relations
-            WHERE scope_key = ? AND relation_type = 'supersedes'
-            """,
-            (scope_key,),
-        ):
-            if source_id in component or target_id in component:
-                before = len(component)
-                component.update((source_id, target_id))
-                changed = changed or len(component) != before
+    stack = list(requested)
+    while stack:
+        current = stack.pop()
+        for neighbor in adjacency.get(current, ()):
+            if neighbor not in component:
+                component.add(neighbor)
+                stack.append(neighbor)
     return component
 
 
@@ -207,6 +232,7 @@ def physically_erase(
     *,
     cascade: bool = False,
     erase_blocks: bool = False,
+    hmac_key: bytes | str | None = None,
 ) -> ErasureReceipt:
     """Rewrite the database without selected exact-scope memory streams.
 
@@ -227,6 +253,8 @@ def physically_erase(
     (pinned by regression tests that scan the file bytes before/after).
     """
 
+    if isinstance(memory_ids, (str, bytes)) or not isinstance(memory_ids, Sequence):
+        raise ValidationError("memory_ids must be a sequence of non-empty string ids")
     requested = tuple(dict.fromkeys(memory_ids))
     if not requested or any(
         not isinstance(value, str) or not value.strip() for value in requested
@@ -234,17 +262,30 @@ def physically_erase(
         raise ValidationError("memory_ids must contain at least one non-empty id")
     temporary = path.with_name(f".{path.name}.erase-{uuid4().hex}.tmp")
     try:
-        source_sha256 = _sha256_file(path)
-        with closing(sqlite3.connect(path, timeout=10)) as source:
-            source.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-            placeholders = ",".join("?" for _ in requested)
-            owned = {
-                row[0]
-                for row in source.execute(
-                    f"SELECT id FROM memories WHERE scope_key = ? AND id IN ({placeholders})",
-                    (scope_key, *requested),
+        # Flush WAL before hashing so source_sha256 reflects all committed bytes
+        # and fail closed if another connection prevents truncation.
+        with closing(sqlite3.connect(path, timeout=10)) as checkpoint_conn:
+            checkpoint = checkpoint_conn.execute(
+                "PRAGMA wal_checkpoint(TRUNCATE)"
+            ).fetchone()
+            if checkpoint is not None and int(checkpoint[0]) != 0:
+                raise StorageError(
+                    f"Failed to flush WAL before erasure for {path}: "
+                    f"wal_checkpoint returned busy={checkpoint[0]}"
                 )
-            }
+        source_sha256 = _sha256_file(path)
+
+        with closing(sqlite3.connect(path, timeout=10)) as source:
+            owned: set[str] = set()
+            for req_chunk in _iter_chunks(requested):
+                placeholders = ",".join("?" for _ in req_chunk)
+                owned.update(
+                    row[0]
+                    for row in source.execute(
+                        f"SELECT id FROM memories WHERE scope_key = ? AND id IN ({placeholders})",
+                        (scope_key, *req_chunk),
+                    )
+                )
             if owned != set(requested):
                 raise MemoryNotFoundError(
                     "One or more memories were not found in this scope"
@@ -263,102 +304,112 @@ def physically_erase(
                 target.close()
 
         with closing(sqlite3.connect(temporary)) as rewritten:
+            mode_row = rewritten.execute("PRAGMA journal_mode=DELETE").fetchone()
+            if mode_row is None or str(mode_row[0]).lower() != "delete":
+                raise StorageError(
+                    f"Failed to switch temporary erasure database to DELETE mode "
+                    f"(got {mode_row[0] if mode_row is not None else None!r})"
+                )
             rewritten.execute("PRAGMA foreign_keys=OFF")
             rewritten.execute("BEGIN IMMEDIATE")
-            immutable_triggers = tuple(row[0] for row in rewritten.execute("""
-                    SELECT sql FROM sqlite_master
-                    WHERE type = 'trigger'
-                      AND name IN (
-                        'trg_memory_events_immutable_delete',
-                        'trg_memory_events_immutable_update'
-                      )
-                    ORDER BY name
-                    """) if row[0] is not None)
             rewritten.execute(
                 "DROP TRIGGER IF EXISTS trg_memory_events_immutable_delete"
             )
             rewritten.execute(
                 "DROP TRIGGER IF EXISTS trg_memory_events_immutable_update"
             )
-            marks = ",".join("?" for _ in erased)
             params = tuple(sorted(erased))
-            event_ids = tuple(
-                row[0]
-                for row in rewritten.execute(
-                    f"SELECT id FROM memory_events WHERE scope_key = ? AND memory_id IN ({marks})",
-                    (scope_key, *params),
+            event_id_list: list[str] = []
+            for chunk in _iter_chunks(params):
+                marks = ",".join("?" for _ in chunk)
+                event_id_list.extend(
+                    row[0]
+                    for row in rewritten.execute(
+                        f"SELECT id FROM memory_events WHERE scope_key = ? AND memory_id IN ({marks})",
+                        (scope_key, *chunk),
+                    )
                 )
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_fts WHERE memory_id IN ({marks}) "
-                "AND memory_id IN (SELECT id FROM memories WHERE scope_key = ?)",
-                (*params, scope_key),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_evidence WHERE scope_key = ? "
-                f"AND (memory_id IN ({marks}) OR source_memory_id IN ({marks}))",
-                (scope_key, *params, *params),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_relations WHERE scope_key = ? "
-                f"AND (source_id IN ({marks}) OR target_id IN ({marks}))",
-                (scope_key, *params, *params),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_history WHERE memory_id IN ({marks}) "
-                "AND memory_id IN (SELECT id FROM memories WHERE scope_key = ?)",
-                (*params, scope_key),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_commitments WHERE scope_key = ? AND memory_id IN ({marks})",
-                (scope_key, *params),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_utility WHERE scope_key = ? AND memory_id IN ({marks})",
-                (scope_key, *params),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_utility_context WHERE scope_key = ? AND memory_id IN ({marks})",
-                (scope_key, *params),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_outcome_observations WHERE scope_key = ? AND memory_id IN ({marks})",
-                (scope_key, *params),
-            )
-            rewritten.execute(
-                f"DELETE FROM memory_lifecycle WHERE scope_key = ? AND memory_id IN ({marks})",
-                (scope_key, *params),
-            )
-            rewritten.execute(
-                f"DELETE FROM memories WHERE scope_key = ? AND id IN ({marks})",
-                (scope_key, *params),
-            )
+            event_ids = tuple(dict.fromkeys(event_id_list))
+
+            for chunk in _iter_chunks(params, _SQL_PAIR_CHUNK_SIZE):
+                marks = ",".join("?" for _ in chunk)
+                rewritten.execute(
+                    f"DELETE FROM memory_fts WHERE memory_id IN ({marks}) "
+                    "AND memory_id IN (SELECT id FROM memories WHERE scope_key = ?)",
+                    (*chunk, scope_key),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_evidence WHERE scope_key = ? "
+                    f"AND (memory_id IN ({marks}) OR source_memory_id IN ({marks}))",
+                    (scope_key, *chunk, *chunk),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_relations WHERE scope_key = ? "
+                    f"AND (source_id IN ({marks}) OR target_id IN ({marks}))",
+                    (scope_key, *chunk, *chunk),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_history WHERE memory_id IN ({marks}) "
+                    "AND memory_id IN (SELECT id FROM memories WHERE scope_key = ?)",
+                    (*chunk, scope_key),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_commitments WHERE scope_key = ? AND memory_id IN ({marks})",
+                    (scope_key, *chunk),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_utility WHERE scope_key = ? AND memory_id IN ({marks})",
+                    (scope_key, *chunk),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_utility_context WHERE scope_key = ? AND memory_id IN ({marks})",
+                    (scope_key, *chunk),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_outcome_observations WHERE scope_key = ? AND memory_id IN ({marks})",
+                    (scope_key, *chunk),
+                )
+                rewritten.execute(
+                    f"DELETE FROM memory_lifecycle WHERE scope_key = ? AND memory_id IN ({marks})",
+                    (scope_key, *chunk),
+                )
+            for chunk in _iter_chunks(params):
+                marks = ",".join("?" for _ in chunk)
+                rewritten.execute(
+                    f"DELETE FROM memories WHERE scope_key = ? AND id IN ({marks})",
+                    (scope_key, *chunk),
+                )
             if event_ids:
-                event_marks = ",".join("?" for _ in event_ids)
-                event_params = tuple(event_ids)
-                rewritten.execute(
-                    f"DELETE FROM memory_evidence WHERE scope_key = ? AND event_id IN ({event_marks})",
-                    (scope_key, *event_params),
-                )
-                rewritten.execute(
-                    f"DELETE FROM memory_relations WHERE scope_key = ? AND event_id IN ({event_marks})",
-                    (scope_key, *event_params),
-                )
-                rewritten.execute(
-                    f"DELETE FROM memory_history WHERE event_id IN ({event_marks}) "
-                    "AND event_id IN (SELECT id FROM memory_events WHERE scope_key = ?)",
-                    (*event_params, scope_key),
-                )
-                rewritten.execute(
-                    f"DELETE FROM memory_lifecycle WHERE scope_key = ? AND event_id IN ({event_marks})",
-                    (scope_key, *event_params),
-                )
-                rewritten.execute(
-                    f"DELETE FROM memory_events WHERE scope_key = ? AND id IN ({event_marks})",
-                    (scope_key, *event_params),
-                )
-            for trigger_sql in immutable_triggers:
-                rewritten.execute(trigger_sql)
+                for event_chunk in _iter_chunks(event_ids):
+                    event_marks = ",".join("?" for _ in event_chunk)
+                    rewritten.execute(
+                        f"DELETE FROM memory_evidence WHERE scope_key = ? AND event_id IN ({event_marks})",
+                        (scope_key, *event_chunk),
+                    )
+                    rewritten.execute(
+                        f"DELETE FROM memory_relations WHERE scope_key = ? AND event_id IN ({event_marks})",
+                        (scope_key, *event_chunk),
+                    )
+                    rewritten.execute(
+                        f"DELETE FROM memory_history WHERE event_id IN ({event_marks}) "
+                        "AND event_id IN (SELECT id FROM memory_events WHERE scope_key = ?)",
+                        (*event_chunk, scope_key),
+                    )
+                    rewritten.execute(
+                        f"DELETE FROM memory_lifecycle WHERE scope_key = ? AND event_id IN ({event_marks})",
+                        (scope_key, *event_chunk),
+                    )
+                for event_chunk in _iter_chunks(event_ids):
+                    event_marks = ",".join("?" for _ in event_chunk)
+                    rewritten.execute(
+                        f"DELETE FROM memory_events WHERE scope_key = ? AND id IN ({event_marks})",
+                        (scope_key, *event_chunk),
+                    )
+            for trigger_name in (
+                "trg_memory_events_immutable_delete",
+                "trg_memory_events_immutable_update",
+            ):
+                rewritten.execute(_IMMUTABLE_TRIGGER_SQL[trigger_name])
             if erase_blocks:
                 if _table_exists(rewritten, "memory_block_owners"):
                     rewritten.execute(
@@ -402,10 +453,15 @@ def physically_erase(
                     "source_sha256": source_sha256,
                 },
                 created_at=erased_at_str,
+                hmac_key=hmac_key,
             )
             rewritten.commit()
             rewritten.execute("VACUUM")
-            rewritten.execute("PRAGMA journal_mode=DELETE")
+            post_mode = rewritten.execute("PRAGMA journal_mode=DELETE").fetchone()
+            if post_mode is None or str(post_mode[0]).lower() != "delete":
+                raise StorageError(
+                    "Temporary erasure database did not remain in DELETE mode after VACUUM"
+                )
             foreign_key_errors = rewritten.execute(
                 "PRAGMA foreign_key_check"
             ).fetchall()
@@ -420,9 +476,9 @@ def physically_erase(
             os.fsync(file_handle.fileno())
         _restrict_file_permissions(temporary)
         replacement_sha256 = _sha256_file(temporary)
+        os.replace(temporary, path)
         for suffix in ("-wal", "-shm"):
             Path(f"{path}{suffix}").unlink(missing_ok=True)
-        os.replace(temporary, path)
         _restrict_file_permissions(path)
         if os.name != "nt":
             try:
@@ -446,16 +502,22 @@ def physically_erase(
             journal_seq=journal_entry.seq,
             journal_hash=journal_entry.entry_hash,
         )
-    except (MemoryConflictError, MemoryNotFoundError, ValidationError):
+    except (MemoryConflictError, MemoryNotFoundError, ValidationError, StorageError):
         raise
     except (OSError, sqlite3.Error) as error:
         raise StorageError(
             f"Failed to physically erase memory from {path}: {error}"
         ) from error
     finally:
-        try:
-            temporary.unlink(missing_ok=True)
-        except OSError:
-            # Cleanup is best-effort and must never turn a successful atomic
-            # replacement into a reported erasure failure.
-            pass
+        for candidate in (
+            temporary,
+            Path(f"{temporary}-wal"),
+            Path(f"{temporary}-shm"),
+            Path(f"{temporary}-journal"),
+        ):
+            try:
+                candidate.unlink(missing_ok=True)
+            except OSError:
+                # Cleanup is best-effort and must never turn a successful atomic
+                # replacement into a reported erasure failure.
+                pass

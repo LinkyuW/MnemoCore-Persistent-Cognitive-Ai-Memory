@@ -12,12 +12,11 @@ Provides:
 
 from __future__ import annotations
 
-import builtins
+import json
 import sqlite3
 import unicodedata
 from collections import deque
 from collections.abc import Mapping, Sequence
-from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import Enum
@@ -34,6 +33,7 @@ from .errors import (
 )
 from .hashchain import append_journal_entry
 from .models import (
+    MAX_IDENTIFIER_LENGTH,
     MemoryEvent,
     MemoryEventType,
     MemoryKind,
@@ -43,7 +43,16 @@ from .models import (
     utc_now,
 )
 from .sqlite_codecs import _row_to_record, _timestamp_to_storage
-from .sqlite_writes import _canonical_json, _connect, _remember_on_conn
+from .sqlite_writes import (
+    _canonical_json,
+    _connect,
+    _connection_scope,
+    _remember_on_conn,
+)
+
+MAX_ORIGIN_LENGTH = 256
+MAX_CAVEAT_COUNT = 64
+MAX_CAVEAT_LENGTH = 512
 
 
 class SourceTrust(str, Enum):
@@ -67,6 +76,23 @@ _SOURCE_TRUST_RANKS: dict[SourceTrust, int] = {
     SourceTrust.VERIFIED_CODE: 3,
     SourceTrust.USER_DIRECT: 4,
 }
+
+
+def _has_control_or_format(text: str) -> bool:
+    return any(unicodedata.category(ch) in ("Cc", "Cf") for ch in text)
+
+
+def _sanitize_untrusted_provenance_text(value: str, max_length: int) -> str | None:
+    """Fail-closed sanitizer for untrusted stored provenance fields (from_mapping)."""
+    escaped = value.replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
+    cleaned = "".join(
+        ch for ch in escaped if unicodedata.category(ch) not in ("Cc", "Cf")
+    ).strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > max_length:
+        cleaned = cleaned[:max_length]
+    return cleaned
 
 
 def _dedupe_non_blank_strings(values: Sequence[Any]) -> tuple[str, ...]:
@@ -131,6 +157,15 @@ class Provenance:
             if not isinstance(self.origin, str):
                 raise ValidationError("origin must be a string or None")
             cleaned_origin = self.origin.strip()
+            if cleaned_origin:
+                if len(cleaned_origin) > MAX_ORIGIN_LENGTH:
+                    raise ValidationError(
+                        f"origin must be at most {MAX_ORIGIN_LENGTH} characters"
+                    )
+                if _has_control_or_format(cleaned_origin):
+                    raise ValidationError(
+                        "origin must not contain control or format characters"
+                    )
             object.__setattr__(
                 self, "origin", cleaned_origin if cleaned_origin else None
             )
@@ -145,9 +180,21 @@ class Provenance:
             if not isinstance(item, str) or not item.strip():
                 raise ValidationError("caveats entries must be non-blank strings")
             cleaned = item.strip()
+            if len(cleaned) > MAX_CAVEAT_LENGTH:
+                raise ValidationError(
+                    f"caveats entries must be at most {MAX_CAVEAT_LENGTH} characters"
+                )
+            if _has_control_or_format(cleaned):
+                raise ValidationError(
+                    "caveats entries must not contain control or format characters"
+                )
             if cleaned not in caveat_seen:
                 caveat_seen.add(cleaned)
                 normalized_caveats.append(cleaned)
+        if len(normalized_caveats) > MAX_CAVEAT_COUNT:
+            raise ValidationError(
+                f"caveats must contain at most {MAX_CAVEAT_COUNT} entries"
+            )
         object.__setattr__(self, "caveats", tuple(normalized_caveats))
 
     def to_dict(self) -> dict[str, Any]:
@@ -187,19 +234,28 @@ class Provenance:
 
         raw_origin = mapping.get("origin")
         origin = (
-            raw_origin.strip()
-            if isinstance(raw_origin, str) and raw_origin.strip()
+            _sanitize_untrusted_provenance_text(raw_origin, MAX_ORIGIN_LENGTH)
+            if isinstance(raw_origin, str)
             else None
         )
 
         raw_caveats = mapping.get("caveats", ())
-        caveats: tuple[str, ...]
+        caveats_list: list[str] = []
         if isinstance(raw_caveats, Sequence) and not isinstance(
             raw_caveats, (str, bytes)
         ):
-            caveats = _dedupe_non_blank_strings(raw_caveats)
-        else:
-            caveats = ()
+            seen_caveats: set[str] = set()
+            for item in raw_caveats:
+                if not isinstance(item, str):
+                    continue
+                sanitized = _sanitize_untrusted_provenance_text(item, MAX_CAVEAT_LENGTH)
+                if sanitized is None or sanitized in seen_caveats:
+                    continue
+                seen_caveats.add(sanitized)
+                caveats_list.append(sanitized)
+                if len(caveats_list) >= MAX_CAVEAT_COUNT:
+                    break
+        caveats = tuple(caveats_list)
 
         raw_attested = mapping.get("attested", False)
         attested = raw_attested if isinstance(raw_attested, bool) else False
@@ -262,8 +318,14 @@ def derive_provenance(
         extra_caveats, Sequence
     ):
         raise ValidationError("extra_caveats must be a sequence of strings")
+    if isinstance(sources, (str, bytes)) or not isinstance(sources, Sequence):
+        raise ValidationError("sources must be a sequence of MemoryRecord instances")
 
     source_list = tuple(sources)
+    if not source_list:
+        raise ValidationError(
+            "sources must be a non-empty sequence of MemoryRecord instances"
+        )
     derived_ids: list[str] = []
     seen_ids: set[str] = set()
     source_trusts: list[SourceTrust] = []
@@ -343,35 +405,11 @@ class DownstreamBlastRadius:
         }
 
 
-def compute_blast_radius(
-    root_id: str,
-    records: Sequence[MemoryRecord],
-    *,
-    relation_edges: Sequence[tuple[str, str]] = (),
+def _compute_blast_radius_from_graph(
+    root: str,
+    status_by_id: Mapping[str, MemoryStatus],
+    children_by_parent: Mapping[str, set[str]],
 ) -> DownstreamBlastRadius:
-    """Run cycle-safe BFS from ``root_id`` across provenance and relation edges.
-
-    ``relation_edges`` are ``(derived_memory_id, source_memory_id)`` pairs;
-    both ``derived_from`` and ``supersedes`` relations follow this convention,
-    so a superseded source's blast radius includes its replacement.
-    """
-    if not isinstance(root_id, str) or not root_id.strip():
-        raise ValidationError("root_id must be a non-empty string")
-    root = root_id.strip()
-
-    status_by_id: dict[str, MemoryStatus] = {}
-    children_by_parent: dict[str, set[str]] = {}
-
-    for rec in records:
-        status_by_id[rec.id] = rec.status
-        prov = extract_provenance(rec)
-        if prov is not None:
-            for parent_id in prov.derived_from:
-                children_by_parent.setdefault(parent_id, set()).add(rec.id)
-
-    for derived_id, source_id in relation_edges:
-        children_by_parent.setdefault(source_id, set()).add(derived_id)
-
     visited: set[str] = {root}
     depth_by_id: dict[str, int] = {}
     queue: deque[tuple[str, int]] = deque([(root, 0)])
@@ -404,6 +442,38 @@ def compute_blast_radius(
     )
 
 
+def compute_blast_radius(
+    root_id: str,
+    records: Sequence[MemoryRecord],
+    *,
+    relation_edges: Sequence[tuple[str, str]] = (),
+) -> DownstreamBlastRadius:
+    """Run cycle-safe BFS from ``root_id`` across provenance and relation edges.
+
+    ``relation_edges`` are ``(derived_memory_id, source_memory_id)`` pairs;
+    both ``derived_from`` and ``supersedes`` relations follow this convention,
+    so a superseded source's blast radius includes its replacement.
+    """
+    if not isinstance(root_id, str) or not root_id.strip():
+        raise ValidationError("root_id must be a non-empty string")
+    root = root_id.strip()
+
+    status_by_id: dict[str, MemoryStatus] = {}
+    children_by_parent: dict[str, set[str]] = {}
+
+    for rec in records:
+        status_by_id[rec.id] = rec.status
+        prov = extract_provenance(rec)
+        if prov is not None:
+            for parent_id in prov.derived_from:
+                children_by_parent.setdefault(parent_id, set()).add(rec.id)
+
+    for derived_id, source_id in relation_edges:
+        children_by_parent.setdefault(source_id, set()).add(derived_id)
+
+    return _compute_blast_radius_from_graph(root, status_by_id, children_by_parent)
+
+
 MAX_QUARANTINE_REASON_LENGTH = 1000
 
 
@@ -411,8 +481,9 @@ def _sanitize_quarantine_reason(reason: Any) -> Optional[str]:
     """Normalize a quarantine/restore reason, failing closed on abuse.
 
     - non-string (and non-None) values are rejected;
-    - Unicode control characters (category ``Cc``) are rejected so reasons
-      cannot forge log/terminal output;
+    - Unicode control/format characters (categories ``Cc`` and ``Cf``) are
+      rejected so reasons cannot forge log/terminal output or inject bidi
+      overrides;
     - the value is stripped and hard-capped at ``MAX_QUARANTINE_REASON_LENGTH``;
     - blank strings normalize to ``None`` exactly like ``None`` (the same
       normalization ``_restore`` applies), so "" and None are interchangeable.
@@ -421,8 +492,8 @@ def _sanitize_quarantine_reason(reason: Any) -> Optional[str]:
         return None
     if not isinstance(reason, str):
         raise ValidationError("reason must be a string or None")
-    if any(unicodedata.category(ch) == "Cc" for ch in reason):
-        raise ValidationError("reason must not contain control characters")
+    if _has_control_or_format(reason):
+        raise ValidationError("reason must not contain control or format characters")
     cleaned = reason.strip()
     if not cleaned:
         return None
@@ -441,12 +512,13 @@ def _quarantine(
     """Quarantine an ACTIVE memory, removing it from FTS while keeping audit history."""
     if not isinstance(memory_id, str) or not memory_id.strip():
         raise ValidationError("memory_id must be a non-empty string")
+    memory_id = memory_id.strip()
     clean_reason = _sanitize_quarantine_reason(reason)
     if clean_reason is None:
         raise ValidationError("reason must be a non-empty string")
 
     try:
-        with closing(_connect(path)) as connection:
+        with _connection_scope(path, connect_fn=_connect) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -650,10 +722,11 @@ def _restore(
     """Restore a QUARANTINED memory back to ACTIVE and re-index it in FTS."""
     if not isinstance(memory_id, str) or not memory_id.strip():
         raise ValidationError("memory_id must be a non-empty string")
+    memory_id = memory_id.strip()
     clean_reason = _sanitize_quarantine_reason(reason)
 
     try:
-        with closing(_connect(path)) as connection:
+        with _connection_scope(path, connect_fn=_connect) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -879,17 +952,25 @@ def _remember_derived_sqlite(
     leave a partially derived record behind. An idempotency-key replay with a
     *different* source set raises :class:`MemoryConflictError`.
     """
+    if not isinstance(content, str) or not content.strip():
+        raise ValidationError("content must be a non-empty string")
+    try:
+        resolved_kind = kind if isinstance(kind, MemoryKind) else MemoryKind(kind)
+    except ValueError as error:
+        raise ValidationError(
+            f"kind must be a valid MemoryKind, got {kind!r}"
+        ) from error
     if isinstance(source_memory_ids, (str, bytes)) or not isinstance(
         source_memory_ids, Sequence
     ):
         raise ValidationError("source_memory_ids must be a sequence of memory IDs")
-    unique_sources = tuple(dict.fromkeys(source_memory_ids))
-    if not unique_sources or any(
-        not isinstance(sid, str) or not sid.strip() for sid in unique_sources
+    if not source_memory_ids or any(
+        not isinstance(sid, str) or not sid.strip() for sid in source_memory_ids
     ):
         raise ValidationError(
             "source_memory_ids must be a non-empty sequence of non-blank strings"
         )
+    unique_sources = tuple(dict.fromkeys(sid.strip() for sid in source_memory_ids))
     if metadata is not None and not isinstance(metadata, Mapping):
         raise ValidationError("metadata must be a mapping or None")
     if metadata is not None and "provenance" in metadata:
@@ -900,22 +981,42 @@ def _remember_derived_sqlite(
     if not isinstance(requested_trust, SourceTrust):
         raise ValidationError("requested_trust must be a SourceTrust")
 
+    clean_idempotency_key: str | None = None
+    if idempotency_key is not None:
+        if not isinstance(idempotency_key, str) or not idempotency_key.strip():
+            raise ValidationError("idempotency_key must be a non-empty string or None")
+        clean_idempotency_key = idempotency_key.strip()
+        if len(clean_idempotency_key) > MAX_IDENTIFIER_LENGTH:
+            raise ValidationError(
+                f"idempotency_key must be at most {MAX_IDENTIFIER_LENGTH} characters"
+            )
+        if any(unicodedata.category(ch) == "Cc" for ch in clean_idempotency_key):
+            raise ValidationError("idempotency_key must not contain control characters")
+
     try:
-        with closing(_connect(path)) as connection:
+        with _connection_scope(path, connect_fn=_connect) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
 
-                # An idempotency-key replay must map to the exact same source set.
-                if idempotency_key is not None:
+                # An idempotency-key replay must map to a remembered event with
+                # the same source set (order-independent) and compatible kind.
+                if clean_idempotency_key is not None:
                     existing = connection.execute(
                         """
-                        SELECT memory_id FROM memory_events
+                        SELECT memory_id, event_type FROM memory_events
                         WHERE scope_key = ? AND idempotency_key = ?
                         """,
-                        (scope.scope_key, idempotency_key),
+                        (scope.scope_key, clean_idempotency_key),
                     ).fetchone()
                     if existing is not None:
+                        if (
+                            str(existing["event_type"])
+                            != MemoryEventType.REMEMBERED.value
+                        ):
+                            raise MemoryConflictError(
+                                "idempotency_key belongs to a non-remembered event"
+                            )
                         existing_row = connection.execute(
                             "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
                             (scope.scope_key, existing["memory_id"]),
@@ -931,9 +1032,14 @@ def _remember_derived_sqlite(
                             if replay_prov is not None
                             else ()
                         )
-                        if replay_sources != unique_sources:
+                        if set(replay_sources) != set(unique_sources):
                             raise MemoryConflictError(
                                 "idempotency_key replay with a different source set "
+                                "is not allowed"
+                            )
+                        if replay.kind is not resolved_kind:
+                            raise MemoryConflictError(
+                                "idempotency_key replay with a different memory kind "
                                 "is not allowed"
                             )
                         connection.commit()
@@ -978,9 +1084,9 @@ def _remember_derived_sqlite(
                     path,
                     scope,
                     content,
-                    kind=kind,
+                    kind=resolved_kind,
                     metadata=merged_meta,
-                    idempotency_key=idempotency_key,
+                    idempotency_key=clean_idempotency_key,
                     confidence=confidence,
                     observed_at=None,
                     valid_from=None,
@@ -1051,19 +1157,20 @@ def _trace_downstream_sqlite(
     """
     if not isinstance(memory_id, str) or not memory_id.strip():
         raise ValidationError("memory_id must be a non-empty string")
+    norm_id = memory_id.strip()
     try:
-        with closing(_connect(path)) as connection:
+        with _connection_scope(path, connect_fn=_connect) as connection:
             connection.row_factory = sqlite3.Row
             exists = connection.execute(
                 "SELECT 1 FROM memories WHERE scope_key = ? AND id = ?",
-                (scope.scope_key, memory_id),
+                (scope.scope_key, norm_id),
             ).fetchone()
             if exists is None:
                 raise MemoryNotFoundError(
-                    f"Memory {memory_id!r} was not found in this scope"
+                    f"Memory {norm_id!r} was not found in this scope"
                 )
             rec_rows = connection.execute(
-                "SELECT * FROM memories WHERE scope_key = ?",
+                "SELECT id, status, metadata_json FROM memories WHERE scope_key = ?",
                 (scope.scope_key,),
             ).fetchall()
             rel_rows = connection.execute(
@@ -1077,11 +1184,35 @@ def _trace_downstream_sqlite(
             f"Failed to trace downstream memories from {path}: {error}"
         ) from error
 
-    records: builtins.list[MemoryRecord] = [
-        _row_to_record(path, row) for row in rec_rows
-    ]
-    edges = [(str(row["source_id"]), str(row["target_id"])) for row in rel_rows]
-    return compute_blast_radius(memory_id, records, relation_edges=edges)
+    status_by_id: dict[str, MemoryStatus] = {}
+    children_by_parent: dict[str, set[str]] = {}
+    for row in rec_rows:
+        rec_id = str(row["id"])
+        try:
+            status_by_id[rec_id] = MemoryStatus(row["status"])
+        except ValueError as error:
+            raise StorageError(
+                f"Failed to trace downstream memories from {path}: invalid status {row['status']!r}"
+            ) from error
+        raw_meta_json = row["metadata_json"]
+        if isinstance(raw_meta_json, str) and "provenance" in raw_meta_json:
+            try:
+                parsed_meta = json.loads(raw_meta_json)
+            except ValueError:
+                parsed_meta = None
+            if isinstance(parsed_meta, Mapping):
+                raw_prov = parsed_meta.get("provenance")
+                if isinstance(raw_prov, Mapping):
+                    prov = Provenance.from_mapping(raw_prov)
+                    for parent_id in prov.derived_from:
+                        children_by_parent.setdefault(parent_id, set()).add(rec_id)
+
+    for row in rel_rows:
+        children_by_parent.setdefault(str(row["target_id"]), set()).add(
+            str(row["source_id"])
+        )
+
+    return _compute_blast_radius_from_graph(norm_id, status_by_id, children_by_parent)
 
 
 __all__ = [

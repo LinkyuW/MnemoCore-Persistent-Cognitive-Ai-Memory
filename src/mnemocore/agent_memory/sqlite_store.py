@@ -5,8 +5,8 @@ from __future__ import annotations
 import asyncio
 import builtins
 import sqlite3
+import weakref
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
@@ -22,7 +22,7 @@ from .blocks import upsert_block as _upsert_block
 from .erasure import ErasureReceipt, database_operation_lock, physically_erase
 from .errors import ClosedStoreError, MemoryNotFoundError, ValidationError
 from .fingerprint import fingerprint_similarity
-from .hashchain import ChainVerificationResult
+from .hashchain import ChainVerificationResult, _normalize_hmac_key
 from .hashchain import verify_chain as _verify_chain
 from .manifest import StoreManifest
 from .manifest import build_manifest as _build_manifest
@@ -50,18 +50,25 @@ from .sqlite_recall import _apply_hdv_rerank as _recall_apply_hdv_rerank
 from .sqlite_recall import _recall
 from .sqlite_recall import _rows_to_recall_results as _recall_rows_to_recall_results
 from .sqlite_writes import (
+    _bind_connection,
     _canonical_json,
+    _close_cached_connections,
     _connect,
+    _connection_scope,
+    _ConnectionHolder,
     _forget,
     _get,
     _history,
     _initialize_schema,
     _invalidate_connection_caches,
+    _invalidate_file_caches,
     _list,
+    _register_connection_holder,
     _remember,
     _remember_many,
     _supersede,
     _thaw_json,
+    _unregister_connection_holder,
 )
 from .store import MemoryWrite
 from .utility import OutcomeSource, PrunePolicy, UtilityLedger, UtilityStats
@@ -77,8 +84,28 @@ def _with_conn(
     path: Path,
     operation: Callable[[sqlite3.Connection], _T],
 ) -> _T:
-    with closing(_connect(path)) as connection:
+    with _connection_scope(path) as connection:
         return operation(connection)
+
+
+def _scope_watermark(
+    conn: sqlite3.Connection, scope: MemoryScope
+) -> tuple[int, int, str]:
+    row = conn.execute(
+        """
+        SELECT
+            COALESCE((SELECT MAX(rowid) FROM memory_events WHERE scope_key = ?), 0),
+            (SELECT COUNT(*) FROM memories WHERE scope_key = ? AND status = ?),
+            COALESCE((SELECT MAX(updated_at) FROM memories WHERE scope_key = ?), '')
+        """,
+        (
+            scope.scope_key,
+            scope.scope_key,
+            MemoryStatus.ACTIVE.value,
+            scope.scope_key,
+        ),
+    ).fetchone()
+    return (int(row[0]), int(row[1]), str(row[2]))
 
 
 def _apply_hdv_rerank(
@@ -116,27 +143,43 @@ def _rows_to_recall_results(
 class SQLiteMemoryStore:
     """SQLite store lifecycle and versioned schema initialization."""
 
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, hmac_key: bytes | str | None = None) -> None:
         self._path = path
+        self._hmac_key: bytes | None = _normalize_hmac_key(hmac_key)
         self._closed = False
         self._lifecycle_lock = asyncio.Lock()
+        self._conn_holder = _ConnectionHolder(path)
+        _register_connection_holder(self._conn_holder)
+        self._conn_finalizer = weakref.finalize(
+            self, _ConnectionHolder.close, self._conn_holder
+        )
 
     @classmethod
-    async def open(cls, path: str | Path) -> SQLiteMemoryStore:
+    async def open(
+        cls, path: str | Path, *, hmac_key: bytes | str | None = None
+    ) -> SQLiteMemoryStore:
         if str(path) == ":memory:":
             raise ValidationError(
                 "':memory:' is not a supported database path for SQLiteMemoryStore; "
                 "use a persistent filesystem path (an in-memory database cannot "
                 "be sidecar-locked or reopened)"
             )
+        normalized_hmac_key = _normalize_hmac_key(hmac_key)
         resolved_path = Path(path).expanduser().resolve()
-        _invalidate_connection_caches(resolved_path)
+        # Do NOT close pooled connections here: this runs outside
+        # database_operation_lock and would race with other live stores on the
+        # same file. File caches are dropped and _ConnectionHolder.get_or_open
+        # revalidates the file identity, reopening if it was replaced.
+        _invalidate_file_caches(resolved_path)
         await asyncio.to_thread(_initialize_schema, resolved_path)
-        return cls(resolved_path)
+        return cls(resolved_path, hmac_key=normalized_hmac_key)
 
     async def close(self) -> None:
         async with self._lifecycle_lock:
             self._closed = True
+            _unregister_connection_holder(self._conn_holder)
+            await asyncio.to_thread(self._conn_holder.close)
+            self._conn_finalizer.detach()
 
     async def _run(
         self,
@@ -151,7 +194,20 @@ class SQLiteMemoryStore:
 
             def run_locked() -> _T:
                 with database_operation_lock(self._path):
-                    return worker(self._path, *args, **kwargs)
+                    conn = self._conn_holder.get_or_open()
+                    before_changes = conn.total_changes
+                    with _bind_connection(self._path, conn):
+                        result = worker(self._path, *args, **kwargs)
+                    if (
+                        self._conn_holder.conn is conn
+                        and conn.total_changes != before_changes
+                        and not conn.in_transaction
+                    ):
+                        try:
+                            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                        except sqlite3.Error:
+                            pass
+                    return result
 
             worker_task = asyncio.create_task(asyncio.to_thread(run_locked))
             try:
@@ -196,12 +252,13 @@ class SQLiteMemoryStore:
             observed_at=observed_at,
             valid_from=valid_from,
             valid_to=valid_to,
+            hmac_key=self._hmac_key,
         )
 
     async def remember_many(
         self, scope: MemoryScope, writes: Sequence[MemoryWrite]
     ) -> builtins.list[MemoryRecord]:
-        return await self._run(_remember_many, scope, writes)
+        return await self._run(_remember_many, scope, writes, hmac_key=self._hmac_key)
 
     async def remember_many_with_active_sources(
         self,
@@ -215,6 +272,7 @@ class SQLiteMemoryStore:
             scope,
             writes,
             active_source_ids=source_memory_ids,
+            hmac_key=self._hmac_key,
         )
 
     async def get(
@@ -274,6 +332,7 @@ class SQLiteMemoryStore:
             scope,
             memory_id,
             reason=reason,
+            hmac_key=self._hmac_key,
         )
 
     async def quarantine(
@@ -361,10 +420,15 @@ class SQLiteMemoryStore:
             metadata=metadata,
             confidence=confidence,
             idempotency_key=idempotency_key,
+            hmac_key=self._hmac_key,
         )
 
     async def rebuild(self, scope: MemoryScope) -> int:
         return await self._run(_rebuild, scope)
+
+    async def scope_watermark(self, scope: MemoryScope) -> tuple[int, int, str]:
+        """Return a monotonic content-free change marker for *scope*."""
+        return await self._run(_with_conn, lambda conn: _scope_watermark(conn, scope))
 
     async def erase(
         self,
@@ -380,12 +444,14 @@ class SQLiteMemoryStore:
             *,
             cascade: bool,
         ) -> ErasureReceipt:
+            _close_cached_connections(path)
             try:
                 return physically_erase(
                     path,
                     scope_key,
                     ids,
                     cascade=cascade,
+                    hmac_key=self._hmac_key,
                 )
             finally:
                 # Always invalidate WAL/permission caches after atomic file swap
@@ -552,19 +618,35 @@ class SQLiteMemoryStore:
     async def verify_chain(
         self,
         scope: MemoryScope,
+        *,
+        hmac_key: bytes | str | None = None,
+        expected_head_hash: str | None = None,
+        expected_head_seq: int | None = None,
+        verify_triggers: bool = True,
     ) -> ChainVerificationResult:
+        effective_key = self._hmac_key if hmac_key is None else hmac_key
         return await self._run(
             _with_conn,
-            lambda conn: _verify_chain(conn, scope.scope_key),
+            lambda conn: _verify_chain(
+                conn,
+                scope.scope_key,
+                hmac_key=effective_key,
+                expected_head_hash=expected_head_hash,
+                expected_head_seq=expected_head_seq,
+                verify_triggers=verify_triggers,
+            ),
         )
 
     async def manifest(
         self,
         scope: MemoryScope,
+        *,
+        hmac_key: bytes | str | None = None,
     ) -> StoreManifest:
+        effective_key = self._hmac_key if hmac_key is None else hmac_key
         return await self._run(
             _with_conn,
-            lambda conn: _build_manifest(conn, scope),
+            lambda conn: _build_manifest(conn, scope, hmac_key=effective_key),
         )
 
     async def export_bundle(
@@ -573,6 +655,8 @@ class SQLiteMemoryStore:
         *,
         include_blocks: bool = True,
         include_utility: bool = True,
+        allow_secrets: bool = False,
+        signing_key: bytes | str | None = None,
     ) -> dict[str, Any]:
         from .portable import export_bundle as _export_bundle
 
@@ -583,6 +667,8 @@ class SQLiteMemoryStore:
                 scope,
                 include_blocks=include_blocks,
                 include_utility=include_utility,
+                allow_secrets=allow_secrets,
+                signing_key=signing_key,
             ),
         )
 
@@ -593,6 +679,9 @@ class SQLiteMemoryStore:
         *,
         admission_filter: AdmissionFilter | None = None,
         trust_ledger: bool = False,
+        allow_rescope: bool = False,
+        allow_secrets: bool = False,
+        signing_key: bytes | str | None = None,
     ) -> ImportReport:
         from .portable import import_bundle as _import_bundle
 
@@ -604,6 +693,10 @@ class SQLiteMemoryStore:
                 bundle,
                 admission_filter=admission_filter,
                 trust_ledger=trust_ledger,
+                allow_rescope=allow_rescope,
+                allow_secrets=allow_secrets,
+                signing_key=signing_key,
+                journal_hmac_key=self._hmac_key,
             ),
         )
 
@@ -661,15 +754,21 @@ class SQLiteMemoryStore:
     ) -> set[str]:
         def _op(conn: sqlite3.Connection) -> set[str]:
             if memory_ids is None:
+                normalized_model = model_id.strip() if isinstance(model_id, str) else ""
                 rows = conn.execute(
                     """
                     SELECT DISTINCT memory_id FROM memory_utility_context
                     WHERE scope_key = ? AND model_id = ?
                     UNION
-                    SELECT id AS memory_id FROM memories
-                    WHERE scope_key = ?
+                    SELECT DISTINCT memory_id FROM memory_outcome_observations
+                    WHERE scope_key = ? AND model_id = ?
                     """,
-                    (scope.scope_key, model_id.strip(), scope.scope_key),
+                    (
+                        scope.scope_key,
+                        normalized_model,
+                        scope.scope_key,
+                        normalized_model,
+                    ),
                 ).fetchall()
                 target_ids: Sequence[str] = [str(row[0]) for row in rows]
             else:

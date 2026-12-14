@@ -15,7 +15,12 @@ class OpenClawMemory:
         self.bridge = bridge
 
     async def before_turn(self, event: Mapping[str, Any]) -> dict[str, Any]:
-        query = event.get("goal") or event.get("query")
+        if "goal" in event and event["goal"] is not None:
+            query = event["goal"]
+        elif "query" in event and event["query"] is not None:
+            query = event["query"]
+        else:
+            query = None
         if not isinstance(query, str) or not query.strip():
             raise IntegrationError("OpenClaw event needs a non-empty 'goal' or 'query'")
         context = await self.bridge.context(query)

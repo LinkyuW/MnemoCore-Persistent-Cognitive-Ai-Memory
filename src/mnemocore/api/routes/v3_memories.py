@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import math
 import re
 import sqlite3
@@ -19,8 +21,14 @@ from mnemocore.agent_memory import (
     MemoryNotFoundError,
     MemoryScope,
     StorageError,
+    ValidationError,
 )
-from mnemocore.agent_memory.models import MAX_CONTENT_LENGTH, MAX_IDENTIFIER_LENGTH
+from mnemocore.agent_memory.erasure import database_operation_lock
+from mnemocore.agent_memory.models import (
+    MAX_CONTENT_LENGTH,
+    MAX_IDENTIFIER_LENGTH,
+    MEMORY_ID_PATTERN,
+)
 from mnemocore.agent_memory.schema import SCHEMA_VERSION
 from mnemocore.agent_memory.sqlite_store import SQLiteMemoryStore
 from mnemocore.api.scope_authorization import ScopeAuthorizer
@@ -32,35 +40,88 @@ _METADATA_MAX_DEPTH = 3
 _METADATA_MAX_ITEMS = 50
 _METADATA_MAX_KEY_LENGTH = 64
 _METADATA_MAX_STRING_LENGTH = 1000
-_METADATA_KEY_PATTERN = re.compile(r"^[a-zA-Z0-9_.-]+$")
+_METADATA_MAX_TOTAL_BYTES = 16_384
+_METADATA_MAX_TOTAL_NODES = 200
+_METADATA_INT_MIN = -(1 << 63)
+_METADATA_INT_MAX = (1 << 63) - 1
+_METADATA_KEY_PATTERN = re.compile(r"\A[a-zA-Z0-9_.-]+\Z")
 
 
-def _validate_metadata_value(value: Any, *, path: str, depth: int) -> None:
+class _MetadataBudget:
+    __slots__ = ("nodes", "estimated_bytes")
+
+    def __init__(self) -> None:
+        self.nodes = 0
+        self.estimated_bytes = 0
+
+    def consume(self, *, approx_bytes: int) -> None:
+        self.nodes += 1
+        if self.nodes > _METADATA_MAX_TOTAL_NODES:
+            raise ValueError(
+                f"Metadata exceeds maximum element count of {_METADATA_MAX_TOTAL_NODES}"
+            )
+        self.estimated_bytes += approx_bytes
+        if self.estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
+            raise ValueError(
+                f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
+            )
+
+
+def _validate_metadata_value(
+    value: Any,
+    *,
+    path: str,
+    depth: int,
+    budget: _MetadataBudget | None = None,
+) -> None:
     """Validate bounded JSON metadata accepted from the public v3 API."""
+    if budget is None:
+        budget = _MetadataBudget()
     if depth > _METADATA_MAX_DEPTH:
         raise ValueError(f"Metadata at '{path}' exceeds maximum nesting depth")
     if isinstance(value, str):
         if len(value) > _METADATA_MAX_STRING_LENGTH:
             raise ValueError(f"Metadata value at '{path}' is too long")
+        budget.consume(approx_bytes=len(value.encode("utf-8")) + 2)
         return
-    if value is None or isinstance(value, (bool, int)):
+    if value is None or isinstance(value, bool):
+        budget.consume(approx_bytes=5)
+        return
+    if isinstance(value, int):
+        if value < _METADATA_INT_MIN or value > _METADATA_INT_MAX:
+            raise ValueError(
+                f"Metadata integer at '{path}' is outside 64-bit signed integer range"
+            )
+        budget.consume(approx_bytes=len(str(value)))
         return
     if isinstance(value, float):
         if not math.isfinite(value):
             raise ValueError(f"Metadata value at '{path}' must be finite")
+        budget.consume(approx_bytes=len(repr(value)))
         return
     if isinstance(value, list):
         if len(value) > _METADATA_MAX_ITEMS:
             raise ValueError(f"Metadata list at '{path}' is too large")
+        budget.consume(approx_bytes=2 + len(value))
         for index, item in enumerate(value):
-            _validate_metadata_value(item, path=f"{path}[{index}]", depth=depth + 1)
+            _validate_metadata_value(
+                item, path=f"{path}[{index}]", depth=depth + 1, budget=budget
+            )
         return
     if isinstance(value, dict):
         if len(value) > _METADATA_MAX_ITEMS:
             raise ValueError(f"Metadata object at '{path}' is too large")
+        budget.consume(approx_bytes=2 + len(value) * 2)
         for key, item in value.items():
             _validate_metadata_key(key, path=path)
-            _validate_metadata_value(item, path=f"{path}.{key}", depth=depth + 1)
+            budget.estimated_bytes += len(key.encode("utf-8")) + 3
+            if budget.estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
+                raise ValueError(
+                    f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
+                )
+            _validate_metadata_value(
+                item, path=f"{path}.{key}", depth=depth + 1, budget=budget
+            )
         return
     raise ValueError(f"Metadata value at '{path}' must be JSON-compatible")
 
@@ -70,10 +131,21 @@ def _validate_metadata_key(key: Any, *, path: str) -> None:
         raise ValueError(f"Metadata key at '{path}' must be a string")
     if len(key) > _METADATA_MAX_KEY_LENGTH:
         raise ValueError(f"Metadata key '{key[:20]}...' is too long")
-    if not _METADATA_KEY_PATTERN.match(key):
+    if _METADATA_KEY_PATTERN.fullmatch(key) is None:
         raise ValueError(f"Metadata key '{key}' contains invalid characters")
-    if key.startswith("_") or key.startswith("internal_"):
+    if key.startswith("_") or key.casefold().startswith("internal_"):
         raise ValueError(f"Metadata key '{key}' is reserved for internal use")
+
+
+def _validate_memory_id(memory_id: str) -> str:
+    if (
+        not isinstance(memory_id, str)
+        or not memory_id
+        or len(memory_id) > MAX_IDENTIFIER_LENGTH
+        or MEMORY_ID_PATTERN.fullmatch(memory_id) is None
+    ):
+        raise ValidationError("memory_id contains invalid characters or invalid length")
+    return memory_id
 
 
 def _validate_scope_identifier(value: str | None, field_name: str) -> str | None:
@@ -140,9 +212,25 @@ class V3RememberRequest(V3ScopeRequest):
             return metadata
         if len(metadata) > _METADATA_MAX_ITEMS:
             raise ValueError("Metadata object is too large")
+        budget = _MetadataBudget()
+        budget.consume(approx_bytes=2 + len(metadata) * 2)
         for key, value in metadata.items():
             _validate_metadata_key(key, path="metadata")
-            _validate_metadata_value(value, path=key, depth=1)
+            budget.estimated_bytes += len(key.encode("utf-8")) + 3
+            if budget.estimated_bytes > _METADATA_MAX_TOTAL_BYTES:
+                raise ValueError(
+                    f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
+                )
+            _validate_metadata_value(value, path=key, depth=1, budget=budget)
+        serialized_size = len(
+            json.dumps(
+                metadata, ensure_ascii=False, separators=(",", ":"), allow_nan=False
+            ).encode("utf-8")
+        )
+        if serialized_size > _METADATA_MAX_TOTAL_BYTES:
+            raise ValueError(
+                f"Metadata exceeds maximum serialized size of {_METADATA_MAX_TOTAL_BYTES} bytes"
+            )
         return metadata
 
 
@@ -159,7 +247,7 @@ class V3RecallRequest(V3ScopeRequest):
 
 
 class V3ForgetRequest(V3ScopeRequest):
-    reason: str | None = Field(default=None, min_length=1)
+    reason: str | None = Field(default=None, min_length=1, max_length=1000)
 
     @field_validator("reason")
     @classmethod
@@ -185,7 +273,7 @@ async def _authorize(request: Request, scope: MemoryScope) -> None:
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="v3 scope authorization is not configured",
         )
-    if not await authorizer.authorize(request, scope):
+    if (await authorizer.authorize(request, scope)) is not True:
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN, detail="scope is not authorized"
         )
@@ -208,15 +296,20 @@ def _memory(record: Any) -> dict[str, Any]:
 def _validate_ready_schema(path: Path) -> None:
     """Cheap read-only schema-version check for pre-initialised DB paths.
 
-    Runs a single ``PRAGMA user_version`` read (no ``BEGIN IMMEDIATE`` write
-    lock, no full fingerprint scan) so a swapped or incompatible database
-    file is still rejected on every request.
+    Runs under the cooperative database operation lock in read-only URI mode
+    so a missing file never creates a 0-byte database and concurrent erasure
+    or migration operations cannot race with schema validation.
     """
-    try:
-        with closing(sqlite3.connect(path, timeout=10)) as connection:
-            version = connection.execute("PRAGMA user_version").fetchone()[0]
-    except sqlite3.Error as error:
-        raise StorageError(f"schema check failed for {path}: {error}") from error
+    uri = f"{path.as_uri()}?mode=ro"
+    with database_operation_lock(path):
+        try:
+            with closing(sqlite3.connect(uri, uri=True, timeout=10)) as connection:
+                row = connection.execute("PRAGMA user_version").fetchone()
+        except sqlite3.Error as error:
+            raise StorageError(f"schema check failed for {path}: {error}") from error
+    if row is None:
+        raise StorageError(f"schema check returned no version row for {path}")
+    version = row[0]
     if version != SCHEMA_VERSION:
         raise StorageError(
             f"unsupported schema version {version}; expected {SCHEMA_VERSION}"
@@ -228,14 +321,20 @@ async def _open(request: Request, scope: MemoryScope):
 
     Paths initialised once at app lifespan (or by a previous request) skip
     the per-request ``BEGIN IMMEDIATE`` schema initialisation/migration while
-    still validating the schema version cheaply; unknown or missing paths
-    fall back to the full ``RuntimeFactory.open`` initialise-or-migrate path.
+    still validating the schema version cheaply off the event loop; unknown
+    or missing paths fall back to the full ``RuntimeFactory.open`` path.
     """
     path = _sqlite_path(request)
     cache = getattr(request.app.state, "v3_sqlite_init_cache", None)
     resolved = path.expanduser().resolve()
     if cache is not None and cache.is_ready(resolved) and resolved.exists():
-        _validate_ready_schema(resolved)
+        try:
+            await asyncio.to_thread(_validate_ready_schema, resolved)
+        except Exception:
+            evict = getattr(cache, "evict", None)
+            if callable(evict):
+                evict(resolved)
+            raise
         store = SQLiteMemoryStore(resolved)
         runtime = HybridMemoryRuntime(AgentMemory(store, scope), scope=scope)
         return runtime, runtime
@@ -288,6 +387,7 @@ async def recall(request: Request, body: V3RecallRequest):
 
 @router.get("/{memory_id}")
 async def get(memory_id: str, request: Request, scope: V3ScopeRequest = Depends()):
+    _validate_memory_id(memory_id)
     exact_scope = scope.scope()
     await _authorize(request, exact_scope)
     factory, runtime = await _open(request, exact_scope)
@@ -302,6 +402,7 @@ async def get(memory_id: str, request: Request, scope: V3ScopeRequest = Depends(
 
 @router.delete("/{memory_id}")
 async def forget(memory_id: str, request: Request, scope: V3ForgetRequest = Depends()):
+    _validate_memory_id(memory_id)
     exact_scope = scope.scope()
     await _authorize(request, exact_scope)
     factory, runtime = await _open(request, exact_scope)

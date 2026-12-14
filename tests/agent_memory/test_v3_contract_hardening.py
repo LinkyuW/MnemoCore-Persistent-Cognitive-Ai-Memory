@@ -477,12 +477,11 @@ def test_restrict_bundle_file_permissions_applies_user_only_acl_on_windows(tmp_p
     assert "(F)" in listing
 
 
-def test_restrict_bundle_file_permissions_posix_0600_and_nt_failure_is_loud(
+def test_restrict_bundle_file_permissions_posix_0600_and_chmod_failure_is_best_effort(
     tmp_path, monkeypatch
 ):
     from mnemocore.agent_memory import portable as portable_mod
     from mnemocore.agent_memory.portable import (
-        BundleError,
         restrict_bundle_file_permissions,
     )
 
@@ -503,6 +502,21 @@ def test_restrict_bundle_file_permissions_posix_0600_and_nt_failure_is_loud(
 
     monkeypatch.setattr(portable_mod.os, "chmod", fail_chmod)
     restrict_bundle_file_permissions(target)
+
+
+@pytest.mark.skipif(
+    os.name != "nt",
+    reason="Windows-only: exercises the nt branch via _ctypes.FormatError",
+)
+def test_restrict_bundle_file_permissions_nt_failure_is_loud(tmp_path, monkeypatch):
+    from mnemocore.agent_memory import portable as portable_mod
+    from mnemocore.agent_memory.portable import (
+        BundleError,
+        restrict_bundle_file_permissions,
+    )
+
+    target = tmp_path / "bundle.json"
+    target.write_text("{}", encoding="utf-8")
 
     # On Windows a failed ACL restriction fails closed instead of silently
     # leaving a world-readable bundle.

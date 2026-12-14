@@ -10,6 +10,7 @@ jobs:
   sync-huggingface:
     name: Stage and sync clean v6 mirror to Hugging Face
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4

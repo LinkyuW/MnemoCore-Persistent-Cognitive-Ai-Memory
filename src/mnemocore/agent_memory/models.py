@@ -29,6 +29,15 @@ def utc_now() -> datetime:
     return datetime.now(timezone.utc)
 
 
+def _reject_surrogates(value: str, name: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValidationError(
+            f"{name} must not contain lone UTF-16 surrogates"
+        ) from error
+
+
 def _normalize_identifier(
     value: Optional[str], name: str, *, required: bool
 ) -> Optional[str]:
@@ -48,6 +57,10 @@ def _normalize_identifier(
         raise ScopeError(f"{name} must be at most {MAX_IDENTIFIER_LENGTH} characters")
     if any(unicodedata.category(character) == "Cc" for character in normalized):
         raise ScopeError(f"{name} must not contain control characters")
+    try:
+        normalized.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ScopeError(f"{name} must not contain lone UTF-16 surrogates") from error
     return normalized
 
 
@@ -93,6 +106,7 @@ def _freeze_json_value(
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ValidationError(f"{name} keys must be strings")
+            _reject_surrogates(key, f"{name} key")
             frozen[key] = _freeze_json_value(
                 item, f"{name}.{key}", _depth + 1, _ancestors
             )
@@ -103,12 +117,17 @@ def _freeze_json_value(
         )
     if isinstance(value, float) and not math.isfinite(value):
         raise ValidationError(f"{name} must not contain non-finite floats")
-    if value is None or isinstance(value, (str, int, float, bool)):
+    if isinstance(value, str):
+        _reject_surrogates(value, name)
+        return value
+    if value is None or isinstance(value, (int, float, bool)):
         return value
     raise ValidationError(f"{name} must contain only JSON-compatible values")
 
 
 def _is_finite_number(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
     try:
         return math.isfinite(value)
     except (TypeError, ValueError, OverflowError):
@@ -116,6 +135,8 @@ def _is_finite_number(value: Any) -> bool:
 
 
 def _is_probability(value: Any) -> bool:
+    if isinstance(value, bool):
+        return False
     try:
         return math.isfinite(value) and 0 <= value <= 1
     except (TypeError, ValueError, OverflowError):
@@ -234,6 +255,7 @@ class MemoryRecord:
         )
         if not isinstance(self.content, str) or not self.content.strip():
             raise ValidationError("content must not be blank")
+        _reject_surrogates(self.content, "content")
         if len(self.content) > MAX_CONTENT_LENGTH:
             raise ValidationError(
                 f"content must be at most {MAX_CONTENT_LENGTH} characters"
@@ -294,9 +316,11 @@ def _validate_supersession_fields(record: MemoryRecord) -> None:
        supersession timestamp means the prior interval is unknown.
     2. ``superseded_at`` must not be set on an active record.
     3. ``superseded_at`` must not predate ``created_at`` (knowledge-time order).
-    4. ``previous_valid_to`` must not be after ``superseded_at``.
-    5. ``previous_valid_to`` must leave a non-empty prior interval when
+    4. ``previous_valid_to`` must leave a non-empty prior interval when
        ``valid_from`` is known (``previous_valid_to=None`` means open-ended).
+    5. ``previous_valid_to`` must be strictly after the shortened ``valid_to``
+       when both valid-time bounds are set (supersession narrows valid-time
+       and is independent of knowledge-time ``superseded_at``).
     """
     if record.previous_valid_to is not None and record.superseded_at is None:
         raise ValidationError(
@@ -310,17 +334,18 @@ def _validate_supersession_fields(record: MemoryRecord) -> None:
             )
         if record.superseded_at < record.created_at:
             raise ValidationError("superseded_at must not be before created_at")
-        if (
-            record.previous_valid_to is not None
-            and record.previous_valid_to > record.superseded_at
-        ):
-            raise ValidationError("previous_valid_to must not be after superseded_at")
     if (
         record.previous_valid_to is not None
         and record.valid_from is not None
         and record.previous_valid_to <= record.valid_from
     ):
         raise ValidationError("previous_valid_to must be after valid_from")
+    if (
+        record.previous_valid_to is not None
+        and record.valid_to is not None
+        and record.previous_valid_to <= record.valid_to
+    ):
+        raise ValidationError("previous_valid_to must be after valid_to")
 
 
 @dataclass(frozen=True, slots=True)
@@ -369,7 +394,7 @@ class MemoryRelation:
     source_id: str
     target_id: str
     relation_type: str
-    valid_from: datetime
+    valid_from: Optional[datetime]
     valid_to: Optional[datetime]
     confidence: float
     event_id: str
@@ -387,7 +412,7 @@ class MemoryRelation:
         if not _is_probability(self.confidence):
             raise ValidationError("confidence must be between 0 and 1")
         for name, required in (
-            ("valid_from", True),
+            ("valid_from", False),
             ("valid_to", False),
             ("created_at", True),
         ):
@@ -395,7 +420,11 @@ class MemoryRelation:
                 getattr(self, name), name, required=required
             )
             object.__setattr__(self, name, normalized_relation_datetime)
-        if self.valid_to is not None and self.valid_to <= self.valid_from:
+        if (
+            self.valid_from is not None
+            and self.valid_to is not None
+            and self.valid_to <= self.valid_from
+        ):
             raise ValidationError("valid_to must be after valid_from")
 
 
@@ -417,6 +446,9 @@ class RecallResult:
             "score_components",
             _freeze_json_value(self.score_components, "score_components"),
         )
+        if not isinstance(self.reason, str):
+            raise ValidationError("reason must be a string")
+        _reject_surrogates(self.reason, "reason")
         if isinstance(self.evidence_ids, (str, bytes)):
             raise ValidationError("evidence_ids must be a sequence of strings")
         try:
@@ -429,15 +461,13 @@ class RecallResult:
             not isinstance(event_id, str) or not event_id for event_id in evidence_ids
         ):
             raise ValidationError("evidence_ids must contain non-empty strings")
+        for event_id in evidence_ids:
+            _reject_surrogates(event_id, "evidence_ids")
         object.__setattr__(self, "evidence_ids", evidence_ids)
 
 
 def _validate_finite_score(score: Any) -> None:
-    try:
-        score_is_finite = math.isfinite(score)
-    except TypeError:
-        score_is_finite = False
-    if not score_is_finite:
+    if not _is_finite_number(score):
         raise ValidationError("score must be finite")
 
 
@@ -540,9 +570,11 @@ class MemoryReceipt:
                 object.__setattr__(self, name, normalized)
             if not isinstance(self.explanation, str) or not self.explanation.strip():
                 raise ValidationError("explanation must not be blank")
+            _reject_surrogates(self.explanation, "explanation")
             return
         if not isinstance(self.memory_id, str) or not self.memory_id:
             raise ValidationError("memory_id must be a non-empty string")
+        _reject_surrogates(self.memory_id, "memory_id")
         if not isinstance(self.scope, MemoryScope):
             raise ValidationError("scope must be a MemoryScope")
         _validate_finite_score(self.score)
@@ -553,6 +585,7 @@ class MemoryReceipt:
         )
         if not isinstance(self.reason, str) or not self.reason.strip():
             raise ValidationError("reason must not be blank")
+        _reject_surrogates(self.reason, "reason")
         object.__setattr__(
             self, "evidence_ids", _normalize_evidence_ids(self.evidence_ids)
         )
@@ -571,6 +604,7 @@ class ContextItem:
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not self.content.strip():
             raise ValidationError("content must not be blank")
+        _reject_surrogates(self.content, "content")
         if not isinstance(self.receipt, MemoryReceipt):
             raise ValidationError("receipt must be a MemoryReceipt")
 
@@ -591,6 +625,7 @@ class ContextPack:
     def __post_init__(self) -> None:
         if not isinstance(self.query, str) or not self.query.strip():
             raise ValidationError("query must not be blank")
+        _reject_surrogates(self.query, "query")
         _validate_non_negative_integer(self.token_budget, "token_budget")
         _validate_non_negative_integer(self.estimated_tokens, "estimated_tokens")
         if self.token_budget < 1:

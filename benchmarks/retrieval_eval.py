@@ -213,7 +213,7 @@ def build_synthetic_corpus() -> tuple[
     tuple[SyntheticFactSpec, ...],
     tuple[EvalQuerySpec, ...],
 ]:
-    """Build a purely synthetic, English-only engineering operations corpus (72 records)."""
+    """Build a purely synthetic, English-only engineering operations corpus (66 records)."""
     target_facts: tuple[SyntheticFactSpec, ...] = (
         # Beacon API Gateway (8)
         SyntheticFactSpec(
@@ -1088,10 +1088,10 @@ def evaluate_retrieval(
                         f"Bitemporal time-travel recall failed to recover v1 for {spec.query_id}"
                     )
 
-            # Feed actual cross-scope and superseded decoys into in-memory retrievers
-            # so scope_isolation and temporal_update exercise real gating rather than
-            # pre-filtering all decoys away beforehand.
-            mixed_scope_records = (*active_records, *foreign_records)
+            # Feed identical active, superseded, and cross-scope decoy records
+            # into every in-memory retriever (lexical, hdv, and hybrid_fts5) so
+            # scope_isolation and temporal_update exercise real gating with full
+            # decoy parity rather than pre-filtering decoys away beforehand.
             all_decoy_records = (
                 *active_records,
                 *superseded_records,
@@ -1198,7 +1198,7 @@ def evaluate_retrieval(
                                 fts_retriever,
                                 fts_index,
                                 target_scope,
-                                mixed_scope_records,
+                                all_decoy_records,
                                 query_text,
                                 query_limit,
                                 vector_cache=scoped_vector_cache,

@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import getpass
 import hashlib
 import hmac
 import json
 import math
 import os
+import re
 import sqlite3
 import subprocess
 from collections.abc import Mapping, Sequence
@@ -19,6 +19,7 @@ from uuid import uuid4
 from .admission import AdmissionConfig, AdmissionFilter
 from .blocks import (
     _ensure_blocks_table,
+    _get_block_owner,
     _normalize_label,
     _table_exists,
     _validate_char_limit,
@@ -58,7 +59,17 @@ _EXCLUDED_EXPORT_STATUSES = (
     MemoryStatus.QUARANTINED.value,
 )
 MAX_BUNDLE_DEPTH = 32
+MAX_BUNDLE_ITEMS = 100_000
+MAX_IMPORTED_TASK_COUNT = 10_000
+MAX_MEMORY_METADATA_BYTES = 262_144
+_MAX_SAFE_MILLI = 9_000_000_000_000_000
 _HEX_CHARS = frozenset("0123456789abcdef")
+_TOP_LEVEL_DERIVED_FROM_RE = re.compile(
+    r"^(?:export|body)\.memories\[\d+\]\.metadata\.provenance\.derived_from$"
+)
+_SCOPE_KEYS = frozenset(
+    {"tenant_id", "user_id", "agent_id", "project_id", "session_id"}
+)
 
 # Secret-only admission filter used on every string and metadata entry.
 _SECRET_ONLY_FILTER = AdmissionFilter(
@@ -100,7 +111,9 @@ class ImportReport:
         }
 
 
-def _float_to_milli(value: float, field_name: str) -> int:
+def _float_to_milli(
+    value: float, field_name: str, *, min_positive: bool = False
+) -> int:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         raise BundleError(f"{field_name} must be a finite number")
     try:
@@ -110,12 +123,17 @@ def _float_to_milli(value: float, field_name: str) -> int:
     if not math.isfinite(numeric):
         raise BundleError(f"{field_name} must be finite")
     scaled = numeric * 1000.0
-    if not math.isfinite(scaled):
+    if not math.isfinite(scaled) or abs(scaled) > float(_MAX_SAFE_MILLI):
         raise BundleError(f"{field_name} exceeds milli-unit numeric bounds")
     try:
-        return int(round(scaled))
+        milli = int(round(scaled))
     except (OverflowError, ValueError) as error:
         raise BundleError(f"{field_name} exceeds milli-unit numeric bounds") from error
+    if abs(milli) > _MAX_SAFE_MILLI:
+        raise BundleError(f"{field_name} exceeds milli-unit numeric bounds")
+    if min_positive and numeric > 0.0 and milli <= 0:
+        return 1
+    return milli
 
 
 def _milli_to_float(value: Any, field_name: str) -> float:
@@ -240,7 +258,7 @@ def _scan_secrets_recursive(value: Any, location: str, *, _depth: int = 0) -> No
             _scan_secrets_recursive(item, f"{location}.{key}", _depth=_depth + 1)
         return
     if isinstance(value, (list, tuple)):
-        skip_hex_ids = location.endswith(".provenance.derived_from")
+        skip_hex_ids = _depth == 2 and bool(_TOP_LEVEL_DERIVED_FROM_RE.match(location))
         for idx, item in enumerate(value):
             if skip_hex_ids and _is_hex_32_id(item):
                 continue
@@ -267,11 +285,19 @@ def _require_bool(value: Any, field_name: str) -> bool:
     return value
 
 
-def _require_int(value: Any, field_name: str, *, minimum: int | None = None) -> int:
+def _require_int(
+    value: Any,
+    field_name: str,
+    *,
+    minimum: int | None = None,
+    maximum: int | None = None,
+) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
         raise BundleError(f"{field_name} must be an integer")
     if minimum is not None and value < minimum:
         raise BundleError(f"{field_name} must be >= {minimum}")
+    if maximum is not None and value > maximum:
+        raise BundleError(f"{field_name} must be <= {maximum}")
     return value
 
 
@@ -457,10 +483,14 @@ def _export_utility(
                 {
                     "memory_id": memory_id,
                     "alpha_milli": _float_to_milli(
-                        float(row[1]), f"utility[{memory_id}].alpha"
+                        float(row[1]),
+                        f"utility[{memory_id}].alpha",
+                        min_positive=True,
                     ),
                     "beta_milli": _float_to_milli(
-                        float(row[2]), f"utility[{memory_id}].beta"
+                        float(row[2]),
+                        f"utility[{memory_id}].beta",
+                        min_positive=True,
                     ),
                     "neutral_count": int(row[3]),
                     "helped_count": int(row[4]),
@@ -505,10 +535,14 @@ def _export_utility(
                     "model_id": str(row[2]),
                     "agent_id": str(row[3]),
                     "alpha_milli": _float_to_milli(
-                        float(row[4]), f"utility_context[{memory_id}].alpha"
+                        float(row[4]),
+                        f"utility_context[{memory_id}].alpha",
+                        min_positive=True,
                     ),
                     "beta_milli": _float_to_milli(
-                        float(row[5]), f"utility_context[{memory_id}].beta"
+                        float(row[5]),
+                        f"utility_context[{memory_id}].beta",
+                        min_positive=True,
                     ),
                     "helped_count": int(row[6]),
                     "harmed_count": int(row[7]),
@@ -716,11 +750,24 @@ def verify_bundle(
     except RecursionError as error:
         raise BundleError(f"bundle nesting depth exceeded: {error}") from error
     for required_list_key in ("memories", "relations", "blocks"):
-        if not isinstance(body.get(required_list_key), list):
+        items = body.get(required_list_key)
+        if not isinstance(items, list):
             raise BundleError(f"bundle body.{required_list_key} must be a list")
+        if len(items) > MAX_BUNDLE_ITEMS:
+            raise BundleError(
+                f"bundle body.{required_list_key} count ({len(items)}) exceeds "
+                f"MAX_BUNDLE_ITEMS ({MAX_BUNDLE_ITEMS})"
+            )
     for optional_list_key in ("utility", "utility_context", "model_decisions"):
-        if optional_list_key in body and not isinstance(body[optional_list_key], list):
-            raise BundleError(f"bundle body.{optional_list_key} must be a list")
+        if optional_list_key in body:
+            items = body[optional_list_key]
+            if not isinstance(items, list):
+                raise BundleError(f"bundle body.{optional_list_key} must be a list")
+            if len(items) > MAX_BUNDLE_ITEMS:
+                raise BundleError(
+                    f"bundle body.{optional_list_key} count ({len(items)}) exceeds "
+                    f"MAX_BUNDLE_ITEMS ({MAX_BUNDLE_ITEMS})"
+                )
     if not isinstance(body.get("scope"), Mapping):
         raise BundleError("bundle body.scope must be a mapping")
 
@@ -848,6 +895,15 @@ def _validate_and_prepare_memories(
         decoded_metadata = _decode_value(raw_metadata, f"{loc}.metadata")
         if not isinstance(decoded_metadata, dict):
             raise BundleError(f"{loc}.metadata must decode to a dict")
+        try:
+            encoded_meta_size = len(_canonical_json(decoded_metadata).encode("utf-8"))
+        except ValidationError as error:
+            raise BundleError(f"{loc}.metadata is not valid JSON: {error}") from error
+        if encoded_meta_size > MAX_MEMORY_METADATA_BYTES:
+            raise BundleError(
+                f"{loc}.metadata serialized size ({encoded_meta_size} bytes) exceeds "
+                f"MAX_MEMORY_METADATA_BYTES ({MAX_MEMORY_METADATA_BYTES})"
+            )
         if not allow_secrets:
             _scan_secrets_recursive(decoded_metadata, f"{loc}.metadata")
 
@@ -1175,15 +1231,22 @@ def _validate_and_prepare_model_decisions(
                 "memory_id": memory_id,
                 "model_id": model_id,
                 "helpful_tasks": _require_int(
-                    entry.get("helpful_tasks", 0), f"{loc}.helpful_tasks", minimum=0
+                    entry.get("helpful_tasks", 0),
+                    f"{loc}.helpful_tasks",
+                    minimum=0,
+                    maximum=MAX_IMPORTED_TASK_COUNT,
                 ),
                 "harmful_tasks": _require_int(
-                    entry.get("harmful_tasks", 0), f"{loc}.harmful_tasks", minimum=0
+                    entry.get("harmful_tasks", 0),
+                    f"{loc}.harmful_tasks",
+                    minimum=0,
+                    maximum=MAX_IMPORTED_TASK_COUNT,
                 ),
                 "baseline_harmful_tasks": _require_int(
                     entry.get("baseline_harmful_tasks", 0),
                     f"{loc}.baseline_harmful_tasks",
                     minimum=0,
+                    maximum=MAX_IMPORTED_TASK_COUNT,
                 ),
                 "hidden": _require_bool(entry.get("hidden", False), f"{loc}.hidden"),
                 "unretired_at": _parse_optional_timestamp(
@@ -1192,6 +1255,25 @@ def _validate_and_prepare_model_decisions(
             }
         )
     return prepared
+
+
+def _validate_bundle_scope_shape(raw_scope: Mapping[str, Any]) -> dict[str, Any]:
+    if set(raw_scope.keys()) != _SCOPE_KEYS:
+        raise BundleError(
+            "bundle body.scope must contain exactly tenant_id, user_id, agent_id, "
+            "project_id, and session_id"
+        )
+    try:
+        MemoryScope(
+            tenant_id=raw_scope["tenant_id"],
+            user_id=raw_scope["user_id"],
+            agent_id=raw_scope["agent_id"],
+            project_id=raw_scope["project_id"],
+            session_id=raw_scope["session_id"],
+        )
+    except (ValidationError, TypeError) as error:
+        raise BundleError(f"invalid bundle body.scope: {error}") from error
+    return dict(raw_scope)
 
 
 def import_bundle(
@@ -1204,6 +1286,8 @@ def import_bundle(
     allow_rescope: bool = False,
     allow_secrets: bool = False,
     signing_key: bytes | str | None = None,
+    caller_agent_id: str | None = None,
+    journal_hmac_key: bytes | str | None = None,
 ) -> ImportReport:
     """Verify and atomically import a portable bundle into *scope*.
 
@@ -1243,7 +1327,7 @@ def import_bundle(
     bundle_attested = signing_key is not None
 
     expected_scope = _scope_payload(scope)
-    bundle_scope = dict(verified_body["scope"])
+    bundle_scope = _validate_bundle_scope_shape(verified_body["scope"])
     if not allow_rescope and bundle_scope != expected_scope:
         raise BundleError(
             "bundle scope does not match destination scope "
@@ -1285,68 +1369,7 @@ def import_bundle(
             + len(verified_body.get("model_decisions", []))
         )
 
-    # Pre-check cross-scope ID conflicts and target references before mutating DB.
     bundle_memory_ids = {rec.id for rec, *_ in prepared_memories}
-    existing_scope_memory_ids: set[str] = set()
-    for rec, *_ in prepared_memories:
-        existing_row = conn.execute(
-            "SELECT scope_key FROM memories WHERE id = ?",
-            (rec.id,),
-        ).fetchone()
-        if existing_row is not None:
-            if str(existing_row[0]) != scope.scope_key:
-                raise BundleError(
-                    f"memory id {rec.id!r} already exists in a different scope"
-                )
-            existing_scope_memory_ids.add(rec.id)
-
-    for rel_id, source_id, target_id, *_ in prepared_relations:
-        rel_row = conn.execute(
-            "SELECT scope_key FROM memory_relations WHERE id = ?",
-            (rel_id,),
-        ).fetchone()
-        if rel_row is not None and str(rel_row[0]) != scope.scope_key:
-            raise BundleError(
-                f"relation id {rel_id!r} already exists in a different scope"
-            )
-        for endpoint_name, endpoint_id in (
-            ("source_id", source_id),
-            ("target_id", target_id),
-        ):
-            if endpoint_id in bundle_memory_ids:
-                continue
-            ep_row = conn.execute(
-                "SELECT scope_key FROM memories WHERE id = ?",
-                (endpoint_id,),
-            ).fetchone()
-            if ep_row is None or str(ep_row[0]) != scope.scope_key:
-                raise BundleError(
-                    f"relation {rel_id!r} {endpoint_name} {endpoint_id!r} "
-                    "does not exist in target scope"
-                )
-
-    for entry in (*prepared_utility, *prepared_context, *prepared_decisions):
-        target_id = str(entry["memory_id"])
-        if target_id in bundle_memory_ids:
-            continue
-        mem_row = conn.execute(
-            "SELECT scope_key FROM memories WHERE id = ?",
-            (target_id,),
-        ).fetchone()
-        if mem_row is None or str(mem_row[0]) != scope.scope_key:
-            raise BundleError(
-                f"utility entry references memory {target_id!r} outside target scope"
-            )
-
-    if prepared_blocks:
-        _ensure_blocks_table(conn)
-
-    has_commitments = _table_exists(conn, "memory_commitments")
-    has_journal = _table_exists(conn, "audit_journal")
-    has_utility = _table_exists(conn, "memory_utility")
-    has_utility_context = _table_exists(conn, "memory_utility_context")
-    has_outcome_observations = _table_exists(conn, "memory_outcome_observations")
-
     now_str = _timestamp_to_storage(utc_now())
     imported = 0
     skipped_existing = 0
@@ -1355,6 +1378,73 @@ def import_bundle(
     memory_event_ids: dict[str, str] = {}
 
     with _write_tx(conn):
+        # Pre-check cross-scope ID conflicts, inactive existing records, and
+        # target references atomically inside the write transaction.
+        existing_scope_memory_ids: set[str] = set()
+        skipped_inactive_memory_ids: set[str] = set()
+        for rec, *_ in prepared_memories:
+            existing_row = conn.execute(
+                "SELECT scope_key, status FROM memories WHERE id = ?",
+                (rec.id,),
+            ).fetchone()
+            if existing_row is not None:
+                if str(existing_row[0]) != scope.scope_key:
+                    raise BundleError(
+                        f"memory id {rec.id!r} already exists in a different scope"
+                    )
+                existing_scope_memory_ids.add(rec.id)
+                if str(existing_row[1]) != MemoryStatus.ACTIVE.value:
+                    skipped_inactive_memory_ids.add(rec.id)
+
+        for rel_id, source_id, target_id, *_ in prepared_relations:
+            rel_row = conn.execute(
+                "SELECT scope_key FROM memory_relations WHERE id = ?",
+                (rel_id,),
+            ).fetchone()
+            if rel_row is not None and str(rel_row[0]) != scope.scope_key:
+                raise BundleError(
+                    f"relation id {rel_id!r} already exists in a different scope"
+                )
+            for endpoint_name, endpoint_id in (
+                ("source_id", source_id),
+                ("target_id", target_id),
+            ):
+                if endpoint_id in bundle_memory_ids:
+                    continue
+                ep_row = conn.execute(
+                    "SELECT scope_key FROM memories WHERE id = ?",
+                    (endpoint_id,),
+                ).fetchone()
+                if ep_row is None or str(ep_row[0]) != scope.scope_key:
+                    raise BundleError(
+                        f"relation {rel_id!r} {endpoint_name} {endpoint_id!r} "
+                        "does not exist in target scope"
+                    )
+
+        for entry in (*prepared_utility, *prepared_context, *prepared_decisions):
+            target_id = str(entry["memory_id"])
+            if target_id in bundle_memory_ids:
+                continue
+            mem_row = conn.execute(
+                "SELECT scope_key, status FROM memories WHERE id = ?",
+                (target_id,),
+            ).fetchone()
+            if mem_row is None or str(mem_row[0]) != scope.scope_key:
+                raise BundleError(
+                    f"utility entry references memory {target_id!r} outside target scope"
+                )
+            if str(mem_row[1]) != MemoryStatus.ACTIVE.value:
+                skipped_inactive_memory_ids.add(target_id)
+
+        if prepared_blocks:
+            _ensure_blocks_table(conn)
+
+        has_commitments = _table_exists(conn, "memory_commitments")
+        has_journal = _table_exists(conn, "audit_journal")
+        has_utility = _table_exists(conn, "memory_utility")
+        has_utility_context = _table_exists(conn, "memory_utility_context")
+        has_outcome_observations = _table_exists(conn, "memory_outcome_observations")
+
         for (
             record,
             decoded_metadata,
@@ -1371,6 +1461,7 @@ def import_bundle(
 
             event_id = uuid4().hex
             memory_event_ids[record.id] = event_id
+            metadata_json = _canonical_json(decoded_metadata)
             payload_json = _canonical_json(_record_observation_payload(record))
             conn.execute(
                 """
@@ -1392,7 +1483,7 @@ def import_bundle(
                     MemoryEventType.REMEMBERED.value,
                     payload_json,
                     None,
-                    observed_str,
+                    created_str,
                     now_str,
                 ),
             )
@@ -1415,7 +1506,7 @@ def import_bundle(
                     scope.session_id,
                     record.kind.value,
                     record.content,
-                    _canonical_json(decoded_metadata),
+                    metadata_json,
                     record.status.value,
                     record.confidence,
                     observed_str,
@@ -1478,8 +1569,8 @@ def import_bundle(
                         scope.scope_key,
                         salt,
                         salted_commitment(salt, record.content),
-                        canonical_sha256(decoded_metadata),
-                        record.status.value,
+                        salted_commitment(salt, metadata_json),
+                        "committed",
                         now_str,
                     ),
                 )
@@ -1589,6 +1680,12 @@ def import_bundle(
                 raise BundleError(
                     f"cannot overwrite read-only block {label!r} in scope"
                 )
+            existing_owner = _get_block_owner(conn, scope.scope_key, label)
+            if existing_owner is not None and caller_agent_id != existing_owner:
+                raise BundleError(
+                    f"cannot overwrite owner-protected block {label!r} "
+                    f"owned by {existing_owner!r}"
+                )
             conn.execute(
                 """
                 UPDATE memory_blocks
@@ -1609,16 +1706,23 @@ def import_bundle(
             )
             blocks_imported += 1
 
-        if trust_ledger and prepared_decisions and has_outcome_observations:
+        active_decisions = [
+            item
+            for item in prepared_decisions
+            if item["memory_id"] not in skipped_inactive_memory_ids
+        ]
+        if trust_ledger and active_decisions and has_outcome_observations:
             try:
                 UtilityLedger(conn, ensure_schema=False).import_model_decisions(
-                    scope, prepared_decisions
+                    scope, active_decisions
                 )
             except ValidationError as error:
                 raise BundleError(str(error)) from error
 
         if trust_ledger and has_utility:
             for item in prepared_utility:
+                if item["memory_id"] in skipped_inactive_memory_ids:
+                    continue
                 conn.execute(
                     """
                     INSERT INTO memory_utility (
@@ -1641,6 +1745,7 @@ def import_bundle(
                         dormant = excluded.dormant,
                         unretired_at = excluded.unretired_at,
                         updated_at = excluded.updated_at
+                    WHERE memory_utility.scope_key = excluded.scope_key
                     """,
                     (
                         item["memory_id"],
@@ -1663,6 +1768,8 @@ def import_bundle(
 
         if trust_ledger and has_utility_context:
             for item in prepared_context:
+                if item["memory_id"] in skipped_inactive_memory_ids:
+                    continue
                 conn.execute(
                     """
                     INSERT INTO memory_utility_context (
@@ -1714,6 +1821,7 @@ def import_bundle(
                     "blocks_imported": blocks_imported,
                     "trust_ledger": bool(trust_ledger),
                 },
+                hmac_key=journal_hmac_key,
             )
             journal_head_hash = journal_entry.entry_hash
 
@@ -1727,32 +1835,151 @@ def import_bundle(
     )
 
 
+def _current_windows_user_sid() -> str:
+    """Resolve the current process token user SID via Win32 advapi32."""
+    import ctypes
+    from ctypes import wintypes
+
+    token_query = 0x0008
+    token_user_info_class = 1
+
+    class _SidAndAttributes(ctypes.Structure):
+        _fields_ = [
+            ("Sid", ctypes.c_void_p),
+            ("Attributes", wintypes.DWORD),
+        ]
+
+    class _TokenUser(ctypes.Structure):
+        _fields_ = [("User", _SidAndAttributes)]
+
+    try:
+        kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)  # type: ignore[attr-defined]
+        advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)  # type: ignore[attr-defined]
+    except (AttributeError, OSError) as error:
+        raise BundleError(
+            f"failed to resolve current user SID for Windows ACL restriction: {error}"
+        ) from error
+
+    kernel32.GetCurrentProcess.argtypes = []
+    kernel32.GetCurrentProcess.restype = wintypes.HANDLE
+    kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel32.CloseHandle.restype = wintypes.BOOL
+    kernel32.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel32.LocalFree.restype = ctypes.c_void_p
+
+    advapi32.OpenProcessToken.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+    ]
+    advapi32.OpenProcessToken.restype = wintypes.BOOL
+    advapi32.GetTokenInformation.argtypes = [
+        wintypes.HANDLE,
+        wintypes.DWORD,
+        ctypes.c_void_p,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    advapi32.GetTokenInformation.restype = wintypes.BOOL
+    advapi32.ConvertSidToStringSidW.argtypes = [
+        ctypes.c_void_p,
+        ctypes.POINTER(ctypes.c_void_p),
+    ]
+    advapi32.ConvertSidToStringSidW.restype = wintypes.BOOL
+
+    token = wintypes.HANDLE()
+    if not advapi32.OpenProcessToken(
+        kernel32.GetCurrentProcess(), token_query, ctypes.byref(token)
+    ):
+        err = ctypes.get_last_error()  # type: ignore[attr-defined]
+        raise BundleError(
+            f"failed to open Windows process token for ACL restriction (error {err})"
+        )
+    try:
+        needed = wintypes.DWORD(0)
+        advapi32.GetTokenInformation(
+            token, token_user_info_class, None, 0, ctypes.byref(needed)
+        )
+        if needed.value == 0:
+            err = ctypes.get_last_error()  # type: ignore[attr-defined]
+            raise BundleError(
+                f"failed to query Windows token user size for ACL restriction (error {err})"
+            )
+        buf = ctypes.create_string_buffer(needed.value)
+        if not advapi32.GetTokenInformation(
+            token, token_user_info_class, buf, needed.value, ctypes.byref(needed)
+        ):
+            err = ctypes.get_last_error()  # type: ignore[attr-defined]
+            raise BundleError(
+                f"failed to read Windows token user for ACL restriction (error {err})"
+            )
+        token_user = _TokenUser.from_buffer(buf)
+        sid_ptr = ctypes.c_void_p()
+        if not advapi32.ConvertSidToStringSidW(
+            token_user.User.Sid, ctypes.byref(sid_ptr)
+        ):
+            err = ctypes.get_last_error()  # type: ignore[attr-defined]
+            raise BundleError(
+                f"failed to format Windows user SID for ACL restriction (error {err})"
+            )
+        try:
+            if not sid_ptr.value:
+                raise BundleError(
+                    "failed to resolve valid Windows user SID for ACL restriction"
+                )
+            sid = ctypes.wstring_at(sid_ptr.value)
+        finally:
+            if sid_ptr.value:
+                kernel32.LocalFree(sid_ptr)
+        if not sid or not sid.startswith("S-"):
+            raise BundleError(
+                "failed to resolve valid Windows user SID for ACL restriction"
+            )
+        return sid
+    finally:
+        kernel32.CloseHandle(token)
+
+
 def restrict_bundle_file_permissions(path: Path) -> None:
     """Restrict an exported bundle file to the current user only.
 
-    On POSIX this applies owner-only ``0o600`` (best-effort, matching
-    ``erasure._restrict_file_permissions``). On Windows (``os.name == "nt"``),
-    where ``chmod`` is a no-op and a freshly written bundle would otherwise keep
-    inherited, potentially world-readable ACLs (0o666-equivalent), this uses
-    ``icacls`` to remove inherited permissions and grant only the current user
-    full control::
+    Rejects symlink targets on all platforms. On POSIX this applies owner-only
+    ``0o600`` (best-effort, matching ``erasure._restrict_file_permissions``).
+    On Windows (``os.name == "nt"``), this resolves the current user's actual
+    process-token SID via Win32 ``advapi32`` and invokes ``System32\\icacls.exe``
+    with ``/L`` to remove inherited ACEs and grant only that SID full control::
 
-        icacls <path> /inheritance:r /grant:r <current-user>:F
+        %SystemRoot%\\System32\\icacls.exe <path> /L /inheritance:r /grant:r *<SID>:F
 
-    On Windows the call fails closed with :class:`BundleError` if the ACL cannot
-    be applied, so an unrestricted export never passes silently. POSIX keeps the
-    historical best-effort behavior (``OSError`` from ``chmod`` is swallowed on
-    exotic mounts).
+    On Windows the call fails closed with :class:`BundleError` if the SID
+    cannot be resolved or the ACL cannot be applied.
     """
+    if path.is_symlink():
+        raise BundleError(f"bundle path must not be a symlink: {path}")
     if os.name == "nt":
-        user = getpass.getuser()
-        result = subprocess.run(
-            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
-            capture_output=True,
-            text=True,
-            errors="replace",
-            check=False,
-        )
+        sid = _current_windows_user_sid()
+        system_root = os.environ.get("SystemRoot", r"C:\Windows")
+        icacls_exe = Path(system_root) / "System32" / "icacls.exe"
+        try:
+            result = subprocess.run(
+                [
+                    str(icacls_exe),
+                    str(path),
+                    "/L",
+                    "/inheritance:r",
+                    "/grant:r",
+                    f"*{sid}:F",
+                ],
+                capture_output=True,
+                text=True,
+                errors="replace",
+                check=False,
+                timeout=15,
+            )
+        except (OSError, subprocess.TimeoutExpired) as error:
+            raise BundleError(
+                f"failed to restrict bundle file ACLs on Windows for {path}: {error}"
+            ) from error
         if result.returncode != 0:
             detail = (result.stderr or result.stdout or "").strip()
             raise BundleError(
@@ -1772,6 +1999,10 @@ __all__ = [
     "BUNDLE_FORMAT",
     "BundleError",
     "ImportReport",
+    "MAX_BUNDLE_DEPTH",
+    "MAX_BUNDLE_ITEMS",
+    "MAX_IMPORTED_TASK_COUNT",
+    "MAX_MEMORY_METADATA_BYTES",
     "export_bundle",
     "import_bundle",
     "restrict_bundle_file_permissions",

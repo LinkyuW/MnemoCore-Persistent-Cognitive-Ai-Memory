@@ -24,8 +24,8 @@ from .fts_index import DEFAULT_STOPWORDS, ScopedFTSIndex, _tokenize
 from .semantic import (
     ScopedEmbeddingCache,
     SemanticEmbedder,
+    _cosine_similarity_validated,
     _validate_vector,
-    cosine_similarity,
 )
 from .vector_cache import ScopedHDVCache
 
@@ -154,7 +154,17 @@ class BinaryHDV:
     @classmethod
     def similarity_from_vectors(cls, left: int, right: int) -> float:
         """Return normalized Hamming similarity between two pre-encoded vectors."""
-        distance = (left ^ right).bit_count()
+        full_mask = (1 << cls.bits) - 1
+        if (
+            isinstance(left, bool)
+            or not isinstance(left, int)
+            or isinstance(right, bool)
+            or not isinstance(right, int)
+        ):
+            raise TypeError("vectors must be integers")
+        if not (0 <= left <= full_mask) or not (0 <= right <= full_mask):
+            raise ValueError(f"vectors must be unsigned {cls.bits}-bit integers")
+        distance = ((left & full_mask) ^ (right & full_mask)).bit_count()
         return 1.0 - distance / cls.bits
 
     @classmethod
@@ -177,18 +187,29 @@ class DeterministicHybridRetriever:
             raise ExactScopeError(
                 "vector_cache scope does not match the retrieval request scope"
             )
-        query_hdv = BinaryHDV.encode(request.query)
-        candidates: dict[str, HybridRecallResult] = {}
+        # Deduplicate keeping the latest record per ID BEFORE is_retrievable()
+        # so a newer quarantined/forgotten revision suppresses an older active copy.
+        latest_scoped: dict[str, MemoryRecord] = {}
         for memory in records:
-            if memory.scope != request.scope or not is_retrievable(memory):
+            if memory.scope == request.scope:
+                latest_scoped[memory.id] = memory
+
+        query_has_features = bool(_hdv_features(request.query))
+        query_hdv = BinaryHDV.encode(request.query) if query_has_features else 0
+        candidates: dict[str, HybridRecallResult] = {}
+        for memory in latest_scoped.values():
+            if not is_retrievable(memory):
                 continue
             lexical_score = lexical_similarity(request.query, memory.content)
-            record_hdv = (
-                vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
-                if vector_cache is not None
-                else BinaryHDV.encode(memory.content)
-            )
-            hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
+            if query_has_features:
+                record_hdv = (
+                    vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
+                    if vector_cache is not None
+                    else BinaryHDV.encode(memory.content)
+                )
+                hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
+            else:
+                hdv_score = 0.0
             hybrid_score = (lexical_score + hdv_score) / 2.0
             result = HybridRecallResult(
                 memory=memory,
@@ -236,16 +257,36 @@ class AbstentionConfig:
     min_spread: float = 0.03
 
     def __post_init__(self) -> None:
-        if not 0.0 <= self.min_top_score <= 1.0:
-            raise ValueError("min_top_score must be between 0 and 1")
-        if not 0.0 <= self.min_hdv_only_score <= 1.0:
-            raise ValueError("min_hdv_only_score must be between 0 and 1")
-        if not 0.0 <= self.min_query_term_coverage <= 1.0:
-            raise ValueError("min_query_term_coverage must be between 0 and 1")
-        if self.min_flat_candidates < 2:
-            raise ValueError("min_flat_candidates must be >= 2")
-        if self.min_spread < 0.0:
-            raise ValueError("min_spread must be non-negative")
+        if not isinstance(self.enabled, bool):
+            raise ValueError("enabled must be a bool")
+        if not isinstance(self.require_multi_term_match, bool):
+            raise ValueError("require_multi_term_match must be a bool")
+        for name in (
+            "min_top_score",
+            "min_hdv_only_score",
+            "min_query_term_coverage",
+        ):
+            val = getattr(self, name)
+            if (
+                isinstance(val, bool)
+                or not isinstance(val, (int, float))
+                or not math.isfinite(val)
+                or not 0.0 <= val <= 1.0
+            ):
+                raise ValueError(f"{name} must be a finite number between 0 and 1")
+        if (
+            isinstance(self.min_flat_candidates, bool)
+            or not isinstance(self.min_flat_candidates, int)
+            or self.min_flat_candidates < 2
+        ):
+            raise ValueError("min_flat_candidates must be an integer >= 2")
+        if (
+            isinstance(self.min_spread, bool)
+            or not isinstance(self.min_spread, (int, float))
+            or not math.isfinite(self.min_spread)
+            or self.min_spread < 0.0
+        ):
+            raise ValueError("min_spread must be a non-negative finite number")
 
 
 @dataclass(frozen=True, slots=True)
@@ -656,14 +697,35 @@ class HybridRetriever:
     ) -> None:
         if fusion_mode not in ("convex", "rrf"):
             raise ValueError("fusion_mode must be 'convex' or 'rrf'")
-        if fts_weight < 0.0 or lexical_weight < 0.0 or hdv_weight < 0.0:
-            raise ValueError("fusion weights must be non-negative")
+        for w_name, w_val in (
+            ("fts_weight", fts_weight),
+            ("lexical_weight", lexical_weight),
+            ("hdv_weight", hdv_weight),
+        ):
+            if (
+                isinstance(w_val, bool)
+                or not isinstance(w_val, (int, float))
+                or not math.isfinite(w_val)
+                or w_val < 0.0
+            ):
+                raise ValueError(f"{w_name} must be a non-negative finite number")
         if (fts_weight + lexical_weight + hdv_weight) <= 0.0:
             raise ValueError("at least one fusion weight must be positive")
         if not isinstance(rrf_k, int) or isinstance(rrf_k, bool) or rrf_k < 1:
             raise ValueError("rrf_k must be a positive integer")
-        if not 0.0 <= hdv_min_similarity <= 1.0:
-            raise ValueError("hdv_min_similarity must be between 0 and 1")
+        if (
+            isinstance(hdv_min_similarity, bool)
+            or not isinstance(hdv_min_similarity, (int, float))
+            or not math.isfinite(hdv_min_similarity)
+            or not 0.0 <= hdv_min_similarity <= 1.0
+        ):
+            raise ValueError(
+                "hdv_min_similarity must be a finite number between 0 and 1"
+            )
+        if use_fts5 is not None and not isinstance(use_fts5, bool):
+            raise TypeError("use_fts5 must be a bool or None")
+        if abstention is not None and not isinstance(abstention, AbstentionConfig):
+            raise TypeError("abstention must be an AbstentionConfig or None")
         if (
             not isinstance(prefilter_threshold, int)
             or isinstance(prefilter_threshold, bool)
@@ -775,11 +837,17 @@ class HybridRetriever:
         decay_active = decay is not None and decay.enabled
         ref_time = _normalize_reference_time(reference_time) if decay_active else None
 
+        # Deduplicate keeping the latest record per ID BEFORE is_retrievable()
+        # so a newer quarantined/forgotten revision suppresses an older active copy.
+        latest_scoped: dict[str, MemoryRecord] = {}
+        for memory in records:
+            if memory.scope == request.scope:
+                latest_scoped[memory.id] = memory
+
         scoped_records = [
             memory
-            for memory in records
-            if memory.scope == request.scope
-            and is_retrievable(memory)
+            for memory in latest_scoped.values()
+            if is_retrievable(memory)
             and (not hidden_memory_ids or memory.id not in hidden_memory_ids)
         ]
         if not scoped_records:
@@ -798,8 +866,12 @@ class HybridRetriever:
             )
 
         records_by_id = {memory.id: memory for memory in scoped_records}
+        # Never drop non-FTS records via lexical prefiltering when dense semantic
+        # retrieval is active (zero-lexical-overlap synonyms would be lost).
         use_prefilter = (
-            fts_index is not None and len(scoped_records) > self._prefilter_threshold
+            fts_index is not None
+            and len(scoped_records) > self._prefilter_threshold
+            and not semantic_active
         )
 
         owned_index: ScopedFTSIndex | None = None
@@ -811,11 +883,13 @@ class HybridRetriever:
             active_index = fts_index
 
         try:
-            fts_limit = (
+            hidden_pad = len(hidden_memory_ids) if hidden_memory_ids else 0
+            base_fts_limit = (
                 max(request.limit * 20, self._prefilter_max_candidates)
                 if use_prefilter
                 else max(request.limit * 4, 50)
             )
+            fts_limit = base_fts_limit + hidden_pad
             fts_matches = active_index.search(
                 request.scope, request.query, limit=fts_limit
             )
@@ -827,20 +901,15 @@ class HybridRetriever:
         fts_scores = {
             m.memory_id: m.score for m in fts_matches if m.memory_id in records_by_id
         }
-        # Re-rank visible FTS hits cleanly when hidden_memory_ids excluded rows
-        # from an externally provided fts_index; preserve exact ranks otherwise.
-        if hidden_memory_ids:
-            fts_ranks = {
-                m.memory_id: idx
-                for idx, m in enumerate(
-                    (m for m in fts_matches if m.memory_id in records_by_id),
-                    start=1,
-                )
-            }
-        else:
-            fts_ranks = {
-                m.memory_id: m.rank for m in fts_matches if m.memory_id in records_by_id
-            }
+        # Always compact FTS ranks over visible records_by_id so stale,
+        # quarantined, or hidden rows in an external fts_index never leave gaps.
+        fts_ranks = {
+            m.memory_id: idx
+            for idx, m in enumerate(
+                (m for m in fts_matches if m.memory_id in records_by_id),
+                start=1,
+            )
+        }
 
         if use_prefilter:
             prefilter_ordered: dict[str, None] = dict.fromkeys(fts_scores.keys())
@@ -856,7 +925,8 @@ class HybridRetriever:
         else:
             records_to_score = scoped_records
 
-        query_hdv = BinaryHDV.encode(request.query)
+        query_has_features = bool(_hdv_features(request.query))
+        query_hdv = BinaryHDV.encode(request.query) if query_has_features else 0
         query_vec: tuple[float, ...] | None = (
             _validate_vector(active_embedder.embed(request.query), name="embedding")
             if semantic_active and active_embedder is not None
@@ -869,12 +939,15 @@ class HybridRetriever:
 
         for memory in records_to_score:
             lex_score = lexical_similarity(request.query, memory.content)
-            record_hdv = (
-                vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
-                if vector_cache is not None
-                else BinaryHDV.encode(memory.content)
-            )
-            hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
+            if query_has_features:
+                record_hdv = (
+                    vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
+                    if vector_cache is not None
+                    else BinaryHDV.encode(memory.content)
+                )
+                hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
+            else:
+                hdv_score = 0.0
             lex_scores[memory.id] = lex_score
             hdv_scores[memory.id] = hdv_score
 
@@ -884,12 +957,13 @@ class HybridRetriever:
                 and active_embedder is not None
                 and query_vec is not None
             ):
-                rec_vec = (
-                    embedding_cache.get_or_embed(memory, active_embedder)
-                    if embedding_cache is not None
-                    else active_embedder.embed(memory.content)
-                )
-                sem_score = cosine_similarity(query_vec, rec_vec)
+                if embedding_cache is not None:
+                    rec_vec = embedding_cache.get_or_embed(memory, active_embedder)
+                else:
+                    rec_vec = _validate_vector(
+                        active_embedder.embed(memory.content), name="embedding"
+                    )
+                sem_score = _cosine_similarity_validated(query_vec, rec_vec)
                 semantic_scores[memory.id] = sem_score
 
             if (
@@ -909,12 +983,22 @@ class HybridRetriever:
                 candidate_count=len(scoped_records),
             )
 
-        # Compute HDV ranks among candidates for RRF mode.
+        # Compute HDV ranks (and lexical fallback ranks when FTS has no hits) for RRF mode.
         hdv_ranked_ids = sorted(
             candidate_ids,
             key=lambda mid: (-hdv_scores[mid], mid),
         )
         hdv_ranks = {mid: idx for idx, mid in enumerate(hdv_ranked_ids, start=1)}
+        if fts_ranks:
+            lexical_rrf_ranks = fts_ranks
+        else:
+            lex_ranked_ids = sorted(
+                (mid for mid in candidate_ids if lex_scores[mid] > 0.0),
+                key=lambda mid: (-lex_scores[mid], mid),
+            )
+            lexical_rrf_ranks = {
+                mid: idx for idx, mid in enumerate(lex_ranked_ids, start=1)
+            }
 
         if strategy_boosts is not None and self._fusion_mode == "convex":
             eff_fts = self._fts_weight * lexical_divisor
@@ -946,6 +1030,7 @@ class HybridRetriever:
                 validated_utility[mid] = float(raw_u)
 
         evidence_results: list[HybridRecallResult] = []
+        raw_evidence_by_id: dict[str, HybridRecallResult] = {}
         for mid in candidate_ids:
             memory = records_by_id[mid]
             fts_score = fts_scores.get(mid, 0.0)
@@ -957,27 +1042,18 @@ class HybridRetriever:
                 fused = fts_w * fts_score + lex_w * lex_score + hdv_w * hdv_score
             else:
                 # Calibrated Reciprocal Rank Fusion normalized into [0, 1].
-                # Rank-space boosting divides rank by arm divisor so boosting
-                # preserves relative ranking semantics without RRF collapse.
+                # Apply outer arm weights ``boost / (rrf_k + rank)`` so
+                # strategy_boosts meaningfully tilt RRF arms without collapse.
                 rrf_raw = 0.0
                 max_possible = 0.0
-                if fts_ranks:
-                    if lexical_divisor == 1.0:
-                        max_possible += 1.0 / (self._rrf_k + 1)
-                        if mid in fts_ranks:
-                            rrf_raw += 1.0 / (self._rrf_k + fts_ranks[mid])
-                    else:
-                        max_possible += 1.0 / (self._rrf_k + 1.0 / lexical_divisor)
-                        if mid in fts_ranks:
-                            rrf_raw += 1.0 / (
-                                self._rrf_k + fts_ranks[mid] / lexical_divisor
-                            )
-                if hdv_divisor == 1.0:
-                    max_possible += 1.0 / (self._rrf_k + 1)
-                    rrf_raw += 1.0 / (self._rrf_k + hdv_ranks[mid])
-                else:
-                    max_possible += 1.0 / (self._rrf_k + 1.0 / hdv_divisor)
-                    rrf_raw += 1.0 / (self._rrf_k + hdv_ranks[mid] / hdv_divisor)
+                if lexical_rrf_ranks:
+                    max_possible += lexical_divisor / (self._rrf_k + 1)
+                    if mid in lexical_rrf_ranks:
+                        rrf_raw += lexical_divisor / (
+                            self._rrf_k + lexical_rrf_ranks[mid]
+                        )
+                max_possible += hdv_divisor / (self._rrf_k + 1)
+                rrf_raw += hdv_divisor / (self._rrf_k + hdv_ranks[mid])
                 # Blend normalized RRF rank score with raw strength so weak
                 # single-signal noise cannot reach 1.0 merely by ranking #1.
                 rrf_norm = rrf_raw / max_possible if max_possible > 0.0 else 0.0
@@ -990,24 +1066,40 @@ class HybridRetriever:
                     1.0 - active_semantic_weight
                 ) * fused + active_semantic_weight * sem_score
 
+            raw_fused = max(0.0, min(1.0, fused))
+            raw_item = HybridRecallResult(
+                memory=memory,
+                lexical_score=combined_lexical,
+                hdv_score=hdv_score,
+                score=raw_fused,
+            )
+            raw_evidence_by_id[mid] = raw_item
+
             if decay_active and ref_time is not None:
                 age_days = max(
                     0.0, (ref_time - memory.updated_at).total_seconds() / 86400.0
                 )
                 acc_count = _extract_access_count(memory, access_counts)
-                fused *= compute_decay_factor(
-                    age_days, acc_count, decay, kind=memory.kind
+                decayed = max(
+                    0.0,
+                    min(
+                        1.0,
+                        raw_fused
+                        * compute_decay_factor(
+                            age_days, acc_count, decay, kind=memory.kind
+                        ),
+                    ),
                 )
-
-            fused = max(0.0, min(1.0, fused))
-            evidence_results.append(
-                HybridRecallResult(
-                    memory=memory,
-                    lexical_score=combined_lexical,
-                    hdv_score=hdv_score,
-                    score=fused,
+                evidence_results.append(
+                    HybridRecallResult(
+                        memory=memory,
+                        lexical_score=combined_lexical,
+                        hdv_score=hdv_score,
+                        score=decayed,
+                    )
                 )
-            )
+            else:
+                evidence_results.append(raw_item)
 
         evidence_results.sort(
             key=lambda result: (
@@ -1018,14 +1110,29 @@ class HybridRetriever:
             )
         )
 
-        # Evaluate abstention strictly on pure retrieval evidence so a high
-        # utility prior can never rescue an insufficient-evidence query.
+        # Evaluate abstention strictly on pre-decay raw retrieval evidence so
+        # soft recency decay sinks older facts behind fresh ones without ever
+        # triggering false abstention, and a high utility prior can never rescue
+        # an insufficient-evidence query.
+        raw_evidence_ranked = (
+            sorted(
+                raw_evidence_by_id.values(),
+                key=lambda result: (
+                    -result.score,
+                    -result.lexical_score,
+                    -result.hdv_score,
+                    result.memory.id,
+                ),
+            )
+            if decay_active
+            else evidence_results
+        )
         top_lexical_evidence = (
-            evidence_results[0].lexical_score > 0.0 if evidence_results else False
+            raw_evidence_ranked[0].lexical_score > 0.0 if raw_evidence_ranked else False
         )
         active_sem_map = semantic_scores if semantic_active else None
         decision = evaluate_abstention(
-            evidence_results,
+            raw_evidence_ranked,
             self._abstention,
             has_lexical_evidence=top_lexical_evidence,
             query=request.query,
@@ -1041,26 +1148,23 @@ class HybridRetriever:
             )
 
         if use_utility:
-            # Gate utility reranking on per-candidate raw evidence sufficiency:
-            # a weak candidate that fails raw evidence criteria on its own must
-            # never beat an evidence-sufficient candidate or inherit a confident
-            # abstention decision from another candidate.
-            sufficient_raw: list[HybridRecallResult] = []
-            weak_raw: list[HybridRecallResult] = []
+            # Gate utility reranking on per-candidate pre-decay raw evidence
+            # sufficiency: a weak candidate that fails raw evidence criteria on
+            # its own is dropped so it can never beat or outscore a sufficient hit.
+            sufficient_pairs: list[tuple[HybridRecallResult, HybridRecallResult]] = []
             for candidate in evidence_results:
+                raw_cand = raw_evidence_by_id[candidate.memory.id]
                 cand_decision = evaluate_abstention(
-                    (candidate,),
+                    (raw_cand,),
                     self._abstention,
-                    has_lexical_evidence=candidate.lexical_score > 0.0,
+                    has_lexical_evidence=raw_cand.lexical_score > 0.0,
                     query=request.query,
                     semantic_scores=active_sem_map,
                 )
-                if cand_decision.abstained:
-                    weak_raw.append(candidate)
-                else:
-                    sufficient_raw.append(candidate)
+                if not cand_decision.abstained:
+                    sufficient_pairs.append((candidate, raw_cand))
 
-            if not sufficient_raw:
+            if not sufficient_pairs:
                 return HybridRetrievalResponse(
                     results=(),
                     abstained=True,
@@ -1070,20 +1174,19 @@ class HybridRetriever:
                 )
 
             # Sort sufficient candidates using the unclamped utility-adjusted
-            # score so top results do not collapse into identical 1.0 clamp ties,
-            # then keep any weak candidates strictly below sufficient ones.
+            # score so top results do not collapse into identical 1.0 clamp ties.
             scored_sufficient: list[
                 tuple[float, HybridRecallResult, HybridRecallResult]
             ] = []
-            for raw_item in sufficient_raw:
-                unclamped = raw_item.score + utility_weight * (
-                    validated_utility[raw_item.memory.id] - 0.5
+            for ranked_item, raw_item in sufficient_pairs:
+                unclamped = ranked_item.score + utility_weight * (
+                    validated_utility[ranked_item.memory.id] - 0.5
                 )
                 clamped = max(0.0, min(1.0, unclamped))
                 reranked_item = HybridRecallResult(
-                    memory=raw_item.memory,
-                    lexical_score=raw_item.lexical_score,
-                    hdv_score=raw_item.hdv_score,
+                    memory=ranked_item.memory,
+                    lexical_score=ranked_item.lexical_score,
+                    hdv_score=ranked_item.hdv_score,
                     score=clamped,
                 )
                 scored_sufficient.append((unclamped, raw_item, reranked_item))
@@ -1098,28 +1201,20 @@ class HybridRetriever:
                 )
             )
 
-            # Recompute abstention metadata against the actual winning candidate's
-            # raw evidence so AbstentionDecision always describes the real winner.
-            raw_in_winner_order = [entry[1] for entry in scored_sufficient] + weak_raw
-            raw_winner = raw_in_winner_order[0]
-            winner_decision = evaluate_abstention(
-                raw_in_winner_order,
-                self._abstention,
-                has_lexical_evidence=raw_winner.lexical_score > 0.0,
-                query=request.query,
-                semantic_scores=active_sem_map,
+            # Describe the winning sufficient candidate's raw evidence cleanly;
+            # because every entry in scored_sufficient already cleared raw
+            # evidence gating, utility reranking never triggers false abstention.
+            raw_winner = scored_sufficient[0][1]
+            raw_second = (
+                scored_sufficient[1][1].score if len(scored_sufficient) > 1 else 0.0
             )
-            if winner_decision.abstained:
-                return HybridRetrievalResponse(
-                    results=(),
-                    abstained=True,
-                    abstention=winner_decision,
-                    fts_backend=fts_backend,
-                    candidate_count=len(scoped_records),
-                )
-
-            final_results = [entry[2] for entry in scored_sufficient] + weak_raw
-            decision = winner_decision
+            decision = AbstentionDecision(
+                abstained=False,
+                reason=decision.reason,
+                top_score=raw_winner.score,
+                margin=round(max(0.0, raw_winner.score - raw_second), 6),
+            )
+            final_results = [entry[2] for entry in scored_sufficient]
         else:
             final_results = evidence_results
 

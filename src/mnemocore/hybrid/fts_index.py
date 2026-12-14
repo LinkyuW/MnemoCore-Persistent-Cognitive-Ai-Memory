@@ -12,6 +12,7 @@ from __future__ import annotations
 import math
 import re
 import sqlite3
+import threading
 from collections import Counter
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -23,6 +24,9 @@ from .contracts import ExactScopeError
 from .eligibility import is_retrievable
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
+_MAX_QUERY_TERMS = 64
+_FTS5_COLLAPSED_THRESHOLD = 1e-4
+_FTS5_COLLAPSED_FLOOR = 0.25
 
 # Minimal generic English stop-words; intentionally preserves polarity/negation
 # tokens ("not", "no", "never", "always") so constraint queries stay accurate.
@@ -214,6 +218,7 @@ class ScopedFTSIndex:
             fts5_available() if use_fts5 is None else (use_fts5 and fts5_available())
         )
         self._use_fts5 = want_fts5
+        self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
         # Fallback in-memory corpus: memory_id -> token frequency Counter
         self._fallback_docs: dict[str, Counter[str]] = {}
@@ -221,8 +226,12 @@ class ScopedFTSIndex:
         self._doc_count = 0
 
         if self._use_fts5:
-            self._conn = sqlite3.connect(str(db_path))
-            self._init_schema()
+            self._conn = sqlite3.connect(str(db_path), check_same_thread=False)
+            try:
+                self._init_schema()
+            except Exception:
+                self.close()
+                raise
 
     @property
     def scope(self) -> MemoryScope:
@@ -235,18 +244,51 @@ class ScopedFTSIndex:
 
     @property
     def document_count(self) -> int:
-        return self._doc_count
+        with self._lock:
+            return self._doc_count
+
+    def _require_open_conn(self) -> sqlite3.Connection:
+        if self._conn is None:
+            raise RuntimeError("ScopedFTSIndex is closed")
+        return self._conn
 
     def _init_schema(self) -> None:
-        assert self._conn is not None
-        with self._conn:
-            self._conn.execute("""
-                CREATE TABLE IF NOT EXISTS fts_docs (
-                    memory_id TEXT PRIMARY KEY,
-                    content TEXT NOT NULL
+        conn = self._require_open_conn()
+        with conn:
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS fts_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    scope_key TEXT NOT NULL
                 )
                 """)
-            self._conn.execute("""
+            meta_row = conn.execute(
+                "SELECT scope_key FROM fts_meta WHERE id = 1"
+            ).fetchone()
+            if meta_row is None:
+                conn.execute(
+                    "INSERT INTO fts_meta (id, scope_key) VALUES (1, ?)",
+                    (self._scope.scope_key,),
+                )
+            elif str(meta_row[0]) != self._scope.scope_key:
+                raise ExactScopeError(
+                    "persistent FTS5 index belongs to a different scope"
+                )
+
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS fts_docs (
+                    memory_id TEXT PRIMARY KEY,
+                    content TEXT NOT NULL,
+                    fts_rowid INTEGER
+                )
+                """)
+            cols = {
+                str(row[1])
+                for row in conn.execute("PRAGMA table_info(fts_docs)").fetchall()
+            }
+            if "fts_rowid" not in cols:
+                conn.execute("ALTER TABLE fts_docs ADD COLUMN fts_rowid INTEGER")
+
+            conn.execute("""
                 CREATE VIRTUAL TABLE IF NOT EXISTS fts_memories
                 USING fts5(
                     memory_id UNINDEXED,
@@ -254,6 +296,8 @@ class ScopedFTSIndex:
                     tokenize='unicode61'
                 )
                 """)
+            count_row = conn.execute("SELECT COUNT(*) FROM fts_docs").fetchone()
+            self._doc_count = int(count_row[0]) if count_row is not None else 0
 
     def _check_scope(self, scope: MemoryScope) -> None:
         if not isinstance(scope, MemoryScope):
@@ -281,28 +325,33 @@ class ScopedFTSIndex:
             deduped[record.id] = record
         materialized = tuple(r for r in deduped.values() if is_retrievable(r))
 
-        if self._use_fts5:
-            assert self._conn is not None
-            with self._conn:
-                self._conn.execute("DELETE FROM fts_docs")
-                self._conn.execute("DELETE FROM fts_memories")
-                rows = [(record.id, record.content) for record in materialized]
-                self._conn.executemany(
-                    "INSERT INTO fts_docs (memory_id, content) VALUES (?, ?)", rows
-                )
-                self._conn.executemany(
-                    "INSERT INTO fts_memories (memory_id, content) VALUES (?, ?)", rows
-                )
-        else:
-            self._fallback_docs.clear()
-            self._fallback_lengths.clear()
-            for record in materialized:
-                tokens = _tokenize(record.content, self._stopwords)
-                self._fallback_docs[record.id] = Counter(tokens)
-                self._fallback_lengths[record.id] = len(tokens)
+        with self._lock:
+            if self._use_fts5:
+                conn = self._require_open_conn()
+                with conn:
+                    conn.execute("DELETE FROM fts_docs")
+                    conn.execute("DELETE FROM fts_memories")
+                    doc_rows: list[tuple[str, str, int | None]] = []
+                    for record in materialized:
+                        cur = conn.execute(
+                            "INSERT INTO fts_memories (memory_id, content) VALUES (?, ?)",
+                            (record.id, record.content),
+                        )
+                        doc_rows.append((record.id, record.content, cur.lastrowid))
+                    conn.executemany(
+                        "INSERT INTO fts_docs (memory_id, content, fts_rowid) VALUES (?, ?, ?)",
+                        doc_rows,
+                    )
+            else:
+                self._fallback_docs.clear()
+                self._fallback_lengths.clear()
+                for record in materialized:
+                    tokens = _tokenize(record.content, self._stopwords)
+                    self._fallback_docs[record.id] = Counter(tokens)
+                    self._fallback_lengths[record.id] = len(tokens)
 
-        self._doc_count = len(materialized)
-        return self._doc_count
+            self._doc_count = len(materialized)
+            return self._doc_count
 
     def upsert(self, record: MemoryRecord) -> None:
         """Insert or replace one canonical record in the index."""
@@ -310,56 +359,81 @@ class ScopedFTSIndex:
         if not is_retrievable(record):
             self.delete(record.id)
             return
-        if self._use_fts5:
-            assert self._conn is not None
-            with self._conn:
-                existed = (
-                    self._conn.execute(
-                        "SELECT 1 FROM fts_docs WHERE memory_id = ?", (record.id,)
+        with self._lock:
+            if self._use_fts5:
+                conn = self._require_open_conn()
+                existed = False
+                with conn:
+                    existing_row = conn.execute(
+                        "SELECT fts_rowid FROM fts_docs WHERE memory_id = ?",
+                        (record.id,),
                     ).fetchone()
-                    is not None
-                )
-                if existed:
-                    self._conn.execute(
-                        "DELETE FROM fts_memories WHERE memory_id = ?", (record.id,)
+                    existed = existing_row is not None
+                    if existed:
+                        old_rowid = existing_row[0]
+                        if old_rowid is not None:
+                            conn.execute(
+                                "DELETE FROM fts_memories WHERE rowid = ?",
+                                (int(old_rowid),),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM fts_memories WHERE memory_id = ?",
+                                (record.id,),
+                            )
+                    cur = conn.execute(
+                        "INSERT INTO fts_memories (memory_id, content) VALUES (?, ?)",
+                        (record.id, record.content),
                     )
-                else:
+                    conn.execute(
+                        "INSERT OR REPLACE INTO fts_docs (memory_id, content, fts_rowid) VALUES (?, ?, ?)",
+                        (record.id, record.content, cur.lastrowid),
+                    )
+                if not existed:
                     self._doc_count += 1
-                self._conn.execute(
-                    "INSERT OR REPLACE INTO fts_docs (memory_id, content) VALUES (?, ?)",
-                    (record.id, record.content),
-                )
-                self._conn.execute(
-                    "INSERT INTO fts_memories (memory_id, content) VALUES (?, ?)",
-                    (record.id, record.content),
-                )
-        else:
-            if record.id not in self._fallback_docs:
-                self._doc_count += 1
-            tokens = _tokenize(record.content, self._stopwords)
-            self._fallback_docs[record.id] = Counter(tokens)
-            self._fallback_lengths[record.id] = len(tokens)
+            else:
+                if record.id not in self._fallback_docs:
+                    self._doc_count += 1
+                tokens = _tokenize(record.content, self._stopwords)
+                self._fallback_docs[record.id] = Counter(tokens)
+                self._fallback_lengths[record.id] = len(tokens)
 
     def delete(self, memory_id: str) -> None:
         """Remove a memory ID from the projection if present."""
         if not isinstance(memory_id, str) or not memory_id:
             raise ValueError("memory_id must be a non-empty string")
-        if self._use_fts5:
-            assert self._conn is not None
-            with self._conn:
-                cur = self._conn.execute(
-                    "DELETE FROM fts_docs WHERE memory_id = ?", (memory_id,)
-                )
-                if cur.rowcount:
-                    self._conn.execute(
-                        "DELETE FROM fts_memories WHERE memory_id = ?", (memory_id,)
-                    )
+        with self._lock:
+            if self._use_fts5:
+                conn = self._require_open_conn()
+                deleted = False
+                with conn:
+                    existing_row = conn.execute(
+                        "SELECT fts_rowid FROM fts_docs WHERE memory_id = ?",
+                        (memory_id,),
+                    ).fetchone()
+                    if existing_row is not None:
+                        conn.execute(
+                            "DELETE FROM fts_docs WHERE memory_id = ?", (memory_id,)
+                        )
+                        old_rowid = existing_row[0]
+                        if old_rowid is not None:
+                            conn.execute(
+                                "DELETE FROM fts_memories WHERE rowid = ?",
+                                (int(old_rowid),),
+                            )
+                        else:
+                            conn.execute(
+                                "DELETE FROM fts_memories WHERE memory_id = ?",
+                                (memory_id,),
+                            )
+                        deleted = True
+                if deleted:
                     self._doc_count = max(0, self._doc_count - 1)
-        else:
-            if memory_id in self._fallback_docs:
-                del self._fallback_docs[memory_id]
-                del self._fallback_lengths[memory_id]
-                self._doc_count = max(0, self._doc_count - 1)
+            else:
+                if memory_id in self._fallback_docs:
+                    del self._fallback_docs[memory_id]
+                    del self._fallback_lengths[memory_id]
+                    self._doc_count = max(0, self._doc_count - 1)
 
     def search(
         self,
@@ -374,27 +448,29 @@ class ScopedFTSIndex:
             return ()
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError("limit must be a positive integer")
-        if self._doc_count == 0:
-            return ()
 
         query_tokens = _tokenize(query, self._stopwords)
         if not query_tokens:
             return ()
 
-        if self._use_fts5:
-            return self._search_fts5(query_tokens, limit)
-        return self._search_fallback(query_tokens, limit)
+        with self._lock:
+            if self._doc_count == 0:
+                return ()
+            if self._use_fts5:
+                return self._search_fts5(query_tokens, limit)
+            return self._search_fallback(query_tokens, limit)
 
     def _search_fts5(
         self, query_tokens: tuple[str, ...], limit: int
     ) -> tuple[FTSMatch, ...]:
-        assert self._conn is not None
-        # Quote every token so FTS5 operators / punctuation never break syntax.
-        unique_terms = list(dict.fromkeys(query_tokens))
+        conn = self._require_open_conn()
+        # Quote every token so FTS5 operators / punctuation never break syntax,
+        # and bound unique query terms to prevent query-explosion DoS.
+        unique_terms = list(dict.fromkeys(query_tokens))[:_MAX_QUERY_TERMS]
         fts_expr = " OR ".join(
             f'"{term.replace(chr(34), chr(34) * 2)}"' for term in unique_terms
         )
-        rows = self._conn.execute(
+        rows = conn.execute(
             """
             SELECT memory_id, bm25(fts_memories) AS rank_score
             FROM fts_memories
@@ -406,12 +482,26 @@ class ScopedFTSIndex:
         ).fetchall()
 
         matches: list[FTSMatch] = []
+        n_terms = max(1, len(unique_terms))
         for idx, (memory_id, raw_bm25) in enumerate(rows, start=1):
             # SQLite FTS5 bm25() returns negative values (more negative = better).
-            # In a 1-document corpus IDF can be ~0, so clamp at a small positive
-            # epsilon whenever FTS5 matched at least one query term.
+            # When df >= N/2 (or in a 1-document corpus), FTS5 clamps IDF to ~1e-6
+            # so raw magnitudes collapse near zero. Scale collapsed magnitudes by
+            # the estimated matched-term fraction onto a consistent positive floor
+            # so common domain terms do not vanish to ~1e-6 while weak partial
+            # overlaps on long multi-term queries are not artificially inflated.
             magnitude = max(0.0, -float(raw_bm25))
-            norm = _normalize_bm25(magnitude) if magnitude > 0.0 else 0.25
+            if magnitude < _FTS5_COLLAPSED_THRESHOLD:
+                if magnitude > 0.0:
+                    est_ratio = min(1.0, magnitude / (1e-6 * n_terms))
+                else:
+                    est_ratio = 1.0 / n_terms
+                norm = max(
+                    _normalize_bm25(magnitude),
+                    _FTS5_COLLAPSED_FLOOR * (est_ratio**3),
+                )
+            else:
+                norm = _normalize_bm25(magnitude)
             matches.append(
                 FTSMatch(
                     memory_id=str(memory_id),
@@ -435,7 +525,7 @@ class ScopedFTSIndex:
         if avg_dl <= 0.0:
             return ()
 
-        unique_terms = tuple(dict.fromkeys(query_tokens))
+        unique_terms = tuple(dict.fromkeys(query_tokens))[:_MAX_QUERY_TERMS]
         df: dict[str, int] = {
             term: sum(
                 1 for counts in self._fallback_docs.values() if counts.get(term, 0) > 0
@@ -475,9 +565,10 @@ class ScopedFTSIndex:
         return tuple(matches)
 
     def close(self) -> None:
-        if self._conn is not None:
-            self._conn.close()
-            self._conn = None
+        with self._lock:
+            if self._conn is not None:
+                self._conn.close()
+                self._conn = None
 
     def __enter__(self) -> ScopedFTSIndex:
         return self

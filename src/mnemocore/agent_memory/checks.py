@@ -55,11 +55,18 @@ def verdict_from_checks(
     - Only when every required check is ``"passed"`` does it yield
       ``CheckVerdict.ALLOW``.
     """
+    if isinstance(required, (str, bytes, Mapping)) or not isinstance(
+        required, Iterable
+    ):
+        raise ReceiptError("required must be an iterable of non-empty check ids")
+    if isinstance(checks, (str, bytes, Mapping)) or not isinstance(checks, Iterable):
+        raise ReceiptError("checks must be an iterable of check receipt mappings")
+
     required_ids: set[str] = set()
     for req_id in required:
         if not isinstance(req_id, str) or not req_id.strip():
             raise ReceiptError("required check ids must be non-empty strings")
-        required_ids.add(req_id)
+        required_ids.add(req_id.strip())
     if not required_ids:
         raise ReceiptError("at least one required check id is needed")
 
@@ -78,7 +85,7 @@ def verdict_from_checks(
             raise ReceiptError(
                 "each check requires a non-empty check_id and valid status"
             )
-        check_id: str = raw_id
+        check_id: str = raw_id.strip()
         status: str = raw_status
         if check_id in statuses:
             raise ReceiptError(f"duplicate check_id: {check_id}")

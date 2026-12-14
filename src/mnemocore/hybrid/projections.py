@@ -9,6 +9,7 @@ from enum import Enum
 from mnemocore.agent_memory import MemoryKind, MemoryRecord, MemoryScope
 
 from .contracts import ExactScopeError
+from .eligibility import is_retrievable
 
 
 class MemoryTier(str, Enum):
@@ -57,13 +58,14 @@ def _exact_scope_records(
 ) -> tuple[MemoryRecord, ...]:
     if not isinstance(scope, MemoryScope):
         raise TypeError("scope must be a MemoryScope")
-    materialized = tuple(records)
-    for record in materialized:
+    deduped: dict[str, MemoryRecord] = {}
+    for record in records:
         if not isinstance(record, MemoryRecord):
             raise TypeError("records must contain only MemoryRecord")
         if record.scope != scope:
             raise ExactScopeError("record scope does not match the projection scope")
-    return materialized
+        deduped[record.id] = record
+    return tuple(record for record in deduped.values() if is_retrievable(record))
 
 
 def rebuild_tier_projection(
@@ -90,10 +92,10 @@ def rebuild_graph_projection(
     for record in exact_records:
         related = record.metadata.get("related_memory_ids", ())
         if not isinstance(related, (tuple, list)):
-            raise ValueError("related_memory_ids must be a sequence of memory ids")
+            continue
         for target_id in related:
             if not isinstance(target_id, str) or not target_id:
-                raise ValueError("related_memory_ids must contain non-empty strings")
-            if target_id in nodes:
+                continue
+            if target_id != record.id and target_id in nodes:
                 edges.add((record.id, target_id))
     return GraphProjection(scope=scope, node_ids=node_ids, edges=tuple(sorted(edges)))

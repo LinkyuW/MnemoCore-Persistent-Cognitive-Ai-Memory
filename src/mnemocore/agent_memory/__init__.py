@@ -100,6 +100,7 @@ from .review import (
 )
 from .store import MemoryStore, MemoryWrite
 from .utility import (
+    ContextualUtilityScore,
     OutcomeSource,
     PrunePolicy,
     UtilityLedger,
@@ -124,6 +125,7 @@ __all__ = [
     "ClosedStoreError",
     "ContextItem",
     "ContextPack",
+    "ContextualUtilityScore",
     "DEFAULT_MAX_PINNED_BYTES",
     "DEFAULT_MAX_PINNED_LINES",
     "DownstreamBlastRadius",

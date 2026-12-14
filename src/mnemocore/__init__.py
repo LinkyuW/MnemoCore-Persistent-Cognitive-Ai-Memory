@@ -21,6 +21,10 @@ from .agent_memory import (
     DEFAULT_MAX_PINNED_LINES,
     GENESIS,
     MANIFEST_FORMAT,
+    AdmissionConfig,
+    AdmissionDecision,
+    AdmissionFilter,
+    AdmissionResult,
     AgentMemory,
     AgentMemoryError,
     BundleError,
@@ -32,6 +36,7 @@ from .agent_memory import (
     ClosedStoreError,
     ContextItem,
     ContextPack,
+    ContextualUtilityScore,
     DownstreamBlastRadius,
     ErasureReceipt,
     ImportReport,
@@ -72,6 +77,7 @@ from .agent_memory import (
     UtilityLedger,
     UtilityStats,
     ValidationError,
+    admit_or_skip,
     append_block,
     build_manifest,
     canonical_dumps,
@@ -97,13 +103,6 @@ from .agent_memory import (
     verify_bundle,
     verify_chain,
     verify_manifest,
-)
-from .agent_memory.admission import (
-    AdmissionConfig,
-    AdmissionDecision,
-    AdmissionFilter,
-    AdmissionResult,
-    admit_or_skip,
 )
 from .hybrid import (
     DEFAULT_KIND_HALF_LIVES_DAYS,
@@ -175,6 +174,7 @@ __all__ = [
     "ConformalThresholdResult",
     "ContextItem",
     "ContextPack",
+    "ContextualUtilityScore",
     "CounterfactualObservation",
     "DEFAULT_KIND_HALF_LIVES_DAYS",
     "DEFAULT_MAX_PINNED_BYTES",

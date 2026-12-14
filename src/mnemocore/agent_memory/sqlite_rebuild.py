@@ -3,8 +3,7 @@
 from __future__ import annotations
 
 import sqlite3
-from collections.abc import Mapping
-from contextlib import closing
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -24,7 +23,7 @@ from .sqlite_codecs import (
     _timestamp_from_storage,
     _timestamp_to_storage,
 )
-from .sqlite_writes import _canonical_json, _connect
+from .sqlite_writes import _canonical_json, _connection_scope
 from .timeline import parse_superseded_payload
 
 
@@ -522,11 +521,22 @@ def _build_rebuild_plan(
     )
 
 
+_SQL_IN_CHUNK_SIZE = 400
+
+
+def _iter_chunks(
+    items: Sequence[str], size: int = _SQL_IN_CHUNK_SIZE
+) -> Iterator[Sequence[str]]:
+    for start in range(0, len(items), size):
+        yield items[start : start + size]
+
+
 def _foreign_supersession_claims(
     connection: sqlite3.Connection,
     path: Path,
     scope: MemoryScope,
 ) -> tuple[set[str], set[str], set[str]]:
+    """Collect IDs claimed by foreign SUPERSEDED payloads, failing closed on tampering."""
     memory_ids: set[str] = set()
     relation_ids: set[str] = set()
     event_ids: set[str] = set()
@@ -566,47 +576,74 @@ def _validate_rebuild_ownership(
     projection_ids: set[str],
 ) -> None:
     owned_ids = plan.memory_ids | projection_ids
-    (
-        foreign_supersession_memory_ids,
-        foreign_supersession_relation_ids,
-        foreign_supersession_event_ids,
-    ) = _foreign_supersession_claims(connection, path, scope)
-    memory_overlap = plan.memory_ids & foreign_supersession_memory_ids
-    if memory_overlap:
-        memory_id = sorted(memory_overlap)[0]
-        raise StorageError(
-            f"Memory {memory_id!r} is claimed by a foreign supersession payload in {path}"
-        )
-    relation_overlap = plan.relation_ids & foreign_supersession_relation_ids
-    if relation_overlap:
-        relation_id = sorted(relation_overlap)[0]
-        raise StorageError(
-            f"Relation {relation_id!r} is claimed by a foreign supersession payload in {path}"
-        )
-    event_overlap = plan.event_ids & foreign_supersession_event_ids
-    if event_overlap:
-        event_id = sorted(event_overlap)[0]
-        raise StorageError(
-            f"Event {event_id!r} is claimed by a foreign supersession payload in {path}"
-        )
-    for row in connection.execute(
-        "SELECT id, memory_id FROM memory_events WHERE scope_key != ? AND memory_id IS NOT NULL",
-        (scope.scope_key,),
-    ):
-        if row["memory_id"] in owned_ids:
+    if plan.memory_ids or plan.relation_ids or plan.event_ids:
+        (
+            foreign_supersession_memory_ids,
+            foreign_supersession_relation_ids,
+            foreign_supersession_event_ids,
+        ) = _foreign_supersession_claims(connection, path, scope)
+        memory_overlap = plan.memory_ids & foreign_supersession_memory_ids
+        if memory_overlap:
+            memory_id = sorted(memory_overlap)[0]
             raise StorageError(
-                f"Memory {row['memory_id']!r} also belongs to a foreign event scope"
+                f"Memory {memory_id!r} is claimed by a foreign supersession payload in {path}"
             )
-    for row in connection.execute(
-        "SELECT id FROM memories WHERE scope_key != ?", (scope.scope_key,)
-    ):
-        if row["id"] in owned_ids:
-            raise StorageError(f"Memory {row['id']!r} is owned by another scope")
-    for row in connection.execute(
-        "SELECT id FROM memory_relations WHERE scope_key != ?", (scope.scope_key,)
-    ):
-        if row["id"] in plan.relation_ids:
-            raise StorageError(f"Relation {row['id']!r} is owned by another scope")
+        relation_overlap = plan.relation_ids & foreign_supersession_relation_ids
+        if relation_overlap:
+            relation_id = sorted(relation_overlap)[0]
+            raise StorageError(
+                f"Relation {relation_id!r} is claimed by a foreign supersession payload in {path}"
+            )
+        event_overlap = plan.event_ids & foreign_supersession_event_ids
+        if event_overlap:
+            event_id = sorted(event_overlap)[0]
+            raise StorageError(
+                f"Event {event_id!r} is claimed by a foreign supersession payload in {path}"
+            )
+
+    sorted_owned = sorted(owned_ids)
+    for chunk in _iter_chunks(sorted_owned):
+        placeholders = ", ".join("?" for _ in chunk)
+        conflict_event = connection.execute(
+            f"SELECT memory_id FROM memory_events "
+            f"WHERE scope_key != ? AND memory_id IN ({placeholders}) LIMIT 1",
+            (scope.scope_key, *chunk),
+        ).fetchone()
+        if conflict_event is not None:
+            raise StorageError(
+                f"Memory {conflict_event['memory_id']!r} also belongs to a foreign event scope"
+            )
+        conflict_mem = connection.execute(
+            f"SELECT id FROM memories "
+            f"WHERE scope_key != ? AND id IN ({placeholders}) LIMIT 1",
+            (scope.scope_key, *chunk),
+        ).fetchone()
+        if conflict_mem is not None:
+            raise StorageError(
+                f"Memory {conflict_mem['id']!r} is owned by another scope"
+            )
+
+    for chunk in _iter_chunks(sorted(plan.relation_ids)):
+        placeholders = ", ".join("?" for _ in chunk)
+        conflict_rel = connection.execute(
+            f"SELECT id FROM memory_relations "
+            f"WHERE scope_key != ? AND id IN ({placeholders}) LIMIT 1",
+            (scope.scope_key, *chunk),
+        ).fetchone()
+        if conflict_rel is not None:
+            raise StorageError(
+                f"Relation {conflict_rel['id']!r} is owned by another scope"
+            )
+
+    for chunk in _iter_chunks(sorted(plan.event_ids)):
+        placeholders = ", ".join("?" for _ in chunk)
+        conflict_ev = connection.execute(
+            f"SELECT id FROM memory_events "
+            f"WHERE scope_key != ? AND id IN ({placeholders}) LIMIT 1",
+            (scope.scope_key, *chunk),
+        ).fetchone()
+        if conflict_ev is not None:
+            raise StorageError(f"Event {conflict_ev['id']!r} is owned by another scope")
 
     invalid_lifecycle = connection.execute(
         """
@@ -691,7 +728,7 @@ def _validate_rebuild_ownership(
 def _rebuild(path: Path, scope: MemoryScope) -> int:
     """Atomically rebuild one exact scope's projections from immutable events."""
     try:
-        with closing(_connect(path)) as connection:
+        with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")

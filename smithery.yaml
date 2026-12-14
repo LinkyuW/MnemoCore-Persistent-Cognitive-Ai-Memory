@@ -40,13 +40,13 @@ startCommand:
   commandFunction: |-
     (config) => {
       const args = [
-        '--db', config.db || './memory.db',
-        '--tenant', config.tenant || 'local',
-        '--user', config.user || 'default',
-        '--agent', config.agent || 'default',
+        `--db=${config.db || './memory.db'}`,
+        `--tenant=${config.tenant || 'local'}`,
+        `--user=${config.user || 'default'}`,
+        `--agent=${config.agent || 'default'}`,
       ];
       if (config.workspace) {
-        args.push('--workspace', config.workspace);
+        args.push(`--workspace=${config.workspace}`);
       }
       if (config.allowWrite === true) {
         args.push('--allow-write');

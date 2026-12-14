@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import heapq
 import math
-from collections import defaultdict
+from collections import defaultdict, deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -96,10 +96,10 @@ class RelationEdge:
         object.__setattr__(self, "valid_to", vt)
         object.__setattr__(self, "created_at", ca)
 
-        if self.scope_key is not None and (
-            not isinstance(self.scope_key, str) or not self.scope_key.strip()
-        ):
-            raise ValueError("scope_key must be a non-empty string or None")
+        if self.scope_key is not None:
+            if not isinstance(self.scope_key, str) or not self.scope_key.strip():
+                raise ValueError("scope_key must be a non-empty string or None")
+            object.__setattr__(self, "scope_key", self.scope_key.strip())
 
     @classmethod
     def from_memory_relation(cls, relation: MemoryRelation) -> RelationEdge:
@@ -306,6 +306,20 @@ def bitemporal_ppr(
         raise ValueError("tol must be a non-negative finite number")
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise ValueError("limit must be a positive integer")
+    if isinstance(excluded_relation_types, (str, bytes)) or not isinstance(
+        excluded_relation_types, Iterable
+    ):
+        raise TypeError(
+            "excluded_relation_types must be an iterable of strings, not a single string"
+        )
+    excluded_list: list[str] = []
+    for rel in excluded_relation_types:
+        if not isinstance(rel, str):
+            raise TypeError("excluded_relation_types must contain only strings")
+        cleaned_rel = rel.strip().casefold()
+        if cleaned_rel:
+            excluded_list.append(cleaned_rel)
+    excluded_cf = frozenset(excluded_list)
 
     now = utc_now()
     eff_valid_at = (
@@ -347,11 +361,6 @@ def bitemporal_ppr(
         return []
 
     node_ids = sorted(active_nodes.keys())
-    q: dict[str, float] = {
-        nid: raw_seeds.get(nid, 0.0) / seed_total for nid in node_ids
-    }
-
-    excluded_cf = frozenset(rel.strip().casefold() for rel in excluded_relation_types)
     scope_key = scope.scope_key
     active_node_ids = set(node_ids)
 
@@ -386,10 +395,26 @@ def bitemporal_ppr(
                 edge.target_id, edge.source_id, edge.confidence, edge.relation_type
             )
 
+    # Restrict power iteration to the directed component reachable from raw_seeds
+    # (unreachable nodes always have 0 probability mass at every step).
+    reachable: set[str] = set(raw_seeds.keys())
+    bfs_queue: deque[str] = deque(sorted(raw_seeds.keys()))
+    while bfs_queue:
+        cur = bfs_queue.popleft()
+        for dst in outgoing_weights.get(cur, ()):
+            if dst not in reachable:
+                reachable.add(dst)
+                bfs_queue.append(dst)
+    reachable_ids = sorted(reachable)
+
+    q: dict[str, float] = {
+        nid: raw_seeds.get(nid, 0.0) / seed_total for nid in reachable_ids
+    }
+
     # Row-normalize transitions P and identify dangling nodes (no outgoing edges).
     transitions: dict[str, tuple[tuple[str, float], ...]] = {}
     dangling_nodes: list[str] = []
-    for nid in node_ids:
+    for nid in reachable_ids:
         nbrs = outgoing_weights.get(nid)
         if not nbrs:
             dangling_nodes.append(nid)
@@ -409,7 +434,7 @@ def bitemporal_ppr(
     for _ in range(max_iter):
         dangling_mass = sum(p[nid] for nid in dangling_nodes)
         seed_coef = teleport + d * dangling_mass
-        p_next: dict[str, float] = {nid: seed_coef * q[nid] for nid in node_ids}
+        p_next: dict[str, float] = {nid: seed_coef * q[nid] for nid in reachable_ids}
 
         for src, row in transitions.items():
             mass = d * p[src]
@@ -418,7 +443,7 @@ def bitemporal_ppr(
             for dst, prob in row:
                 p_next[dst] += mass * prob
 
-        l1_diff = sum(abs(p_next[nid] - p[nid]) for nid in node_ids)
+        l1_diff = sum(abs(p_next[nid] - p[nid]) for nid in reachable_ids)
         p = p_next
         if l1_diff < tol:
             break
@@ -426,7 +451,7 @@ def bitemporal_ppr(
     shortest_paths = _reconstruct_shortest_paths(raw_seeds.keys(), best_edge_for_path)
 
     hits: list[AssociativeHit] = []
-    for nid in node_ids:
+    for nid in reachable_ids:
         score = p[nid]
         if score <= 0.0:
             continue

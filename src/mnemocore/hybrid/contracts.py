@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Mapping
@@ -21,6 +22,11 @@ class RetrievalObservability:
 
     candidate_count: int
     scoring_version: str = SCORING_VERSION
+    abstained: bool | None = None
+    abstention_reason: str | None = None
+    intent: str | None = None
+    ppr_used: bool = False
+    fts_backend: str | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -75,8 +81,13 @@ class HybridRecallResult:
             raise TypeError("memory must be a MemoryRecord")
         for name in ("lexical_score", "hdv_score", "score"):
             value = getattr(self, name)
-            if not isinstance(value, (int, float)) or not 0.0 <= value <= 1.0:
-                raise ValueError(f"{name} must be between 0 and 1")
+            if (
+                isinstance(value, bool)
+                or not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or not 0.0 <= value <= 1.0
+            ):
+                raise ValueError(f"{name} must be a finite number between 0 and 1")
         if self.scoring_version != SCORING_VERSION:
             raise ValueError(
                 "scoring_version must identify the current scoring algorithm"

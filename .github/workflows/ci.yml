@@ -52,7 +52,7 @@ jobs:
           else
             comparison="${GITHUB_SHA}^..${GITHUB_SHA}"
           fi
-          git diff --name-only --diff-filter=ACMR "$comparison" -- src tests \
+          git diff --name-only --diff-filter=ACMR "$comparison" -- src tests benchmarks \
             | grep -E '\.py$' > changed-python-files.txt || true
           if [[ -s changed-python-files.txt ]]; then
             echo "present=true" >> "$GITHUB_OUTPUT"
@@ -62,19 +62,19 @@ jobs:
 
       - name: Run Black (changed Python files)
         if: steps.changed-python.outputs.present == 'true'
-        run: xargs black --target-version py310 --check --diff < changed-python-files.txt
+        run: xargs -d '\n' --no-run-if-empty black --target-version py310 --check --diff < changed-python-files.txt
 
       - name: Run isort (changed Python files)
         if: steps.changed-python.outputs.present == 'true'
-        run: xargs isort --profile black --check-only --diff < changed-python-files.txt
+        run: xargs -d '\n' --no-run-if-empty isort --profile black --check-only --diff < changed-python-files.txt
 
       - name: Run flake8 (changed Python files)
         if: steps.changed-python.outputs.present == 'true'
-        run: xargs flake8 --max-line-length=120 --extend-ignore=E203,W503,C901,E704 < changed-python-files.txt
+        run: xargs -d '\n' --no-run-if-empty flake8 --max-line-length=120 --extend-ignore=E203,W503,C901,E704 < changed-python-files.txt
 
       - name: Run Ruff (changed Python files)
         if: steps.changed-python.outputs.present == 'true'
-        run: xargs ruff check < changed-python-files.txt
+        run: xargs -d '\n' --no-run-if-empty ruff check < changed-python-files.txt
 
       - name: Run mypy (v3 package)
         run: mypy src/mnemocore --ignore-missing-imports --no-strict-optional

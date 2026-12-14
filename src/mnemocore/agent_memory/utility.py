@@ -18,6 +18,7 @@ import uuid
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 from typing import Any
 
@@ -29,6 +30,8 @@ from .schema import UTILITY_SCHEMA_STATEMENTS
 ONLINE_RANK_WEIGHT: float = 0.0
 POOL_K: float = 2.0
 MAX_OUTCOME_DELTA: float = 100.0
+MAX_IMPORTED_TASK_COUNT: int = 10_000
+_SQLITE_IN_CHUNK_SIZE: int = 500
 
 _UNRETIRE_OUTCOME = "unretired"
 _UNRETIRE_SOURCE = "unretire"
@@ -67,7 +70,36 @@ def _normalize_key(value: str | None) -> str:
 
 
 def _utc_iso() -> str:
-    return utc_now().isoformat()
+    return (
+        utc_now()
+        .astimezone(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
+
+
+def _parse_utc_iso(value: Any, name: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValidationError(f"{name} must be a non-empty UTC ISO-8601 string")
+    raw = value.strip()
+    try:
+        parsed = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+    except (ValueError, OverflowError) as error:
+        raise ValidationError(
+            f"{name} must be a valid timezone-aware ISO-8601 string"
+        ) from error
+    if parsed.tzinfo is None or parsed.utcoffset() is None:
+        raise ValidationError(f"{name} must be a timezone-aware ISO-8601 string")
+    try:
+        return (
+            parsed.astimezone(timezone.utc)
+            .isoformat(timespec="microseconds")
+            .replace("+00:00", "Z")
+        )
+    except (ValueError, OverflowError) as error:
+        raise ValidationError(
+            f"{name} must be a valid timezone-aware ISO-8601 string"
+        ) from error
 
 
 def _decode_signed_delta(outcome: str, weight: float, verdict_json: str) -> float:
@@ -430,9 +462,18 @@ class UtilityLedger:
             "helped" if delta_val > 0.0 else "harmed" if delta_val < 0.0 else "neutral"
         )
         weight = abs(delta_val) if delta_val != 0.0 else 1.0
+        if verdict is not None and not isinstance(verdict, Mapping):
+            raise ValidationError("verdict must be a mapping or None")
         payload: dict[str, Any] = dict(verdict) if verdict is not None else {}
         payload["delta"] = delta_val
-        verdict_json = json.dumps(payload, sort_keys=True, separators=(",", ":"))
+        try:
+            verdict_json = json.dumps(
+                payload, sort_keys=True, separators=(",", ":"), allow_nan=False
+            )
+        except (TypeError, ValueError) as error:
+            raise ValidationError(
+                f"verdict must be JSON-serializable with finite values: {error}"
+            ) from error
         now = _utc_iso()
         active_policy = PrunePolicy() if policy is None else policy
 
@@ -502,6 +543,7 @@ class UtilityLedger:
             harmed_inc = 1 if delta_val < 0.0 else 0
             neutral_inc = 1 if delta_val == 0.0 else 0
 
+            clear_dormant = 1 if delta_val > 0.0 else 0
             _, _, global_new_harmful, _ = self._task_observation_summary(
                 scope_key, mid, model_id=None
             )
@@ -519,6 +561,7 @@ class UtilityLedger:
                 "harmed_count = harmed_count + excluded.harmed_count, "
                 "distinct_harmful_tasks = excluded.distinct_harmful_tasks, "
                 "last_outcome_at = excluded.last_outcome_at, "
+                "dormant = CASE WHEN ? = 1 THEN 0 ELSE dormant END, "
                 "updated_at = excluded.updated_at "
                 "WHERE memory_utility.scope_key = excluded.scope_key",
                 (
@@ -532,6 +575,7 @@ class UtilityLedger:
                     global_new_harmful,
                     now,
                     now,
+                    clear_dormant,
                 ),
             )
 
@@ -589,6 +633,10 @@ class UtilityLedger:
         tid = _validate_non_blank(task_id, "task_id")
         if not isinstance(verdict, CheckVerdict):
             raise ValidationError("verdict must be a CheckVerdict")
+        if isinstance(memory_ids, (str, bytes, Mapping)) or not isinstance(
+            memory_ids, Sequence
+        ):
+            raise ValidationError("memory_ids must be a sequence of memory IDs")
         sit = _normalize_key(situation_key)
         mod = _normalize_key(model_id)
         agt = _normalize_key(agent_id)
@@ -608,6 +656,32 @@ class UtilityLedger:
             if verdict is CheckVerdict.REVIEW or not unique_ids:
                 return 0
 
+            has_memories = (
+                self._conn.execute(
+                    "SELECT 1 FROM sqlite_master "
+                    "WHERE type = 'table' AND name = 'memories'"
+                ).fetchone()
+                is not None
+            )
+            for mid in unique_ids:
+                if has_memories:
+                    mem_row = self._conn.execute(
+                        "SELECT scope_key FROM memories WHERE id = ?",
+                        (mid,),
+                    ).fetchone()
+                    if mem_row is None or str(mem_row[0]) != scope_key:
+                        raise MemoryNotFoundError(
+                            f"memory {mid!r} does not exist in scope {scope_key!r}"
+                        )
+                owner_row = self._conn.execute(
+                    "SELECT scope_key FROM memory_utility WHERE memory_id = ?",
+                    (mid,),
+                ).fetchone()
+                if owner_row is not None and str(owner_row[0]) != scope_key:
+                    raise ValidationError(
+                        f"memory {mid!r} belongs to a different scope"
+                    )
+
             weight = 1.0 / len(unique_ids)
             signed_delta = weight if verdict is CheckVerdict.ALLOW else -weight
             outcome = "helped" if verdict is CheckVerdict.ALLOW else "harmed"
@@ -616,8 +690,18 @@ class UtilityLedger:
                 {"delta": signed_delta, "verdict": verdict.value},
                 sort_keys=True,
                 separators=(",", ":"),
+                allow_nan=False,
             )
+            inserted = 0
             for mid in unique_ids:
+                idem = f"online:{tid}:{mid}"
+                exists = self._conn.execute(
+                    "SELECT 1 FROM memory_outcome_observations "
+                    "WHERE scope_key = ? AND idempotency_key = ? LIMIT 1",
+                    (scope_key, idem),
+                ).fetchone()
+                if exists is not None:
+                    continue
                 self._conn.execute(
                     "INSERT INTO memory_outcome_observations("
                     "id, scope_key, memory_id, task_id, outcome, source, "
@@ -636,11 +720,12 @@ class UtilityLedger:
                         agt,
                         weight,
                         verdict_json,
-                        f"online:{tid}:{mid}",
+                        idem,
                         now,
                     ),
                 )
-        return len(unique_ids)
+                inserted += 1
+        return inserted
 
     def stats(self, scope: MemoryScope, memory_id: str) -> UtilityStats:
         """Return global utility statistics for ``memory_id`` within ``scope``."""
@@ -863,13 +948,17 @@ class UtilityLedger:
         )
         if not unique_ids:
             return set()
-        marks = ",".join("?" for _ in unique_ids)
-        rows = self._conn.execute(
-            f"SELECT memory_id FROM memory_utility "
-            f"WHERE scope_key = ? AND retired = 1 AND memory_id IN ({marks})",
-            (scope_key, *unique_ids),
-        ).fetchall()
-        return {str(r[0]) for r in rows}
+        result: set[str] = set()
+        for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _SQLITE_IN_CHUNK_SIZE]
+            marks = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT memory_id FROM memory_utility "
+                f"WHERE scope_key = ? AND retired = 1 AND memory_id IN ({marks})",
+                (scope_key, *chunk),
+            ).fetchall()
+            result.update(str(r[0]) for r in rows)
+        return result
 
     def dormant_ids(
         self,
@@ -891,13 +980,17 @@ class UtilityLedger:
         )
         if not unique_ids:
             return set()
-        marks = ",".join("?" for _ in unique_ids)
-        rows = self._conn.execute(
-            f"SELECT memory_id FROM memory_utility "
-            f"WHERE scope_key = ? AND dormant = 1 AND memory_id IN ({marks})",
-            (scope_key, *unique_ids),
-        ).fetchall()
-        return {str(r[0]) for r in rows}
+        result: set[str] = set()
+        for start in range(0, len(unique_ids), _SQLITE_IN_CHUNK_SIZE):
+            chunk = unique_ids[start : start + _SQLITE_IN_CHUNK_SIZE]
+            marks = ",".join("?" for _ in chunk)
+            rows = self._conn.execute(
+                f"SELECT memory_id FROM memory_utility "
+                f"WHERE scope_key = ? AND dormant = 1 AND memory_id IN ({marks})",
+                (scope_key, *chunk),
+            ).fetchall()
+            result.update(str(r[0]) for r in rows)
+        return result
 
     def scores_for_scope(
         self,
@@ -1032,6 +1125,13 @@ class UtilityLedger:
                             (now, scope_key, mid),
                         )
                         dormant_out.append(mid)
+                elif st.dormant:
+                    self._conn.execute(
+                        "UPDATE memory_utility "
+                        "SET dormant = 0, updated_at = ? "
+                        "WHERE scope_key = ? AND memory_id = ?",
+                        (now, scope_key, mid),
+                    )
 
         return {"retire": retired_out, "dormant": dormant_out}
 
@@ -1041,6 +1141,7 @@ class UtilityLedger:
         memory_id: str,
         *,
         model_id: str = "",
+        policy: PrunePolicy | None = None,
     ) -> None:
         """Reversibly restore a retired (or model-hidden) memory with its history intact.
 
@@ -1053,6 +1154,8 @@ class UtilityLedger:
         scope_key = self._scope_key(scope)
         mid = _validate_non_blank(memory_id, "memory_id")
         mod = _normalize_key(model_id)
+        if policy is not None and not isinstance(policy, PrunePolicy):
+            raise ValidationError("policy must be a PrunePolicy or None")
         now = _utc_iso()
 
         with self._write_tx():
@@ -1099,7 +1202,7 @@ class UtilityLedger:
                 )
                 self._conn.execute(
                     "UPDATE memory_utility "
-                    "SET retired = 0, retired_reason = NULL, "
+                    "SET retired = 0, retired_reason = NULL, dormant = 0, "
                     "distinct_harmful_tasks = 0, unretired_at = ?, updated_at = ? "
                     "WHERE scope_key = ? AND memory_id = ?",
                     (now, now, scope_key, mid),
@@ -1120,7 +1223,7 @@ class UtilityLedger:
                 ).fetchone()
                 is_currently_hidden = (
                     bool(ctx_row[0]) if ctx_row is not None else False
-                ) or (mid in self.hidden_for(scope, mod, [mid]))
+                ) or (mid in self.hidden_for(scope, mod, [mid], policy=policy))
                 if ctx_row is None and not is_currently_hidden:
                     raise MemoryNotFoundError(
                         f"memory {mid!r} has no model utility record for {mod!r} in scope"
@@ -1283,18 +1386,23 @@ class UtilityLedger:
                     raise ValidationError(
                         f"{count_name} must be a non-negative integer"
                     )
+                if count_val > MAX_IMPORTED_TASK_COUNT:
+                    raise ValidationError(
+                        f"{count_name} must not exceed {MAX_IMPORTED_TASK_COUNT}"
+                    )
             if baseline > harmful:
                 raise ValidationError(
                     "baseline_harmful_tasks cannot exceed harmful_tasks"
                 )
             if not isinstance(hidden, bool):
                 raise ValidationError("hidden must be a boolean")
-            if unretired_at is not None and (
-                not isinstance(unretired_at, str) or not unretired_at.strip()
-            ):
-                raise ValidationError("unretired_at must be a non-empty string or None")
+            normalized_unretired_at: str | None = (
+                _parse_utc_iso(unretired_at, "unretired_at")
+                if unretired_at is not None
+                else None
+            )
             validated.append(
-                (mid, mod, helpful, harmful, baseline, hidden, unretired_at)
+                (mid, mod, helpful, harmful, baseline, hidden, normalized_unretired_at)
             )
 
         now = _utc_iso()
@@ -1461,6 +1569,7 @@ class UtilityLedger:
 
 
 __all__ = [
+    "MAX_IMPORTED_TASK_COUNT",
     "MAX_OUTCOME_DELTA",
     "ONLINE_RANK_WEIGHT",
     "POOL_K",

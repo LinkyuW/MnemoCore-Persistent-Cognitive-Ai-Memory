@@ -11,7 +11,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .hashchain import REQUIRED_AUDIT_TRIGGERS, generate_salt, salted_commitment
+from .hashchain import (
+    REQUIRED_AUDIT_TRIGGER_SQL,
+    generate_salt,
+    salted_commitment,
+)
 from .models import (
     MAX_IDENTIFIER_LENGTH,
     MemoryKind,
@@ -455,26 +459,38 @@ _GUARD_TRIGGER_SQL_V3 = {
     """,
 }
 
-# audit_journal immutability trigger names come from hashchain so the schema
-# and verify_chain() can never drift apart: a dropped trigger must fail
-# chain verification, so both sides must agree on the exact names.
+# audit_journal immutability trigger names and SQL come from hashchain so the
+# schema and verify_chain() can never drift apart: a dropped or rewritten
+# trigger must fail chain verification, so both sides share one source of truth.
 _IMMUTABLE_TRIGGER_SQL_V3 = {
     **_IMMUTABLE_TRIGGER_SQL,
-    REQUIRED_AUDIT_TRIGGERS[0]: """
-        CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_update
-        BEFORE UPDATE ON audit_journal
-        BEGIN
-            SELECT RAISE(ABORT, 'audit_journal is immutable');
-        END
-    """,
-    REQUIRED_AUDIT_TRIGGERS[1]: """
-        CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_delete
-        BEFORE DELETE ON audit_journal
-        BEGIN
-            SELECT RAISE(ABORT, 'audit_journal is immutable');
-        END
-    """,
+    **REQUIRED_AUDIT_TRIGGER_SQL,
 }
+
+_PERFORMANCE_INDEX_STATEMENTS_V3: tuple[str, ...] = (
+    """CREATE INDEX IF NOT EXISTS ix_memory_events_scope_memory_type
+    ON memory_events(scope_key, memory_id, event_type);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_events_scope_type_occurred
+    ON memory_events(scope_key, event_type, occurred_at);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_evidence_memory_scope
+    ON memory_evidence(memory_id, scope_key);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_evidence_source
+    ON memory_evidence(source_memory_id);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_history_memory_created
+    ON memory_history(memory_id, created_at, id);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_history_event
+    ON memory_history(event_id);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_relations_scope_event
+    ON memory_relations(scope_key, event_id);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_relations_scope_source
+    ON memory_relations(scope_key, source_id);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_relations_scope_target
+    ON memory_relations(scope_key, target_id);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_relations_scope_type
+    ON memory_relations(scope_key, relation_type);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_blocks_scope_updated
+    ON memory_blocks(scope_key, updated_at);""",
+)
 
 _AUXILIARY_SCHEMA_V2 = (
     _AUXILIARY_SCHEMA_V1
@@ -501,6 +517,7 @@ _AUXILIARY_SCHEMA_V3_EXTENSION = "\n".join(
             ON audit_journal(entry_id);
         """,
         *_UTILITY_INDEX_STATEMENTS,
+        *_PERFORMANCE_INDEX_STATEMENTS_V3,
         *[
             definition + ";"
             for name, definition in _GUARD_TRIGGER_SQL_V3.items()
@@ -900,7 +917,20 @@ def _validate_tables(
 
 
 _OPTIONAL_TABLES_V3 = {"memory_block_owners"}
-_OPTIONAL_INDEXES_V3 = {"sqlite_autoindex_memory_block_owners_1"}
+_OPTIONAL_INDEXES_V3 = {
+    "sqlite_autoindex_memory_block_owners_1",
+    "ix_memory_events_scope_memory_type",
+    "ix_memory_events_scope_type_occurred",
+    "ix_memory_evidence_memory_scope",
+    "ix_memory_evidence_source",
+    "ix_memory_history_memory_created",
+    "ix_memory_history_event",
+    "ix_memory_relations_scope_event",
+    "ix_memory_relations_scope_source",
+    "ix_memory_relations_scope_target",
+    "ix_memory_relations_scope_type",
+    "ix_memory_blocks_scope_updated",
+}
 _OPTIONAL_TABLE_INFO_V3 = {
     "memory_block_owners": (
         ("scope_key", "TEXT", 1, None, 1),
@@ -1489,6 +1519,9 @@ def initialize_or_migrate(connection: sqlite3.Connection, path: Path) -> None:
                 f"unsupported schema version {version}; expected {SCHEMA_VERSION}"
             )
         _validate_schema(connection, SCHEMA_VERSION)
+        if version == SCHEMA_VERSION:
+            for statement in _PERFORMANCE_INDEX_STATEMENTS_V3:
+                connection.execute(statement)
         connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
         connection.commit()
     except sqlite3.Error as error:

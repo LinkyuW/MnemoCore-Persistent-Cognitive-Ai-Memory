@@ -194,7 +194,11 @@ def _row_to_relation(
             source_id=row["source_id"],
             target_id=row["target_id"],
             relation_type=row["relation_type"],
-            valid_from=_timestamp_from_storage(row["valid_from"], "valid_from"),
+            valid_from=(
+                _timestamp_from_storage(row["valid_from"], "valid_from")
+                if row["valid_from"] is not None
+                else None
+            ),
             valid_to=(
                 _timestamp_from_storage(row["valid_to"], "valid_to")
                 if row["valid_to"] is not None

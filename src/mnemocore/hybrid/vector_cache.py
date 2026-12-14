@@ -9,6 +9,7 @@ cache miss while preventing cross-scope leakage.
 from __future__ import annotations
 
 import hashlib
+import threading
 from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -16,6 +17,7 @@ from dataclasses import dataclass
 from mnemocore.agent_memory import MemoryRecord, MemoryScope
 
 from .contracts import ExactScopeError
+from .eligibility import is_retrievable
 
 HDV_ENCODER_VERSION = "binary-hdv-sha256-256b-v1"
 
@@ -79,6 +81,7 @@ class ScopedHDVCache:
         self._scope = scope
         self._max_entries = max_entries
         self._encoder_version = encoder_version
+        self._lock = threading.RLock()
         self._entries: OrderedDict[str, tuple[CacheKey, int]] = OrderedDict()
         self._hits = 0
         self._misses = 0
@@ -97,7 +100,8 @@ class ScopedHDVCache:
         return self._encoder_version
 
     def __len__(self) -> int:
-        return len(self._entries)
+        with self._lock:
+            return len(self._entries)
 
     def _check_record(self, record: MemoryRecord) -> None:
         if not isinstance(record, MemoryRecord):
@@ -125,11 +129,12 @@ class ScopedHDVCache:
     ) -> int:
         """Return the cached HDV vector for *record*, encoding only on a miss."""
         key = self.make_key(record)
-        existing = self._entries.get(record.id)
-        if existing is not None and existing[0] == key:
-            self._entries.move_to_end(record.id)
-            self._hits += 1
-            return existing[1]
+        with self._lock:
+            existing = self._entries.get(record.id)
+            if existing is not None and existing[0] == key:
+                self._entries.move_to_end(record.id)
+                self._hits += 1
+                return existing[1]
 
         if encode is None:
             from .retrieval import BinaryHDV
@@ -139,53 +144,65 @@ class ScopedHDVCache:
             encoder = encode
 
         vector = encoder(record.content)
-        self._misses += 1
-        self._entries[record.id] = (key, vector)
-        self._entries.move_to_end(record.id)
 
-        while len(self._entries) > self._max_entries:
-            self._entries.popitem(last=False)
-            self._evictions += 1
+        with self._lock:
+            existing = self._entries.get(record.id)
+            if existing is not None and existing[0] == key:
+                self._entries.move_to_end(record.id)
+                self._hits += 1
+                return existing[1]
+            self._misses += 1
+            self._entries[record.id] = (key, vector)
+            self._entries.move_to_end(record.id)
 
-        return vector
+            while len(self._entries) > self._max_entries:
+                self._entries.popitem(last=False)
+                self._evictions += 1
+
+            return vector
 
     def invalidate(self, memory_id: str) -> bool:
         """Remove *memory_id* from the cache if present."""
         if not isinstance(memory_id, str) or not memory_id:
             raise ValueError("memory_id must be a non-empty string")
-        removed = self._entries.pop(memory_id, None)
-        return removed is not None
+        with self._lock:
+            removed = self._entries.pop(memory_id, None)
+            return removed is not None
 
     def sync_with(self, active_records: Iterable[MemoryRecord]) -> int:
-        """Evict cached IDs not present in *active_records* (e.g. after forget/erasure).
+        """Evict cached IDs not retrievable in *active_records* (e.g. after forget/quarantine).
 
         Does not eagerly encode missing records; only prunes stale IDs so
-        forgotten or erased records never linger in memory.
+        forgotten, quarantined, or erased records never linger in memory.
         """
         active_ids: set[str] = set()
         for record in active_records:
             self._check_record(record)
-            active_ids.add(record.id)
+            if is_retrievable(record):
+                active_ids.add(record.id)
 
-        stale_ids = [mid for mid in self._entries if mid not in active_ids]
-        for mid in stale_ids:
-            del self._entries[mid]
-        return len(stale_ids)
+        with self._lock:
+            stale_ids = [mid for mid in self._entries if mid not in active_ids]
+            for mid in stale_ids:
+                del self._entries[mid]
+            return len(stale_ids)
 
     def clear(self, *, reset_stats: bool = False) -> None:
         """Clear all cached vectors (and optionally reset counters)."""
-        self._entries.clear()
-        if reset_stats:
-            self._hits = 0
-            self._misses = 0
-            self._evictions = 0
+        with self._lock:
+            self._entries.clear()
+            if reset_stats:
+                self._hits = 0
+                self._misses = 0
+                self._evictions = 0
 
     def stats(self) -> HDVCacheStats:
         """Return a content-free snapshot of cache counters."""
-        return HDVCacheStats(
-            hits=self._hits,
-            misses=self._misses,
-            evictions=self._evictions,
-            size=len(self._entries),
-            max_entries=self._max_entries,
-        )
+        with self._lock:
+            return HDVCacheStats(
+                hits=self._hits,
+                misses=self._misses,
+                evictions=self._evictions,
+                size=len(self._entries),
+                max_entries=self._max_entries,
+            )

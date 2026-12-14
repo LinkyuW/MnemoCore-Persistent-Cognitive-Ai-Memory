@@ -16,13 +16,22 @@ import sys
 import tempfile
 import threading
 import time
+import tracemalloc
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from statistics import mean, median
 from typing import Any
 
-import psutil
+try:
+    import psutil
+except ImportError:  # pragma: no cover - optional dev dependency
+    psutil = None  # type: ignore[assignment]
+
+try:
+    import resource
+except ImportError:  # pragma: no cover - Windows stdlib has no resource module
+    resource = None  # type: ignore[assignment]
 
 REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 _SRC_ROOT = REPOSITORY_ROOT / "src"
@@ -174,13 +183,12 @@ def _manifest(config: BenchmarkConfig, corpus: list[str]) -> dict[str, Any]:
     )
     dependency_files = [
         REPOSITORY_ROOT / "pyproject.toml",
-        REPOSITORY_ROOT / "requirements.txt",
-        REPOSITORY_ROOT / "requirements-dev.txt",
     ]
     return {
         "engine": "AgentMemory",
         "storage": "SQLite",
         "telemetry": "disabled",
+        "rss_source": _rss_source_name(),
         "git_sha": _git_value("rev-parse", "HEAD"),
         "git_dirty": bool(_git_value("status", "--porcelain")),
         "python": platform.python_version(),
@@ -206,26 +214,71 @@ def _manifest(config: BenchmarkConfig, corpus: list[str]) -> dict[str, Any]:
     }
 
 
+def _rss_source_name() -> str:
+    if psutil is not None:
+        return "psutil"
+    if resource is not None:
+        return "resource.ru_maxrss"
+    return "tracemalloc"
+
+
+def _read_resource_rss_bytes() -> int:
+    assert resource is not None
+    raw = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+    # macOS reports ru_maxrss in bytes; Linux/BSD report KiB.
+    return raw if sys.platform == "darwin" else raw * 1024
+
+
 class _RSSSampler:
+    """Sample process RSS via psutil when installed, else pure-stdlib fallback."""
+
     def __init__(self) -> None:
-        self.process = psutil.Process()
-        self.baseline = self.process.memory_info().rss
+        self._mode = _rss_source_name()
+        self._process = psutil.Process() if self._mode == "psutil" else None
+        self._started_tracemalloc = False
+        if self._mode == "psutil":
+            assert self._process is not None
+            self.baseline = int(self._process.memory_info().rss)
+        elif self._mode == "resource.ru_maxrss":
+            self.baseline = _read_resource_rss_bytes()
+        else:
+            if not tracemalloc.is_tracing():
+                tracemalloc.start()
+                self._started_tracemalloc = True
+            current, _ = tracemalloc.get_traced_memory()
+            self.baseline = int(current)
         self.peak = self.baseline
         self._stop = threading.Event()
-        self._thread = threading.Thread(target=self._sample, daemon=True)
+        self._thread: threading.Thread | None = (
+            threading.Thread(target=self._sample, daemon=True)
+            if self._mode == "psutil"
+            else None
+        )
 
     def _sample(self) -> None:
+        assert self._process is not None
         while not self._stop.wait(0.002):
-            self.peak = max(self.peak, self.process.memory_info().rss)
+            self.peak = max(self.peak, int(self._process.memory_info().rss))
 
     def __enter__(self) -> _RSSSampler:
-        self._thread.start()
+        if self._thread is not None:
+            self._thread.start()
         return self
 
     def __exit__(self, *_: Any) -> None:
-        self.peak = max(self.peak, self.process.memory_info().rss)
-        self._stop.set()
-        self._thread.join()
+        if self._mode == "psutil":
+            assert self._process is not None
+            self.peak = max(self.peak, int(self._process.memory_info().rss))
+            self._stop.set()
+            if self._thread is not None:
+                self._thread.join()
+        elif self._mode == "resource.ru_maxrss":
+            self.peak = max(self.peak, _read_resource_rss_bytes())
+        else:
+            _, traced_peak = tracemalloc.get_traced_memory()
+            self.peak = max(self.peak, int(traced_peak))
+            if self._started_tracemalloc:
+                tracemalloc.stop()
 
 
 async def _timed(operation: Any) -> tuple[float, Any]:

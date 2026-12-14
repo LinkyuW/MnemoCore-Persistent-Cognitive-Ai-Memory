@@ -33,6 +33,8 @@ Pure Python standard library; lazily invokes MnemoCore's own submodular
 from __future__ import annotations
 
 import hashlib
+import math
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -48,6 +50,7 @@ from .models import (
     MemoryRecord,
     MemoryStatus,
 )
+from .provenance import Provenance, extract_provenance
 from .untrusted import escape_untrusted_line as _escape_untrusted_line
 
 if TYPE_CHECKING:
@@ -104,44 +107,64 @@ def _format_utc(value: datetime) -> str:
     )
 
 
+def _escape_header_field(value: str) -> str:
+    """Escape untrusted metadata header values so structural delimiters cannot be forged.
+
+    Normalizes NFKC first so fullwidth variants (``｜``, ``［``, ``］``, ``；``)
+    cannot bypass escaping, then escapes ``|``, ``[``, ``]``, ``;`` BEFORE
+    placeholder substitution so placeholders like ``[ESCAPED_CONTENT_DELIMITER]``
+    stay intact while attacker-supplied characters cannot forge header fields
+    or split caveats.
+    """
+    normalized = unicodedata.normalize("NFKC", value)
+    escaped = (
+        normalized.replace("|", "\\|")
+        .replace("[", "\\[")
+        .replace("]", "\\]")
+        .replace(";", "\\;")
+    )
+    return _escape_untrusted_line(escaped)
+
+
+def _extract_provenance_view_from_metadata(
+    metadata: Mapping[str, Any] | None,
+) -> tuple[str, str | None, tuple[str, ...]]:
+    """Return ``(trust_label, origin, caveats)`` from a raw metadata mapping.
+
+    Fails closed via :meth:`Provenance.from_mapping`: forged or unknown
+    ``source_trust`` strings clamp to ``SourceTrust.EXTERNAL_UNTRUSTED``.
+    """
+    if not isinstance(metadata, Mapping) or "provenance" not in metadata:
+        return (_UNTRUSTED_DEFAULT_TRUST, None, ())
+    raw = metadata.get("provenance")
+    if raw is None:
+        return (_UNTRUSTED_DEFAULT_TRUST, None, ())
+    if isinstance(raw, Provenance):
+        prov = raw
+    elif isinstance(raw, Mapping):
+        prov = Provenance.from_mapping(raw)
+    else:
+        prov = Provenance.from_mapping({})
+    return (prov.source_trust.value, prov.origin, prov.caveats)
+
+
 def _extract_provenance_view(
     record: MemoryRecord,
 ) -> tuple[str, str | None, tuple[str, ...]]:
     """Return ``(trust_label, origin, caveats)`` from record provenance metadata.
 
-    Fails closed: a missing or malformed provenance envelope yields the default
-    untrusted trust label, no origin, and no caveats.  Raw values are returned
-    unescaped; callers escape via :func:`escape_untrusted_line` at render time.
+    Delegates to :func:`provenance.extract_provenance` so forged or malformed
+    ``source_trust`` values fail closed to ``external_untrusted``.
     """
-    provenance = record.metadata.get("provenance")
-    if not isinstance(provenance, Mapping):
+    prov = extract_provenance(record)
+    if prov is None:
         return (_UNTRUSTED_DEFAULT_TRUST, None, ())
-    raw_trust = provenance.get("source_trust")
-    trust = (
-        raw_trust.strip()
-        if isinstance(raw_trust, str) and raw_trust.strip()
-        else _UNTRUSTED_DEFAULT_TRUST
-    )
-    raw_origin = provenance.get("origin")
-    origin = (
-        raw_origin.strip()
-        if isinstance(raw_origin, str) and raw_origin.strip()
-        else None
-    )
-    caveats: list[str] = []
-    raw_caveats = provenance.get("caveats", ())
-    if isinstance(raw_caveats, Sequence) and not isinstance(raw_caveats, (str, bytes)):
-        seen: set[str] = set()
-        for item in raw_caveats:
-            if isinstance(item, str) and item.strip() and item.strip() not in seen:
-                seen.add(item.strip())
-                caveats.append(item.strip())
-    return (trust, origin, tuple(caveats))
+    return (prov.source_trust.value, prov.origin, prov.caveats)
 
 
 def _extract_trust_label(record: MemoryRecord) -> str:
     trust, _origin, _caveats = _extract_provenance_view(record)
-    return _escape_untrusted_line(trust)
+    return _escape_header_field(trust)
 
 
 def quarantine_restore_caveat(entry: MemoryHistoryEntry) -> str:
@@ -228,7 +251,7 @@ def _render_caveat_field(
     """Render budgeted, escaped caveats; never silently drop the remainder."""
     rendered: list[str] = []
     for caveat in list(caveats)[:max_caveats]:
-        safe = _escape_untrusted_line(caveat)
+        safe = _escape_header_field(caveat)
         if len(safe) > max_caveat_chars:
             safe = safe[:max_caveat_chars] + "...(cut)"
         rendered.append(safe)
@@ -247,11 +270,11 @@ def _format_observation_line(
     extra_caveats: Sequence[str] = (),
 ) -> str:
     safe_content = _escape_untrusted_line(record.content)
-    safe_id = _escape_untrusted_line(record.id)
+    safe_id = _escape_header_field(record.id)
     kind_raw = (
         record.kind.value if isinstance(record.kind, MemoryKind) else str(record.kind)
     )
-    safe_kind = _escape_untrusted_line(kind_raw)
+    safe_kind = _escape_header_field(kind_raw)
     trust_raw, origin, caveats = _extract_provenance_view(record)
     fields: list[str] = []
     if include_triple_timestamps:
@@ -262,9 +285,9 @@ def _format_observation_line(
         )
         fields.append(f"{created_ts} | obs={observed_ts} | valid_from={valid_from_ts}")
     fields.append(f"kind={safe_kind}")
-    fields.append(f"trust={_escape_untrusted_line(trust_raw)}")
+    fields.append(f"trust={_escape_header_field(trust_raw)}")
     if origin is not None:
-        fields.append(f"origin={_escape_untrusted_line(origin)}")
+        fields.append(f"origin={_escape_header_field(origin)}")
     all_caveats = [*caveats, *extra_caveats]
     if all_caveats:
         fields.append(
@@ -374,12 +397,38 @@ class CacheStableContextResult:
         }
 
 
+def _is_active_metadata_status(metadata: Mapping[str, Any] | None) -> bool:
+    """Return False when *metadata* explicitly declares a non-active status."""
+    if not isinstance(metadata, Mapping) or "status" not in metadata:
+        return True
+    raw_status = metadata.get("status")
+    if raw_status is None:
+        return True
+    if isinstance(raw_status, MemoryStatus):
+        return raw_status is MemoryStatus.ACTIVE
+    if isinstance(raw_status, str):
+        return raw_status.strip().lower() == MemoryStatus.ACTIVE.value
+    return False
+
+
+def _validate_hit_score(score: Any) -> float:
+    if isinstance(score, bool) or not isinstance(score, (int, float)):
+        raise ValidationError("dynamic_hits score must be a finite number")
+    val = float(score)
+    if not math.isfinite(val):
+        raise ValidationError("dynamic_hits score must be a finite number")
+    return val
+
+
 def _pack_dynamic_tail(
     dynamic_hits: Sequence[HybridRecallResult | PackableItem | MemoryRecord],
     *,
     tail_token_budget: int,
     exclude_ids: frozenset[str],
     term_weights: Mapping[str, float] | None,
+    history_by_id: Mapping[str, Sequence[MemoryHistoryEntry]] | None = None,
+    max_caveats: int = 8,
+    max_caveat_chars: int = 200,
 ) -> tuple[list[str], tuple[str, ...], int, bool]:
     """Pack the dynamic tail; returns (lines, ids, supplied, truncated)."""
     if not dynamic_hits:
@@ -389,27 +438,37 @@ def _pack_dynamic_tail(
     from mnemocore.hybrid.contracts import HybridRecallResult
 
     packable: list[HybridRecallResult | PackableItem] = []
+    metadata_by_id: dict[str, Mapping[str, Any]] = {}
     for entry in dynamic_hits:
         if isinstance(entry, HybridRecallResult):
             if entry.memory.status is not MemoryStatus.ACTIVE:
                 continue
             if entry.memory.id in exclude_ids:
                 continue
+            _validate_hit_score(entry.score)
+            metadata_by_id.setdefault(entry.memory.id, entry.memory.metadata)
             packable.append(entry)
         elif isinstance(entry, PackableItem):
             if entry.item_id in exclude_ids:
                 continue
+            if not _is_active_metadata_status(entry.metadata):
+                continue
+            _validate_hit_score(entry.score)
+            if isinstance(entry.metadata, Mapping):
+                metadata_by_id.setdefault(entry.item_id, entry.metadata)
             packable.append(entry)
         elif isinstance(entry, MemoryRecord):
             if entry.status is not MemoryStatus.ACTIVE:
                 continue
             if entry.id in exclude_ids:
                 continue
+            score = _validate_hit_score(entry.confidence)
+            metadata_by_id.setdefault(entry.id, entry.metadata)
             packable.append(
                 PackableItem(
                     item_id=entry.id,
                     content=entry.content,
-                    score=float(entry.confidence),
+                    score=score,
                     metadata=entry.metadata,
                 )
             )
@@ -430,8 +489,35 @@ def _pack_dynamic_tail(
     tail_ids: list[str] = []
     for item in packed.items:
         safe_content = _escape_untrusted_line(item.content)
-        safe_item_id = _escape_untrusted_line(item.item_id)
-        lines.append(f"- [id={safe_item_id} | score={item.score:.4f}] {safe_content}")
+        safe_item_id = _escape_header_field(item.item_id)
+        item_meta = (
+            item.metadata
+            if isinstance(item.metadata, Mapping) and item.metadata
+            else metadata_by_id.get(item.item_id)
+        )
+        trust_raw, origin, caveats = _extract_provenance_view_from_metadata(item_meta)
+        restore_caveat = _latest_quarantine_caveat(
+            history_by_id.get(item.item_id) if history_by_id is not None else None
+        )
+        extra_caveats = (restore_caveat,) if restore_caveat is not None else ()
+        fields = [
+            f"id={safe_item_id}",
+            f"score={item.score:.4f}",
+            f"trust={_escape_header_field(trust_raw)}",
+        ]
+        if origin is not None:
+            fields.append(f"origin={_escape_header_field(origin)}")
+        all_caveats = [*caveats, *extra_caveats]
+        if all_caveats:
+            fields.append(
+                "caveats="
+                + _render_caveat_field(
+                    all_caveats,
+                    max_caveats=max_caveats,
+                    max_caveat_chars=max_caveat_chars,
+                )
+            )
+        lines.append(f"- [{' | '.join(fields)}] {safe_content}")
         tail_ids.append(item.item_id)
     supplied = len(packable)
     included = len(tail_ids)
@@ -477,6 +563,20 @@ def compile_cache_stable_context(
         raise ValidationError("config must be a CacheStableContextConfig or None")
     if history_by_id is not None and not isinstance(history_by_id, Mapping):
         raise ValidationError("history_by_id must be a mapping or None")
+    if isinstance(records, (str, bytes)) or not isinstance(records, Sequence):
+        raise ValidationError("records must be a sequence of MemoryRecord instances")
+    if isinstance(blocks, (str, bytes)) or not isinstance(blocks, Sequence):
+        raise ValidationError("blocks must be a sequence of MemoryBlock instances")
+    if isinstance(dynamic_hits, (str, bytes)) or not isinstance(dynamic_hits, Sequence):
+        raise ValidationError(
+            "dynamic_hits must be a sequence of HybridRecallResult, PackableItem, or MemoryRecord instances"
+        )
+    for rec in records:
+        if not isinstance(rec, MemoryRecord):
+            raise ValidationError("records must contain only MemoryRecord instances")
+    for blk in blocks:
+        if not isinstance(blk, MemoryBlock):
+            raise ValidationError("blocks must contain only MemoryBlock instances")
 
     # 1. Pinned core memory blocks sorted deterministically by label.
     sorted_blocks = sorted(
@@ -495,14 +595,21 @@ def compile_cache_stable_context(
         max_lines=cfg.max_pinned_lines,
     )
 
-    # 2. Append-only ACTIVE observation log ordered strictly ascending by (created_at, id).
-    eligible_records = [
+    # 2. Append-only ACTIVE observation log ordered strictly ascending by (created_at, id),
+    # deduplicated by rec.id so duplicate input entries never emit duplicate lines.
+    raw_eligible = [
         rec
         for rec in records
         if rec.status is MemoryStatus.ACTIVE
         and (cfg.compact_before is None or rec.created_at >= cfg.compact_before)
     ]
-    eligible_records.sort(key=lambda rec: (rec.created_at, rec.id))
+    raw_eligible.sort(key=lambda rec: (rec.created_at, rec.id))
+    eligible_records: list[MemoryRecord] = []
+    seen_eligible_ids: set[str] = set()
+    for rec in raw_eligible:
+        if rec.id not in seen_eligible_ids:
+            seen_eligible_ids.add(rec.id)
+            eligible_records.append(rec)
     observation_count_supplied = len(eligible_records)
 
     obs_lines: list[str] = []
@@ -548,6 +655,9 @@ def compile_cache_stable_context(
         tail_token_budget=cfg.tail_token_budget,
         exclude_ids=exclude_ids,
         term_weights=term_weights,
+        history_by_id=history_by_id,
+        max_caveats=cfg.max_caveats_per_record,
+        max_caveat_chars=cfg.max_caveat_chars,
     )
 
     tail_parts = [OBSERVATION_LOG_END, CACHE_BREAKPOINT_MARKER]
@@ -652,7 +762,8 @@ def measure_prefix_stability(
     curr_len = len(curr_bytes)
     preserved_ratio = 1.0 if prev_len == 0 else common / prev_len
     is_append_only = current.stable_prefix.startswith(previous.stable_prefix)
-    estimated_cached_tokens = 0 if common == 0 else max(1, (common + 3) // 4)
+    common_text = prev_bytes[:common].decode("utf-8", errors="ignore")
+    estimated_cached_tokens = 0 if not common_text else estimate_tokens(common_text)
     return {
         "common_prefix_bytes": common,
         "previous_prefix_bytes": prev_len,

@@ -5,15 +5,22 @@ from __future__ import annotations
 import re
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import closing
 from pathlib import Path
 from typing import Any, Optional
 
 from .errors import StorageError, ValidationError
 from .fingerprint import fingerprint_similarity
-from .models import MemoryKind, MemoryScope, MemoryStatus, RecallResult, utc_now
+from .models import (
+    MemoryKind,
+    MemoryRecord,
+    MemoryScope,
+    MemoryStatus,
+    RecallResult,
+    utc_now,
+)
 from .sqlite_codecs import (
     _row_to_lifecycle_record,
+    _row_to_record,
     _scope_from_row,
 )
 from .sqlite_explain import (
@@ -21,17 +28,23 @@ from .sqlite_explain import (
     _load_evidence_lineages,
     _timeline_validity_value_sql,
 )
-from .sqlite_writes import _connect
+from .sqlite_writes import _connection_scope
 from .timeline import normalize_timeline_query
+
+_MAX_QUERY_LENGTH = 100_000
+_MAX_FTS_TOKENS = 64
 
 
 def _fts_match_query(query: str) -> str:
     if not isinstance(query, str):
         raise ValidationError("query must be a string")
+    if len(query) > _MAX_QUERY_LENGTH:
+        raise ValidationError(f"query must be at most {_MAX_QUERY_LENGTH} characters")
     tokens = re.findall(r"\w+", query.casefold())
     if not tokens:
         raise ValidationError("query must contain at least one searchable word")
-    return " OR ".join(f'"{token}"' for token in tokens)
+    unique_tokens = list(dict.fromkeys(tokens))[:_MAX_FTS_TOKENS]
+    return " OR ".join(f'"{token}"' for token in unique_tokens)
 
 
 def _get_search_scope_keys(scope: MemoryScope, *, include_ancestors: bool) -> list[str]:
@@ -84,53 +97,68 @@ def _unique_recall_rows(rows: list[sqlite3.Row], limit: int) -> list[sqlite3.Row
     return selected
 
 
-def _recall_evidence_ids(
-    connection: sqlite3.Connection,
-    path: Path,
-    scope: MemoryScope,
-    rows: list[sqlite3.Row],
-    known_at: str,
-) -> dict[str, tuple[str, ...]]:
-    lineages = _load_evidence_lineages(
-        connection,
-        path,
-        scope,
-        {row["id"]: row["lifecycle_event_id"] for row in rows},
-        known_at,
-    )
-    return {memory_id: lineage.event_ids for memory_id, lineage in lineages.items()}
-
-
 def _recall_evidence_ids_for_scopes(
     path: Path,
     rows: list[sqlite3.Row],
     known_at: str,
+    *,
+    connection: sqlite3.Connection | None = None,
 ) -> dict[str, tuple[str, ...]]:
+    if not rows:
+        return {}
     roots_by_scope: dict[MemoryScope, dict[str, str]] = {}
+    prefetched_by_scope: dict[MemoryScope, dict[str, MemoryRecord]] = {}
     for row in rows:
         row_scope = _scope_from_row(row)
         roots_by_scope.setdefault(row_scope, {})[row["id"]] = row["lifecycle_event_id"]
+        prefetched_by_scope.setdefault(row_scope, {})[row["id"]] = _row_to_record(
+            path, row
+        )
     evidence_ids: dict[str, tuple[str, ...]] = {}
+
+    def _run_on_conn(conn: sqlite3.Connection) -> None:
+        conn.row_factory = sqlite3.Row
+        for row_scope, root_event_ids in roots_by_scope.items():
+            lineages = _load_evidence_lineages(
+                conn,
+                path,
+                row_scope,
+                root_event_ids,
+                known_at,
+                prefetched_memories=prefetched_by_scope[row_scope],
+            )
+            evidence_ids.update(
+                (memory_id, lineage.event_ids)
+                for memory_id, lineage in lineages.items()
+            )
+
     try:
-        with closing(_connect(path)) as connection:
-            connection.row_factory = sqlite3.Row
-            for row_scope, root_event_ids in roots_by_scope.items():
-                lineages = _load_evidence_lineages(
-                    connection,
-                    path,
-                    row_scope,
-                    root_event_ids,
-                    known_at,
-                )
-                evidence_ids.update(
-                    (memory_id, lineage.event_ids)
-                    for memory_id, lineage in lineages.items()
-                )
+        if connection is not None:
+            _run_on_conn(connection)
+        else:
+            with _connection_scope(path) as owned_conn:
+                _run_on_conn(owned_conn)
     except sqlite3.Error as error:
         raise StorageError(
             f"Failed to load recall evidence from {path}: {error}"
         ) from error
     return evidence_ids
+
+
+def _row_bm25_raw(row: Any) -> float | None:
+    try:
+        val = row["bm25_raw"]
+    except (KeyError, IndexError):
+        return None
+    return None if val is None else float(val)
+
+
+def _compute_hdv_fusion(hdv_sim: float, bm25_raw: float | None) -> float:
+    if bm25_raw is None:
+        return float(hdv_sim)
+    abs_bm25 = max(0.0, -bm25_raw)
+    bm25_contrib = abs_bm25 / (1.0 + abs_bm25)
+    return 0.5 * float(hdv_sim) + 0.5 * bm25_contrib
 
 
 def _rows_to_recall_results(
@@ -143,6 +171,8 @@ def _rows_to_recall_results(
     use_hdv_rerank: bool = False,
     fingerprint_fn: Optional[Callable[[str, str], float]] = None,
     row_to_record_fn: Optional[Callable[[Path, sqlite3.Row], Any]] = None,
+    precomputed_hdv: Mapping[str, tuple[float, float]] | None = None,
+    hdv_failed: bool = False,
 ) -> list[RecallResult]:
     """Convert candidate rows (post providers/rerank) to RecallResults.
 
@@ -157,30 +187,44 @@ def _rows_to_recall_results(
     for row in rows:
         rank = len(results) + 1
         reciprocal_rank = 1.0 / rank
+        bm25_raw = float(row["bm25_raw"])
         score_components: dict[str, Any] = {
             "bm25_rank": reciprocal_rank,
-            "bm25_raw": float(row["bm25_raw"]),
+            "bm25_raw": bm25_raw,
         }
         reason = "Matched lexical terms in the authorized scope"
         if use_hdv_rerank and query:
-            try:
-                hdv_sim = scorer(query, str(row["content"] or ""))
-                score_components["hdv"] = float(hdv_sim)
-                bm25_raw = float(row["bm25_raw"])
-                bm25_contrib = 1.0 / (1.0 + max(0.0, bm25_raw))
-                fusion = 0.5 * hdv_sim + 0.5 * bm25_contrib
-                score_components["fusion"] = float(fusion)
-                reason = (
-                    f"Lexical match + HDV rerank fusion (bm25_raw={bm25_raw:.4f}, "
-                    f"hdv={hdv_sim:.4f}, fusion={fusion:.4f})"
-                )
-            except Exception:
-                # Surface HDV degradation visibly instead of silent lexical fallback.
+            if hdv_failed:
                 score_components["hdv_error"] = True
                 reason = (
                     "Matched lexical terms in the authorized scope "
                     "(HDV rerank failed; fell back to lexical order)"
                 )
+            elif precomputed_hdv is not None and row["id"] in precomputed_hdv:
+                hdv_sim, fusion = precomputed_hdv[row["id"]]
+                score_components["hdv"] = float(hdv_sim)
+                score_components["fusion"] = float(fusion)
+                reason = (
+                    f"Lexical match + HDV rerank fusion (bm25_raw={bm25_raw:.4f}, "
+                    f"hdv={hdv_sim:.4f}, fusion={fusion:.4f})"
+                )
+            else:
+                try:
+                    hdv_sim = float(scorer(query, str(row["content"] or "")))
+                    fusion = _compute_hdv_fusion(hdv_sim, bm25_raw)
+                    score_components["hdv"] = hdv_sim
+                    score_components["fusion"] = fusion
+                    reason = (
+                        f"Lexical match + HDV rerank fusion (bm25_raw={bm25_raw:.4f}, "
+                        f"hdv={hdv_sim:.4f}, fusion={fusion:.4f})"
+                    )
+                except Exception:
+                    # Surface HDV degradation visibly instead of silent lexical fallback.
+                    score_components["hdv_error"] = True
+                    reason = (
+                        "Matched lexical terms in the authorized scope "
+                        "(HDV rerank failed; fell back to lexical order)"
+                    )
         results.append(
             RecallResult(
                 memory=to_record(path, row),
@@ -203,6 +247,7 @@ def _fts_candidate_provider(
     fetch_limit: int,
     *,
     search_scope_keys: list[str] | None = None,
+    connection: sqlite3.Connection | None = None,
 ) -> list[sqlite3.Row]:
     """Clear FTS candidate provider (starting point for hybrid candidate collection).
 
@@ -257,9 +302,13 @@ def _fts_candidate_provider(
     parameters.append(fetch_limit)
 
     try:
-        with closing(_connect(path)) as connection:
+        if connection is not None:
             connection.row_factory = sqlite3.Row
             rows = connection.execute(sql, parameters).fetchall()
+        else:
+            with _connection_scope(path) as owned_conn:
+                owned_conn.row_factory = sqlite3.Row
+                rows = owned_conn.execute(sql, parameters).fetchall()
     except sqlite3.Error as error:
         raise StorageError(f"Failed to recall memories from {path}: {error}") from error
     return rows
@@ -270,24 +319,32 @@ def _apply_hdv_rerank(
     rows: list[sqlite3.Row],
     *,
     fingerprint_fn: Optional[Callable[[str, str], float]] = None,
+    scores_out: dict[str, tuple[float, float]] | None = None,
 ) -> list[sqlite3.Row]:
     """HDV rerank signal using AgentMemory's local deterministic fingerprint.
 
-    Provides 'hdv' similarity on top candidates; used for reranking when hook enabled.
-    Falls back to original FTS order if fingerprinting fails (with hdv_error surfaced
-    in RecallResult.score_components).
+    Computes HDV similarity and BM25+HDV fusion once per candidate and sorts
+    candidates by the exact fusion score. Falls back to original FTS order
+    unchanged if fingerprinting fails.
     """
     if not rows or not query:
         return rows
     scorer = fingerprint_similarity if fingerprint_fn is None else fingerprint_fn
     try:
         scored: list[tuple[float, sqlite3.Row]] = []
+        computed: dict[str, tuple[float, float]] = {}
         for row in rows:
-            sim = scorer(query, str(row["content"] or ""))
-            scored.append((sim, row))
+            hdv_sim = float(scorer(query, str(row["content"] or "")))
+            fusion = _compute_hdv_fusion(hdv_sim, _row_bm25_raw(row))
+            computed[str(row["id"])] = (hdv_sim, fusion)
+            scored.append((fusion, row))
         scored.sort(key=lambda t: t[0], reverse=True)
+        if scores_out is not None:
+            scores_out.update(computed)
         return [r for _, r in scored]
     except Exception:
+        if scores_out is not None:
+            scores_out.clear()
         return rows  # zero breakage: keep original FTS candidate order
 
 
@@ -328,31 +385,52 @@ def _recall(
         now=utc_now(),
     )
 
-    # Candidate collection via clear providers (fts first; prepare for union)
     overfetch = limit * 3
     search_keys = _get_search_scope_keys(scope, include_ancestors=include_ancestors)
-    fts_rows = _fts_candidate_provider(
-        path,
-        scope,
-        match_query,
-        normalized_kinds,
-        valid_timestamp,
-        known_timestamp,
-        overfetch,
-        search_scope_keys=search_keys,
-    )
-    candidate_rows: list[sqlite3.Row] = list(fts_rows)
+    precomputed_hdv: dict[str, tuple[float, float]] = {}
+    hdv_failed = False
 
-    # HDV rerank signal (cheap, on top candidates)
-    if use_hdv_rerank:
-        candidate_rows = _apply_hdv_rerank(query, candidate_rows)
+    try:
+        with _connection_scope(path) as connection:
+            connection.row_factory = sqlite3.Row
+            connection.execute("BEGIN")
+            try:
+                fts_rows = _fts_candidate_provider(
+                    path,
+                    scope,
+                    match_query,
+                    normalized_kinds,
+                    valid_timestamp,
+                    known_timestamp,
+                    overfetch,
+                    search_scope_keys=search_keys,
+                    connection=connection,
+                )
+                candidate_rows: list[sqlite3.Row] = list(fts_rows)
 
-    selected_rows = _unique_recall_rows(candidate_rows, limit)
-    evidence_ids = _recall_evidence_ids_for_scopes(
-        path,
-        selected_rows,
-        known_timestamp,
-    )
+                if use_hdv_rerank and candidate_rows:
+                    candidate_rows = _apply_hdv_rerank(
+                        query,
+                        candidate_rows,
+                        scores_out=precomputed_hdv,
+                    )
+                    if not precomputed_hdv:
+                        hdv_failed = True
+
+                selected_rows = _unique_recall_rows(candidate_rows, limit)
+                evidence_ids = _recall_evidence_ids_for_scopes(
+                    path,
+                    selected_rows,
+                    known_timestamp,
+                    connection=connection,
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+    except sqlite3.Error as error:
+        raise StorageError(f"Failed to recall memories from {path}: {error}") from error
+
     return _rows_to_recall_results(
         path,
         selected_rows,
@@ -360,4 +438,6 @@ def _recall(
         limit,
         query=query,
         use_hdv_rerank=use_hdv_rerank,
+        precomputed_hdv=precomputed_hdv if precomputed_hdv else None,
+        hdv_failed=hdv_failed,
     )

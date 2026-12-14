@@ -48,6 +48,27 @@ def _manifest_body(
     }
 
 
+def _require_str(data: Mapping[str, Any], key: str) -> str:
+    value = data[key]
+    if not isinstance(value, str):
+        raise ValidationError(f"manifest field {key!r} must be a string")
+    return value
+
+
+def _require_int(data: Mapping[str, Any], key: str) -> int:
+    value = data[key]
+    if isinstance(value, bool) or not isinstance(value, int):
+        raise ValidationError(f"manifest field {key!r} must be an integer")
+    return value
+
+
+def _require_bool(data: Mapping[str, Any], key: str) -> bool:
+    value = data[key]
+    if not isinstance(value, bool):
+        raise ValidationError(f"manifest field {key!r} must be a boolean")
+    return value
+
+
 @dataclass(frozen=True, slots=True)
 class StoreManifest:
     """Content-free verifiable summary of one exact memory scope."""
@@ -98,21 +119,30 @@ class StoreManifest:
             raw_counts = data["memory_counts"]
             if not isinstance(raw_counts, Mapping):
                 raise ValidationError("memory_counts must be a mapping")
+            parsed_counts: dict[str, int] = {}
+            for k, v in raw_counts.items():
+                if not isinstance(k, str):
+                    raise ValidationError("memory_counts keys must be strings")
+                if isinstance(v, bool) or not isinstance(v, int):
+                    raise ValidationError(f"memory_counts[{k!r}] must be an integer")
+                parsed_counts[k] = v
             return cls(
-                format=str(data["format"]),
-                scope_key=str(data["scope_key"]),
-                schema_version=int(data["schema_version"]),
-                generated_at=str(data["generated_at"]),
-                journal_entry_count=int(data["journal_entry_count"]),
-                journal_head_seq=int(data["journal_head_seq"]),
-                journal_head_hash=str(data["journal_head_hash"]),
-                journal_valid=bool(data["journal_valid"]),
-                memory_counts={str(k): int(v) for k, v in raw_counts.items()},
-                commitment_count=int(data["commitment_count"]),
-                block_count=int(data["block_count"]),
-                utility_count=int(data["utility_count"]),
-                manifest_hash=str(data["manifest_hash"]),
+                format=_require_str(data, "format"),
+                scope_key=_require_str(data, "scope_key"),
+                schema_version=_require_int(data, "schema_version"),
+                generated_at=_require_str(data, "generated_at"),
+                journal_entry_count=_require_int(data, "journal_entry_count"),
+                journal_head_seq=_require_int(data, "journal_head_seq"),
+                journal_head_hash=_require_str(data, "journal_head_hash"),
+                journal_valid=_require_bool(data, "journal_valid"),
+                memory_counts=parsed_counts,
+                commitment_count=_require_int(data, "commitment_count"),
+                block_count=_require_int(data, "block_count"),
+                utility_count=_require_int(data, "utility_count"),
+                manifest_hash=_require_str(data, "manifest_hash"),
             )
+        except ValidationError:
+            raise
         except (KeyError, TypeError, ValueError) as error:
             raise ValidationError(f"invalid manifest payload: {error}") from error
 
@@ -122,40 +152,51 @@ def build_manifest(
     scope: MemoryScope | str,
     *,
     generated_at: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> StoreManifest:
     """Build a content-free self-hashing manifest for one exact scope."""
     scope_key = scope.scope_key if isinstance(scope, MemoryScope) else scope
     if not isinstance(scope_key, str) or not scope_key:
         raise ValidationError("scope must be a MemoryScope or non-empty scope_key")
 
-    schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
-    verification = verify_chain(conn, scope_key)
+    started_tx = not conn.in_transaction
+    if started_tx:
+        conn.execute("BEGIN")
+    try:
+        schema_version = int(conn.execute("PRAGMA user_version").fetchone()[0])
+        verification = verify_chain(conn, scope_key, hmac_key=hmac_key)
 
-    memory_counts: dict[str, int] = {status.value: 0 for status in MemoryStatus}
-    for status_value, count in conn.execute(
-        "SELECT status, count(*) FROM memories WHERE scope_key = ? GROUP BY status",
-        (scope_key,),
-    ):
-        memory_counts[str(status_value)] = int(count)
+        memory_counts: dict[str, int] = {status.value: 0 for status in MemoryStatus}
+        for status_value, count in conn.execute(
+            "SELECT status, count(*) FROM memories WHERE scope_key = ? GROUP BY status",
+            (scope_key,),
+        ):
+            memory_counts[str(status_value)] = int(count)
 
-    commitment_count = int(
-        conn.execute(
-            "SELECT count(*) FROM memory_commitments WHERE scope_key = ?",
-            (scope_key,),
-        ).fetchone()[0]
-    )
-    block_count = int(
-        conn.execute(
-            "SELECT count(*) FROM memory_blocks WHERE scope_key = ?",
-            (scope_key,),
-        ).fetchone()[0]
-    )
-    utility_count = int(
-        conn.execute(
-            "SELECT count(*) FROM memory_utility WHERE scope_key = ?",
-            (scope_key,),
-        ).fetchone()[0]
-    )
+        commitment_count = int(
+            conn.execute(
+                "SELECT count(*) FROM memory_commitments WHERE scope_key = ?",
+                (scope_key,),
+            ).fetchone()[0]
+        )
+        block_count = int(
+            conn.execute(
+                "SELECT count(*) FROM memory_blocks WHERE scope_key = ?",
+                (scope_key,),
+            ).fetchone()[0]
+        )
+        utility_count = int(
+            conn.execute(
+                "SELECT count(*) FROM memory_utility WHERE scope_key = ?",
+                (scope_key,),
+            ).fetchone()[0]
+        )
+        if started_tx:
+            conn.execute("COMMIT")
+    except BaseException:
+        if started_tx:
+            conn.execute("ROLLBACK")
+        raise
 
     timestamp = (
         generated_at

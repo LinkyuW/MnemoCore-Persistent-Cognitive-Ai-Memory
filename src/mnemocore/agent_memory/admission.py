@@ -8,6 +8,8 @@ near-duplicate entries. Pure Python standard library plus MnemoCore's own
 
 from __future__ import annotations
 
+import base64
+import itertools
 import math
 import re
 import unicodedata
@@ -15,6 +17,7 @@ from collections import Counter
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import parse_qsl, unquote, urlsplit
 
 from .client import AgentMemory
 from .errors import ScopeError, ValidationError
@@ -40,6 +43,13 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "aws_access_key",
         re.compile(r"(?:AKIA|ASIA)[0-9A-Z]{16}"),
+    ),
+    (
+        "aws_secret_access_key",
+        re.compile(
+            r"(?i)\b(?:aws[_-]?)?secret[_-]?access[_-]?key\s*[:=]\s*"
+            r"(?:['\"][A-Za-z0-9/+=]{16,}['\"]|[A-Za-z0-9/+=]{16,})"
+        ),
     ),
     (
         "anthropic_api_key",
@@ -95,7 +105,8 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
     (
         "generic_credential",
         re.compile(
-            r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
+            r"(?i)\b(?:api[_-]?key|secret[_-]?key|secret[_-]?access[_-]?key|"
+            r"access[_-]?token|auth[_-]?token|"
             r"refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|passphrase)"
             r"\s*[:=]\s*(?:['\"][^'\"\r\n]{8,}['\"]|[A-Za-z0-9._\-/+!@#$%^&*]{8,})"
         ),
@@ -187,9 +198,9 @@ _HIGH_ENTROPY_SINGLE_CLASS_THRESHOLD = 4.0
 _HIGH_ENTROPY_MIN_LENGTH = 20
 
 _PYTHON_TRACEBACK_RE = re.compile(r"Traceback \(most recent call last\):")
-_PYTHON_FRAME_RE = re.compile(r'^\s*File "[^"]+", line \d+', re.MULTILINE)
+_PYTHON_FRAME_RE = re.compile(r'^[ \t]*File "[^"]+", line \d+', re.MULTILINE)
 _JS_JAVA_FRAME_RE = re.compile(
-    r"^\s+at\s+(?:[\w.$<>]+\s*\([^)]*:\d+(?::\d+)?\)|\S+:\d+:\d+)",
+    r"^[ \t]+at[ \t]+(?:[\w.$<>]+[ \t]*\([^)]*:\d+(?::\d+)?\)|\S+:\d+:\d+)",
     re.MULTILINE,
 )
 _GO_PANIC_RE = re.compile(r"^(?:panic:|goroutine \d+ \[running\]:)", re.MULTILINE)
@@ -367,12 +378,15 @@ def _normalize_text(text: str) -> str:
 
 
 def _sanitize_for_secret_scan(text: str) -> str:
-    """Normalize NFKC and strip Unicode Cc/Cf evasion characters (preserving newlines/tabs)."""
+    """Normalize NFKC and strip Unicode evasion characters (preserving newlines/tabs)."""
     normalized = unicodedata.normalize("NFKC", text)
     chars: list[str] = []
     for ch in normalized:
+        code = ord(ch)
+        if code == 0x034F or 0xFE00 <= code <= 0xFE0F or 0xE0100 <= code <= 0xE01EF:
+            continue
         cat = unicodedata.category(ch)
-        if cat == "Cf":
+        if cat in ("Cf", "Co", "Cs"):
             continue
         if cat == "Cc" and ch not in ("\n", "\r", "\t"):
             continue
@@ -426,11 +440,9 @@ def _is_high_entropy_candidate(token: str) -> bool:
     return _shannon_entropy(token) > _HIGH_ENTROPY_THRESHOLD
 
 
-def _is_commit_or_digest_hex(token: str, context_words: list[str]) -> bool:
-    if not _HEX_TOKEN_RE.fullmatch(token):
-        return False
+def _normalize_context_words(words: list[str]) -> set[str]:
     normalized_context: set[str] = set()
-    for word in context_words:
+    for word in words:
         lowered = word.lower()
         normalized_context.add(lowered)
         for part in re.split(r"[^a-z0-9]+", lowered):
@@ -439,41 +451,160 @@ def _is_commit_or_digest_hex(token: str, context_words: list[str]) -> bool:
         for part in re.split(r"[:/=-]+", lowered):
             if part:
                 normalized_context.add(part)
-    if normalized_context & _SECRET_CONTEXT_WORDS:
+    return normalized_context
+
+
+def _is_commit_or_digest_hex(
+    token: str,
+    context_words: list[str],
+    *,
+    secret_context_words: list[str] | None = None,
+) -> bool:
+    if not _HEX_TOKEN_RE.fullmatch(token):
         return False
-    return bool(normalized_context & _HEX_CONTEXT_WORDS)
+    secret_scope = (
+        _normalize_context_words(secret_context_words)
+        if secret_context_words is not None
+        else _normalize_context_words(context_words)
+    )
+    if secret_scope & _SECRET_CONTEXT_WORDS:
+        return False
+    hex_scope = _normalize_context_words(context_words)
+    return bool(hex_scope & _HEX_CONTEXT_WORDS)
 
 
-def _has_high_entropy_token(text: str) -> bool:
+def _decode_data_uri_payload(token: str) -> tuple[str, str] | None:
+    """Return ``(media_type, decoded_text)`` for a ``data:`` URI, or ``None``."""
+    if not _DATA_URI_RE.match(token):
+        return None
+    header, sep, body = token[5:].partition(",")
+    if not sep or not body:
+        return None
+    header_lower = header.lower()
+    media_type = header_lower.split(";", 1)[0].strip()
+    is_base64 = ";base64" in header_lower or header_lower.endswith("base64")
+    if is_base64:
+        compact = re.sub(r"\s+", "", body)
+        pad = (-len(compact)) % 4
+        try:
+            raw = base64.b64decode(compact + ("=" * pad), validate=False)
+        except (ValueError, TypeError):
+            return None
+        if not raw:
+            return None
+        return (media_type, raw.decode("utf-8", errors="ignore"))
+    return (media_type, unquote(body))
+
+
+def _url_query_has_high_entropy(
+    url: str,
+    strip_chars: str,
+    hex_context: list[str],
+    secret_context: list[str],
+) -> bool:
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return False
+    if not parsed.query:
+        return False
+    for param_key, param_val in parse_qsl(parsed.query, keep_blank_values=False):
+        decoded_val = unquote(param_val).strip(strip_chars)
+        if (
+            not decoded_val
+            or _URL_TOKEN_RE.match(decoded_val)
+            or _UUID_TOKEN_RE.match(decoded_val)
+            or _DIGEST_TOKEN_RE.match(decoded_val)
+            or _REL_FILE_PATH_RE.match(decoded_val)
+        ):
+            continue
+        if not _is_commit_or_digest_hex(
+            decoded_val,
+            [*hex_context, param_key],
+            secret_context_words=[*secret_context, param_key],
+        ) and _is_high_entropy_candidate(decoded_val):
+            return True
+    return False
+
+
+def _data_uri_has_high_entropy_text(token: str) -> bool:
+    decoded_pair = _decode_data_uri_payload(token)
+    if decoded_pair is None:
+        return False
+    media_type, decoded_text = decoded_pair
+    if not media_type.startswith(
+        ("text/", "application/json", "application/x-www-form")
+    ):
+        return False
+    if "\x00" in decoded_text:
+        return False
+    sanitized_decoded = _sanitize_for_secret_scan(decoded_text)
+    return _has_high_entropy_token(sanitized_decoded, _scan_data_uris=False)
+
+
+def _has_high_entropy_token(text: str, *, _scan_data_uris: bool = True) -> bool:
     strip_chars = ".,;!?'\"()[]{}`<>"
     words = text.split()
     for idx, raw_word in enumerate(words):
         candidate = raw_word.strip(strip_chars)
-        if (
-            not candidate
-            or _URL_TOKEN_RE.match(candidate)
-            or _DATA_URI_RE.match(candidate)
-            or _DIGEST_TOKEN_RE.match(candidate)
-            or _REL_FILE_PATH_RE.match(candidate)
-        ):
+        if not candidate:
             continue
-        prev_context = [w.strip(strip_chars) for w in words[max(0, idx - 2) : idx]]
+        hex_context = [
+            w.strip(strip_chars)
+            for w in words[max(0, idx - 3) : min(len(words), idx + 2)]
+            if w is not raw_word
+        ]
+        secret_context = [
+            w.strip(strip_chars)
+            for w in words[max(0, idx - 6) : min(len(words), idx + 5)]
+            if w is not raw_word
+        ]
+        if _URL_TOKEN_RE.match(candidate):
+            if _url_query_has_high_entropy(
+                candidate, strip_chars, hex_context, secret_context
+            ):
+                return True
+            continue
+        if _DATA_URI_RE.match(candidate):
+            if _scan_data_uris and _data_uri_has_high_entropy_text(candidate):
+                return True
+            continue
+        if _DIGEST_TOKEN_RE.match(candidate) or _REL_FILE_PATH_RE.match(candidate):
+            continue
         if "=" in candidate:
             lhs, rhs = candidate.split("=", 1)
             rhs_clean = rhs.strip(strip_chars)
             if rhs_clean.rstrip("=") and _CONFIG_KEY_RE.fullmatch(lhs):
-                if (
-                    not _URL_TOKEN_RE.match(rhs_clean)
-                    and not _DATA_URI_RE.match(rhs_clean)
-                    and not _DIGEST_TOKEN_RE.match(rhs_clean)
+                if _URL_TOKEN_RE.match(rhs_clean):
+                    if _url_query_has_high_entropy(
+                        rhs_clean,
+                        strip_chars,
+                        [*hex_context, lhs],
+                        [*secret_context, lhs],
+                    ):
+                        return True
+                elif _DATA_URI_RE.match(rhs_clean):
+                    if _scan_data_uris and _data_uri_has_high_entropy_text(rhs_clean):
+                        return True
+                elif (
+                    not _DIGEST_TOKEN_RE.match(rhs_clean)
                     and not _REL_FILE_PATH_RE.match(rhs_clean)
-                    and not _is_commit_or_digest_hex(rhs_clean, [*prev_context, lhs])
+                    and not _is_commit_or_digest_hex(
+                        rhs_clean,
+                        [*hex_context, lhs],
+                        secret_context_words=[*secret_context, lhs],
+                    )
                     and _is_high_entropy_candidate(rhs_clean)
                 ):
                     return True
+                # Even when rhs is benign (e.g. `<secret>=1`), still inspect lhs.
+                if not _is_commit_or_digest_hex(
+                    lhs, hex_context, secret_context_words=secret_context
+                ) and _is_high_entropy_candidate(lhs):
+                    return True
                 continue
         if not _is_commit_or_digest_hex(
-            candidate, prev_context
+            candidate, hex_context, secret_context_words=secret_context
         ) and _is_high_entropy_candidate(candidate):
             return True
     return False
@@ -622,8 +753,7 @@ def _collapse_split_provider_tokens(sanitized: str) -> str:
     return _SPLIT_TOKEN_PREFIX_RE.sub(_join_provider, collapsed)
 
 
-def _detect_secret(text: str) -> str | None:
-    sanitized = _sanitize_for_secret_scan(text)
+def _match_secret_patterns(sanitized: str) -> str | None:
     for label, pattern in _SECRET_PATTERNS:
         if pattern.search(sanitized):
             return label
@@ -633,6 +763,60 @@ def _detect_secret(text: str) -> str | None:
             if pattern.search(rejoined):
                 return label
     return None
+
+
+def _detect_secret_sanitized(sanitized: str) -> str | None:
+    matched = _match_secret_patterns(sanitized)
+    if matched is not None:
+        return matched
+
+    # Also inspect decoded URL query parameters and data: URI payloads so
+    # percent-encoding or base64 wrapping cannot bypass secret detection.
+    strip_chars = ".,;!?'\"()[]{}`<>"
+    for raw_word in sanitized.split():
+        candidate = raw_word.strip(strip_chars)
+        if not candidate:
+            continue
+        if (
+            "=" in candidate
+            and not _URL_TOKEN_RE.match(candidate)
+            and not _DATA_URI_RE.match(candidate)
+        ):
+            _lhs, rhs = candidate.split("=", 1)
+            candidate = rhs.strip(strip_chars)
+        if _URL_TOKEN_RE.match(candidate):
+            try:
+                parsed = urlsplit(candidate)
+            except ValueError:
+                parsed = None
+            if parsed is not None and parsed.query:
+                unquoted_query = _sanitize_for_secret_scan(unquote(parsed.query))
+                query_match = _match_secret_patterns(unquoted_query)
+                if query_match is not None:
+                    return query_match
+                for param_key, param_val in parse_qsl(
+                    parsed.query, keep_blank_values=False
+                ):
+                    pair_text = _sanitize_for_secret_scan(
+                        f"{param_key}={unquote(param_val)}"
+                    )
+                    pair_match = _match_secret_patterns(pair_text)
+                    if pair_match is not None:
+                        return pair_match
+        elif _DATA_URI_RE.match(candidate):
+            decoded_pair = _decode_data_uri_payload(candidate)
+            if decoded_pair is not None:
+                _media_type, decoded_text = decoded_pair
+                decoded_sanitized = _sanitize_for_secret_scan(decoded_text)
+                if decoded_sanitized:
+                    data_match = _match_secret_patterns(decoded_sanitized)
+                    if data_match is not None:
+                        return data_match
+    return None
+
+
+def _detect_secret(text: str) -> str | None:
+    return _detect_secret_sanitized(_sanitize_for_secret_scan(text))
 
 
 def _is_chitchat(text: str) -> bool:
@@ -720,6 +904,7 @@ def _find_near_duplicate(
     existing_memories: Iterable[MemoryRecord | tuple[str, str]],
     *,
     threshold: float,
+    candidate_limit: int | None = None,
 ) -> tuple[str, float] | None:
     from mnemocore.hybrid.retrieval import BinaryHDV
 
@@ -730,7 +915,11 @@ def _find_near_duplicate(
     best_id: str | None = None
     best_similarity = -1.0
 
-    for record_id, existing_content in _iter_existing_pairs(existing_memories):
+    pairs = _iter_existing_pairs(existing_memories)
+    if candidate_limit is not None:
+        pairs = itertools.islice(pairs, candidate_limit)
+
+    for record_id, existing_content in pairs:
         normalized_existing = _normalize_text(existing_content)
         if normalized_existing == normalized_candidate:
             return record_id, 1.0
@@ -748,6 +937,61 @@ def _find_near_duplicate(
     if best_id is None:
         return None
     return best_id, round(best_similarity, 6)
+
+
+_MAX_METADATA_SECRET_DEPTH = 32
+
+
+def _scan_metadata_for_secrets(
+    value: Any,
+    *,
+    parent_key: str | None = None,
+    _depth: int = 0,
+) -> str | None:
+    """Recursively scan metadata values for secrets/high-entropy tokens."""
+    if _depth > _MAX_METADATA_SECRET_DEPTH:
+        return "contains_secret:metadata_depth_exceeded"
+    if isinstance(value, str):
+        sanitized = _sanitize_for_secret_scan(value).strip()
+        if not sanitized:
+            return None
+        matched = _detect_secret_sanitized(sanitized)
+        if matched is not None:
+            return f"contains_secret:{matched}"
+        if parent_key:
+            combined = _sanitize_for_secret_scan(f"{parent_key}={value}").strip()
+            matched_pair = _detect_secret_sanitized(combined)
+            if matched_pair is not None:
+                return f"contains_secret:{matched_pair}"
+            if _has_high_entropy_token(combined):
+                return "high_entropy_token"
+        elif _has_high_entropy_token(sanitized):
+            return "high_entropy_token"
+        return None
+    if isinstance(value, Mapping):
+        for k, v in value.items():
+            key_str = k if isinstance(k, str) else None
+            if key_str is not None:
+                key_sanitized = _sanitize_for_secret_scan(key_str).strip()
+                if key_sanitized:
+                    key_match = _detect_secret_sanitized(key_sanitized)
+                    if key_match is not None:
+                        return f"contains_secret:{key_match}"
+            reason = _scan_metadata_for_secrets(
+                v, parent_key=key_str, _depth=_depth + 1
+            )
+            if reason is not None:
+                return reason
+        return None
+    if isinstance(value, (list, tuple, set, frozenset)):
+        for item in value:
+            reason = _scan_metadata_for_secrets(
+                item, parent_key=parent_key, _depth=_depth + 1
+            )
+            if reason is not None:
+                return reason
+        return None
+    return None
 
 
 class AdmissionFilter:
@@ -778,22 +1022,22 @@ class AdmissionFilter:
 
         # Check secrets before min_length/chitchat so short leaked tokens are still flagged accurately.
         if self._config.reject_secrets:
-            secret_kind = _detect_secret(sanitized)
+            secret_kind = _detect_secret_sanitized(sanitized)
             if secret_kind is not None:
                 return AdmissionDecision(
                     admitted=False, reason=f"contains_secret:{secret_kind}"
                 )
 
-        if self._config.reject_chitchat and _is_chitchat(stripped):
+        if self._config.reject_chitchat and _is_chitchat(sanitized):
             return AdmissionDecision(admitted=False, reason="chitchat")
 
-        if len(stripped) < self._config.min_length:
+        if len(sanitized) < self._config.min_length:
             return AdmissionDecision(admitted=False, reason="empty_or_too_short")
 
-        if self._config.reject_stack_traces and _is_stack_trace(stripped):
+        if self._config.reject_stack_traces and _is_stack_trace(sanitized):
             return AdmissionDecision(admitted=False, reason="stack_trace")
 
-        if self._config.reject_code_dumps and _is_code_dump(stripped, self._config):
+        if self._config.reject_code_dumps and _is_code_dump(sanitized, self._config):
             return AdmissionDecision(admitted=False, reason="code_dump")
 
         if self._config.reject_secrets and _has_high_entropy_token(sanitized):
@@ -807,11 +1051,14 @@ class AdmissionFilter:
         existing_memories: Iterable[MemoryRecord | tuple[str, str]] | None,
     ) -> AdmissionDecision:
         """Run near-duplicate check against ``existing_memories`` using BinaryHDV."""
+        if not isinstance(text, str):
+            raise ValidationError("text must be a str")
         if self._config.dedup_enabled and existing_memories is not None:
             duplicate = _find_near_duplicate(
                 text,
                 existing_memories,
                 threshold=self._config.dedup_threshold,
+                candidate_limit=self._config.dedup_candidate_limit,
             )
             if duplicate is not None:
                 dup_id, similarity = duplicate
@@ -876,6 +1123,8 @@ async def admit_or_skip(
         raise ScopeError("admission scope does not match the AgentMemory scope")
     if admission_filter is not None and config is not None:
         raise ValidationError("Pass either admission_filter or config, not both")
+    if metadata is not None and not isinstance(metadata, Mapping):
+        raise ValidationError("metadata must be a mapping or None")
 
     active_filter = (
         admission_filter if admission_filter is not None else AdmissionFilter(config)
@@ -884,6 +1133,14 @@ async def admit_or_skip(
     content_decision = active_filter.evaluate_content(content)
     if not content_decision.admitted:
         return AdmissionResult(decision=content_decision, record=None)
+
+    if active_filter.config.reject_secrets and metadata is not None:
+        meta_secret_reason = _scan_metadata_for_secrets(metadata)
+        if meta_secret_reason is not None:
+            return AdmissionResult(
+                decision=AdmissionDecision(admitted=False, reason=meta_secret_reason),
+                record=None,
+            )
 
     existing_records: list[MemoryRecord] | None = None
     if active_filter.config.dedup_enabled:

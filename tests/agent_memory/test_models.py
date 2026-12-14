@@ -700,14 +700,27 @@ def test_supersession_rule_previous_valid_to_requires_superseded_at():
         make_record(previous_valid_to=_NOW)
 
 
-def test_supersession_rule_previous_valid_to_must_not_exceed_superseded_at():
+def test_supersession_rule_allows_future_previous_valid_to_and_rejects_inverted_valid_to():
+    # A future-expiring fact (valid_to after superseded_at) superseded early
+    # has previous_valid_to > superseded_at on the orthogonal valid-time axis.
+    record = make_record(
+        status=MemoryStatus.SUPERSEDED,
+        superseded_at=_NOW,
+        previous_valid_to=_NOW + timedelta(days=30),
+        valid_from=_NOW - timedelta(days=10),
+        valid_to=_NOW - timedelta(days=1),
+        created_at=_NOW - timedelta(days=10),
+    )
+    assert record.previous_valid_to == _NOW + timedelta(days=30)
+
+    # However, previous_valid_to must remain strictly after the truncated valid_to.
     with pytest.raises(
-        ValidationError, match="previous_valid_to must not be after superseded_at"
+        ValidationError, match="previous_valid_to must be after valid_to"
     ):
         make_record(
             status=MemoryStatus.SUPERSEDED,
             superseded_at=_NOW,
-            previous_valid_to=_NOW + timedelta(days=1),
+            previous_valid_to=_NOW - timedelta(days=2),
             valid_from=_NOW - timedelta(days=10),
             valid_to=_NOW - timedelta(days=1),
             created_at=_NOW - timedelta(days=10),

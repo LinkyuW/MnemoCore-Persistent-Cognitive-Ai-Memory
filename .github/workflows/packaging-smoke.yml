@@ -58,13 +58,17 @@ jobs:
           echo "expected=$EXPECTED" >> "$GITHUB_OUTPUT"
 
       - name: Verify import surface and version in clean venv
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.expected }}
         run: |
-          /tmp/mnemocore-packaging-smoke/bin/python - <<PY
+          /tmp/mnemocore-packaging-smoke/bin/python - <<'PY'
+          import os
           import mnemocore
           import mnemocore.agent_memory
           import mnemocore.hybrid
 
-          assert mnemocore.__version__ == "${{ steps.version.outputs.expected }}", mnemocore.__version__
+          expected_version = os.environ["EXPECTED_VERSION"]
+          assert mnemocore.__version__ == expected_version, mnemocore.__version__
           for name in ("AgentMemory", "SyncAgentMemory", "MemoryScope", "MemorySession", "MemoryStatus", "RecallResult"):
               assert hasattr(mnemocore, name), name
           for name in ("AdmissionFilter", "admit_or_skip"):
@@ -74,10 +78,13 @@ jobs:
           PY
 
       - name: Verify console entry points report the version
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.expected }}
         run: |
           /tmp/mnemocore-packaging-smoke/bin/mnemocore-v3 --version
           /tmp/mnemocore-packaging-smoke/bin/mnemocore-cli --version
-          /tmp/mnemocore-packaging-smoke/bin/mnemocore-v3 --version | grep -q "${{ steps.version.outputs.expected }}"
+          /tmp/mnemocore-packaging-smoke/bin/mnemocore-v3 --version | grep -Fq "$EXPECTED_VERSION"
+          /tmp/mnemocore-packaging-smoke/bin/mnemocore-cli --version | grep -Fq "$EXPECTED_VERSION"
           /tmp/mnemocore-packaging-smoke/bin/mnemocore-mcp --help
 
       - name: Verify PEP 561 py.typed marker is installed with the wheel
@@ -85,6 +92,27 @@ jobs:
           SITE=$(/tmp/mnemocore-packaging-smoke/bin/python -c "import mnemocore, pathlib; print(pathlib.Path(mnemocore.__file__).parent)")
           test -f "$SITE/py.typed"
           echo "py.typed present at $SITE/py.typed"
+
+      - name: Install and verify clean sdist in a fresh virtualenv
+        env:
+          EXPECTED_VERSION: ${{ steps.version.outputs.expected }}
+        run: |
+          python -m venv /tmp/mnemocore-packaging-sdist
+          /tmp/mnemocore-packaging-sdist/bin/pip install --upgrade pip
+          /tmp/mnemocore-packaging-sdist/bin/pip install dist/*.tar.gz
+          /tmp/mnemocore-packaging-sdist/bin/python - <<'PY'
+          import os
+          import pathlib
+          import mnemocore
+          import mnemocore.agent_memory
+          import mnemocore.hybrid
+
+          expected_version = os.environ["EXPECTED_VERSION"]
+          assert mnemocore.__version__ == expected_version, mnemocore.__version__
+          assert (pathlib.Path(mnemocore.__file__).parent / "py.typed").is_file()
+          print("sdist install OK:", mnemocore.__version__)
+          PY
+          /tmp/mnemocore-packaging-sdist/bin/mnemocore-v3 --version | grep -Fq "$EXPECTED_VERSION"
 
       - name: Upload built distributions
         uses: actions/upload-artifact@v4

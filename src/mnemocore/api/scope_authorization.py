@@ -14,7 +14,12 @@ from mnemocore.agent_memory import MemoryScope
 
 
 class ScopeAuthorizer(Protocol):
-    """Authorize an authenticated request for one exact memory scope."""
+    """Authorize an authenticated request for one exact memory scope.
+
+    Implementations must return the exact boolean ``True`` to allow a request
+    (any other value, including truthy non-bools, fails closed with HTTP 403)
+    and should compare secrets in constant time across the full ``scope``.
+    """
 
     async def authorize(self, request: Request, scope: MemoryScope) -> bool:
-        """Return whether credentials on ``request`` grant ``scope``."""
+        """Return ``True`` iff credentials on ``request`` grant ``scope``."""

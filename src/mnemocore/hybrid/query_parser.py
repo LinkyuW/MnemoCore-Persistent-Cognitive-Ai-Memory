@@ -17,6 +17,7 @@ Pure-stdlib query analysis utilities for MnemoCore:
 
 from __future__ import annotations
 
+import bisect
 import calendar
 import math
 import re
@@ -103,6 +104,8 @@ _TODAY_YESTERDAY_RE = re.compile(
 )
 _GAP_CONNECTOR_RE = re.compile(r"^\s*(?:,|;|and|or|to)\s*$", re.IGNORECASE)
 _MIN_UTC = datetime(1, 1, 1, tzinfo=timezone.utc)
+_MAX_UTC = datetime(9999, 12, 31, 23, 59, 59, 999999, tzinfo=timezone.utc)
+_MAX_TEMPORAL_CANDIDATES = 64
 
 _FIELD_PATH_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.]*$")
 _COLUMN_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -112,6 +115,8 @@ _FIELD_OPS: frozenset[str] = frozenset(
 )
 _LOGICAL_OPS: frozenset[str] = frozenset({"$and", "$or"})
 _MAX_FILTER_DEPTH = 16
+_MAX_FILTER_CLAUSES = 256
+_MAX_IN_ITEMS = 256
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,7 +162,7 @@ def _parse_iso_timestamp(raw: str) -> tuple[datetime, bool] | None:
         else:
             parsed = parsed.astimezone(timezone.utc)
         return (parsed, True)
-    except ValueError:
+    except (ValueError, OverflowError):
         return None
 
 
@@ -171,12 +176,28 @@ def _subtract_months(ref: datetime, months: int) -> datetime:
     return ref.replace(year=year, month=month, day=min(ref.day, last_day))
 
 
+def _safe_add_timedelta(ref: datetime, delta: timedelta) -> datetime:
+    try:
+        result = ref + delta
+    except OverflowError:
+        return _MAX_UTC if delta >= timedelta(0) else _MIN_UTC
+    if result > _MAX_UTC:
+        return _MAX_UTC
+    if result < _MIN_UTC:
+        return _MIN_UTC
+    return result
+
+
 def _safe_subtract_timedelta(ref: datetime, delta: timedelta) -> datetime:
     try:
         result = ref - delta
     except OverflowError:
+        return _MIN_UTC if delta >= timedelta(0) else _MAX_UTC
+    if result < _MIN_UTC:
         return _MIN_UTC
-    return result if result >= _MIN_UTC else _MIN_UTC
+    if result > _MAX_UTC:
+        return _MAX_UTC
+    return result
 
 
 def _strip_spans(query: str, spans: Sequence[tuple[int, int]]) -> str:
@@ -266,7 +287,9 @@ def parse_temporal_query(
     ] = []
 
     # 1. Explicit date/datetime range: "between YYYY-MM-DD[...] and YYYY-MM-DD[...]"
-    for m in _BETWEEN_RE.finditer(query):
+    for idx_m, m in enumerate(_BETWEEN_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         parsed_start = _parse_iso_timestamp(m.group("start"))
         parsed_end = _parse_iso_timestamp(m.group("end"))
         if parsed_start is not None and parsed_end is not None:
@@ -277,29 +300,37 @@ def parse_temporal_query(
                 start_has_time, end_has_time = end_has_time, start_has_time
             if end_has_time:
                 end_excl = (
-                    end_dt + timedelta(microseconds=1) if end_dt == start_dt else end_dt
+                    _safe_add_timedelta(end_dt, timedelta(microseconds=1))
+                    if end_dt == start_dt
+                    else end_dt
                 )
                 valid_at = end_dt
             else:
-                end_excl = end_dt + timedelta(days=1)
-                valid_at = end_excl - timedelta(seconds=1)
+                end_excl = _safe_add_timedelta(end_dt, timedelta(days=1))
+                valid_at = _safe_subtract_timedelta(end_excl, timedelta(seconds=1))
             candidates.append(
                 (100, 0.98, m.span(), m.group(0), valid_at, start_dt, end_excl)
             )
 
     # 2. Lower-bounded: "since YYYY-MM-DD[...]" / "after YYYY-MM-DD[...]"
-    for m in _SINCE_RE.finditer(query):
+    for idx_m, m in enumerate(_SINCE_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         parsed = _parse_iso_timestamp(m.group("date"))
         if parsed is not None:
             dt, has_time = parsed
             prep = m.group("prep").casefold()
             start_dt = (
-                dt + timedelta(days=1) if (prep == "after" and not has_time) else dt
+                _safe_add_timedelta(dt, timedelta(days=1))
+                if (prep == "after" and not has_time)
+                else dt
             )
             candidates.append((95, 0.95, m.span(), m.group(0), ref, start_dt, None))
 
     # 3. Upper-bounded: "before YYYY-MM-DD[...]" / "until YYYY-MM-DD[...]"
-    for m in _BEFORE_RE.finditer(query):
+    for idx_m, m in enumerate(_BEFORE_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         parsed = _parse_iso_timestamp(m.group("date"))
         if parsed is not None:
             dt, has_time = parsed
@@ -308,12 +339,18 @@ def parse_temporal_query(
                 end_dt = dt
                 valid_at = dt
             else:
-                end_dt = dt + timedelta(days=1) if prep == "until" else dt
-                valid_at = end_dt - timedelta(seconds=1)
+                end_dt = (
+                    _safe_add_timedelta(dt, timedelta(days=1))
+                    if prep == "until"
+                    else dt
+                )
+                valid_at = _safe_subtract_timedelta(end_dt, timedelta(seconds=1))
             candidates.append((95, 0.95, m.span(), m.group(0), valid_at, None, end_dt))
 
     # 4. Explicit month + year: "in March 2026"
-    for m in _IN_MONTH_YEAR_RE.finditer(query):
+    for idx_m, m in enumerate(_IN_MONTH_YEAR_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         month = _MONTHS[m.group("month").casefold()]
         year = int(m.group("year"))
         if 1900 <= year <= 2200:
@@ -329,14 +366,16 @@ def parse_temporal_query(
                     0.95,
                     m.span(),
                     m.group(0),
-                    end_dt - timedelta(seconds=1),
+                    _safe_subtract_timedelta(end_dt, timedelta(seconds=1)),
                     start_dt,
                     end_dt,
                 )
             )
 
     # 5. Quarter + year: "in Q1 2026"
-    for m in _QUARTER_YEAR_RE.finditer(query):
+    for idx_m, m in enumerate(_QUARTER_YEAR_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         quarter = int(m.group("quarter"))
         year = int(m.group("year"))
         if 1900 <= year <= 2200:
@@ -353,27 +392,31 @@ def parse_temporal_query(
                     0.95,
                     m.span(),
                     m.group(0),
-                    end_dt - timedelta(seconds=1),
+                    _safe_subtract_timedelta(end_dt, timedelta(seconds=1)),
                     start_dt,
                     end_dt,
                 )
             )
 
     # 6. Single explicit ISO date/datetime: "on 2026-03-15" / "2026-03-15T10:30:00Z"
-    for m in _ON_DATE_RE.finditer(query):
+    for idx_m, m in enumerate(_ON_DATE_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         parsed = _parse_iso_timestamp(m.group("date"))
         if parsed is not None:
             dt, has_time = parsed
             if has_time:
-                end_dt = dt + timedelta(seconds=1)
+                end_dt = _safe_add_timedelta(dt, timedelta(seconds=1))
                 valid_at = dt
             else:
-                end_dt = dt + timedelta(days=1)
-                valid_at = end_dt - timedelta(seconds=1)
+                end_dt = _safe_add_timedelta(dt, timedelta(days=1))
+                valid_at = _safe_subtract_timedelta(end_dt, timedelta(seconds=1))
             candidates.append((85, 0.95, m.span(), m.group(0), valid_at, dt, end_dt))
 
     # 7. Relative explicit count: "last 7 days" / "past 3 months" / "last 3650 years"
-    for m in _LAST_N_UNITS_RE.finditer(query):
+    for idx_m, m in enumerate(_LAST_N_UNITS_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         count = int(m.group("count"))
         unit = m.group("unit").casefold().rstrip("s")
         if count >= 1:
@@ -388,7 +431,9 @@ def parse_temporal_query(
             candidates.append((80, 0.90, m.span(), m.group(0), ref, start_dt, ref))
 
     # 8. Relative offset ago: "3 days ago" / "3650 years ago"
-    for m in _N_UNITS_AGO_RE.finditer(query):
+    for idx_m, m in enumerate(_N_UNITS_AGO_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         count = int(m.group("count"))
         unit = m.group("unit").casefold().rstrip("s")
         if count >= 1:
@@ -409,12 +454,14 @@ def parse_temporal_query(
                     m.group(0),
                     anchor,
                     anchor_day,
-                    anchor_day + timedelta(days=1),
+                    _safe_add_timedelta(anchor_day, timedelta(days=1)),
                 )
             )
 
     # 9. Named relative period: "last week" / "last month" / "last year"
-    for m in _LAST_PERIOD_RE.finditer(query):
+    for idx_m, m in enumerate(_LAST_PERIOD_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         unit = m.group("unit").casefold()
         if unit == "week":
             start_dt = _safe_subtract_timedelta(ref, timedelta(days=7))
@@ -425,7 +472,9 @@ def parse_temporal_query(
         candidates.append((70, 0.85, m.span(), m.group(0), ref, start_dt, ref))
 
     # 10. Current period: "this week" / "this month" / "this year"
-    for m in _THIS_PERIOD_RE.finditer(query):
+    for idx_m, m in enumerate(_THIS_PERIOD_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         unit = m.group("unit").casefold()
         if unit == "week":
             start_dt = _safe_subtract_timedelta(
@@ -438,7 +487,9 @@ def parse_temporal_query(
         candidates.append((65, 0.85, m.span(), m.group(0), ref, start_dt, ref))
 
     # 11. Today / Yesterday
-    for m in _TODAY_YESTERDAY_RE.finditer(query):
+    for idx_m, m in enumerate(_TODAY_YESTERDAY_RE.finditer(query)):
+        if idx_m >= _MAX_TEMPORAL_CANDIDATES:
+            break
         word = m.group("word").casefold()
         if word == "today":
             candidates.append(
@@ -449,7 +500,7 @@ def parse_temporal_query(
                     m.group(0),
                     ref,
                     day_start,
-                    day_start + timedelta(days=1),
+                    _safe_add_timedelta(day_start, timedelta(days=1)),
                 )
             )
         else:
@@ -460,7 +511,7 @@ def parse_temporal_query(
                     0.85,
                     m.span(),
                     m.group(0),
-                    day_start - timedelta(seconds=1),
+                    _safe_subtract_timedelta(day_start, timedelta(seconds=1)),
                     yest_start,
                     day_start,
                 )
@@ -477,7 +528,8 @@ def parse_temporal_query(
             confidence=0.0,
         )
 
-    # Greedily select non-overlapping matches by priority, confidence, span length.
+    # Greedily select non-overlapping matches by priority, confidence, span length
+    # using bisect on sorted accepted spans so overlap checks stay O(log M).
     candidates.sort(
         key=lambda item: (-item[0], -item[1], -(item[2][1] - item[2][0]), item[2][0])
     )
@@ -492,9 +544,22 @@ def parse_temporal_query(
             datetime | None,
         ]
     ] = []
+    accepted_starts: list[int] = []
+    accepted_spans: list[tuple[int, int]] = []
     for cand in candidates:
-        if any(_spans_overlap(cand[2], prev[2]) for prev in accepted):
+        if len(accepted) >= _MAX_TEMPORAL_CANDIDATES:
+            break
+        span = cand[2]
+        pos = bisect.bisect_left(accepted_starts, span[0])
+        overlaps = False
+        if pos > 0 and _spans_overlap(span, accepted_spans[pos - 1]):
+            overlaps = True
+        elif pos < len(accepted_spans) and _spans_overlap(span, accepted_spans[pos]):
+            overlaps = True
+        if overlaps:
             continue
+        accepted_starts.insert(pos, span[0])
+        accepted_spans.insert(pos, span)
         accepted.append(cand)
 
     # Combine compatible bounds from ALL accepted phrases by intersecting their
@@ -531,7 +596,7 @@ def parse_temporal_query(
             if cand_start == cand_end:
                 # Degenerate point intersection: clamp the upper bound one
                 # microsecond up so window_start < window_end always holds.
-                cand_end = cand_start + timedelta(microseconds=1)
+                cand_end = _safe_add_timedelta(cand_start, timedelta(microseconds=1))
         if (
             win_end is None
             and e_end is not None
@@ -548,7 +613,10 @@ def parse_temporal_query(
         and win_start < win_end
     ):
         # Keep the anchor point inside the half-open valid window.
-        valid_at = min(max(valid_at, win_start), win_end - timedelta(microseconds=1))
+        valid_at = min(
+            max(valid_at, win_start),
+            _safe_subtract_timedelta(win_end, timedelta(microseconds=1)),
+        )
 
     accepted_by_pos = sorted(accepted, key=lambda item: item[2][0])
     spans = [item[2] for item in accepted_by_pos]
@@ -669,6 +737,92 @@ def _sql_equals_expr(
     )
 
 
+def _validate_filter_op(op: str, value: Any) -> None:
+    if op in ("$eq", "$ne"):
+        _validate_scalar(value, op=op)
+        return
+    if op == "$exists":
+        if not isinstance(value, bool):
+            raise ValueError("$exists value must be a boolean")
+        return
+    if op == "$in":
+        if not isinstance(value, (list, tuple)) or isinstance(value, (str, bytes)):
+            raise ValueError("$in value must be a list or tuple of scalars")
+        if len(value) > _MAX_IN_ITEMS:
+            raise ValueError(f"$in exceeds maximum item count of {_MAX_IN_ITEMS}")
+        for item in value:
+            _validate_scalar(item, op="$in")
+        return
+    if op in _COMPARISON_OPS:
+        _validate_comparable(value, op=op)
+        return
+    raise ValueError(f"Unsupported metadata filter operator: {op!r}")
+
+
+def _validate_filter_ast(
+    spec: Mapping[str, Any], *, depth: int = 0, clause_counter: list[int] | None = None
+) -> None:
+    """Validate the full metadata filter AST, nesting depth, and clause budget."""
+    if clause_counter is None:
+        clause_counter = [0]
+    if depth > _MAX_FILTER_DEPTH:
+        raise ValueError(
+            f"Metadata filter exceeds maximum nesting depth of {_MAX_FILTER_DEPTH}"
+        )
+    if not isinstance(spec, Mapping):
+        raise ValueError("Metadata filter specification must be a mapping")
+    if not spec:
+        return
+
+    for key, val in spec.items():
+        if not isinstance(key, str):
+            raise ValueError("Metadata filter keys must be strings")
+        clause_counter[0] += 1
+        if clause_counter[0] > _MAX_FILTER_CLAUSES:
+            raise ValueError(
+                f"Metadata filter exceeds maximum clause budget of {_MAX_FILTER_CLAUSES}"
+            )
+
+        if key in _LOGICAL_OPS:
+            if (
+                not isinstance(val, (list, tuple))
+                or isinstance(val, (str, bytes))
+                or not val
+            ):
+                raise ValueError(f"{key} requires a non-empty list of sub-filters")
+            for sub in val:
+                _validate_filter_ast(
+                    sub, depth=depth + 1, clause_counter=clause_counter
+                )
+            continue
+
+        if key.startswith("$"):
+            raise ValueError(f"Unsupported top-level metadata operator: {key!r}")
+
+        field_path = _validate_field_path(key)
+        if isinstance(val, Mapping):
+            if not val:
+                raise ValueError(
+                    f"Operator mapping for field {field_path!r} must not be empty"
+                )
+            first_op = True
+            for op, op_val in val.items():
+                if not first_op:
+                    clause_counter[0] += 1
+                    if clause_counter[0] > _MAX_FILTER_CLAUSES:
+                        raise ValueError(
+                            f"Metadata filter exceeds maximum clause budget of {_MAX_FILTER_CLAUSES}"
+                        )
+                first_op = False
+                if not isinstance(op, str) or op not in _FIELD_OPS:
+                    raise ValueError(
+                        f"Unsupported operator {op!r} for field {field_path!r}"
+                    )
+                _validate_filter_op(op, op_val)
+        else:
+            _validate_filter_op("$eq", val)
+
+
 def _compile_field_op(
     col: str, path: str, op: str, value: Any
 ) -> tuple[str, tuple[Any, ...]]:
@@ -693,15 +847,54 @@ def _compile_field_op(
     if op == "$in":
         if not isinstance(value, (list, tuple)) or isinstance(value, (str, bytes)):
             raise ValueError("$in value must be a list or tuple of scalars")
+        if len(value) > _MAX_IN_ITEMS:
+            raise ValueError(f"$in exceeds maximum item count of {_MAX_IN_ITEMS}")
         if not value:
             return "(1 = 0)", ()
-        branches: list[str] = []
-        params: list[Any] = []
+        text_vals: list[str] = []
+        num_vals: list[int | float] = []
+        has_null = False
+        has_true = False
+        has_false = False
         for item in value:
             _validate_scalar(item, op="$in")
-            b_sql, b_params = _sql_equals_expr(col, json_path, item)
-            branches.append(b_sql)
-            params.extend(b_params)
+            if item is None:
+                has_null = True
+            elif isinstance(item, bool):
+                if item:
+                    has_true = True
+                else:
+                    has_false = True
+            elif isinstance(item, (int, float)):
+                num_vals.append(item)
+            else:
+                text_vals.append(item)
+
+        branches: list[str] = []
+        params: list[Any] = []
+        if text_vals:
+            placeholders = ", ".join("?" for _ in text_vals)
+            branches.append(
+                f"COALESCE(json_type({col}, '{json_path}') = 'text' "
+                f"AND json_extract({col}, '{json_path}') IN ({placeholders}), 0)"
+            )
+            params.extend(text_vals)
+        if num_vals:
+            placeholders = ", ".join("?" for _ in num_vals)
+            branches.append(
+                f"COALESCE(json_type({col}, '{json_path}') IN ('integer', 'real') "
+                f"AND json_extract({col}, '{json_path}') IN ({placeholders}), 0)"
+            )
+            params.extend(num_vals)
+        if has_null:
+            branches.append(f"COALESCE(json_type({col}, '{json_path}') = 'null', 0)")
+        if has_true:
+            branches.append(f"COALESCE(json_type({col}, '{json_path}') = 'true', 0)")
+        if has_false:
+            branches.append(f"COALESCE(json_type({col}, '{json_path}') = 'false', 0)")
+
+        if len(branches) == 1:
+            return branches[0], tuple(params)
         return "(" + " OR ".join(branches) + ")", tuple(params)
 
     if op in _COMPARISON_OPS:
@@ -797,6 +990,7 @@ def compile_metadata_filter(
     injection.
     """
     valid_col = _validate_column(column)
+    _validate_filter_ast(filter_spec)
     return _compile_node(valid_col, filter_spec, depth=0)
 
 
@@ -928,6 +1122,7 @@ def matches_metadata(
 
     Mirrors the exact semantics of :func:`compile_metadata_filter`.
     """
+    _validate_filter_ast(filter_spec)
     meta: Mapping[str, Any] = {} if metadata is None else metadata
     return _eval_node(meta, filter_spec, depth=0)
 

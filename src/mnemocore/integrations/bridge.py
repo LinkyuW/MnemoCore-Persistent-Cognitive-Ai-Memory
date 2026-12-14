@@ -27,6 +27,10 @@ class IntegrationPolicy:
             or not 1 <= self.max_context_tokens <= 100_000
         ):
             raise IntegrationError("max_context_tokens must be between 1 and 100000")
+        if not isinstance(self.include_ancestors, bool):
+            raise IntegrationError("include_ancestors must be a boolean")
+        if not isinstance(self.allow_writes, bool):
+            raise IntegrationError("allow_writes must be a boolean")
 
 
 class AgentMemoryBridge:
@@ -48,21 +52,31 @@ class AgentMemoryBridge:
         token_budget: Optional[int] = None,
         include_ancestors: Optional[bool] = None,
     ) -> Any:
-        budget = self.policy.max_context_tokens if token_budget is None else token_budget
+        budget = (
+            self.policy.max_context_tokens if token_budget is None else token_budget
+        )
         if not isinstance(budget, int) or isinstance(budget, bool):
             raise IntegrationError("token_budget must be an integer")
         if not 1 <= budget <= self.policy.max_context_tokens:
             raise IntegrationError(
                 f"token_budget must be between 1 and {self.policy.max_context_tokens}"
             )
+        if include_ancestors is not None:
+            if not isinstance(include_ancestors, bool):
+                raise IntegrationError("include_ancestors must be a boolean")
+            if include_ancestors and not self.policy.include_ancestors:
+                raise IntegrationError(
+                    "include_ancestors=True is disallowed by integration policy"
+                )
+        effective_include_ancestors = (
+            self.policy.include_ancestors
+            if include_ancestors is None
+            else include_ancestors
+        )
         return await self.memory.compile_context(
             query,
             token_budget=budget,
-            include_ancestors=(
-                self.policy.include_ancestors
-                if include_ancestors is None
-                else include_ancestors
-            ),
+            include_ancestors=effective_include_ancestors,
         )
 
     async def remember(
@@ -79,8 +93,12 @@ class AgentMemoryBridge:
             kwargs["metadata"] = metadata
         return await self.memory.remember(content, **kwargs)
 
-    async def observe(self, content: str, *, metadata: Optional[dict[str, Any]] = None) -> Any:
-        return await self.remember(content, kind=MemoryKind.OBSERVATION, metadata=metadata)
+    async def observe(
+        self, content: str, *, metadata: Optional[dict[str, Any]] = None
+    ) -> Any:
+        return await self.remember(
+            content, kind=MemoryKind.OBSERVATION, metadata=metadata
+        )
 
     async def finish(
         self,
@@ -91,6 +109,28 @@ class AgentMemoryBridge:
         notes: Optional[str] = None,
     ) -> Any:
         self._ensure_writes()
+        if not isinstance(session, MemorySession):
+            raise IntegrationError("session must be a MemorySession instance")
+        if (
+            not hasattr(self.memory, "_store")
+            or session._store is not self.memory._store
+        ):
+            raise IntegrationError(
+                "session does not belong to this bridge's memory store"
+            )
+        if not hasattr(self.memory, "_scope"):
+            raise IntegrationError("bridge memory does not expose a scope")
+        bridge_scope = self.memory._scope
+        session_scope = session._scope
+        if (
+            session_scope.tenant_id != bridge_scope.tenant_id
+            or session_scope.user_id != bridge_scope.user_id
+            or session_scope.agent_id != bridge_scope.agent_id
+            or session_scope.project_id != bridge_scope.project_id
+        ):
+            raise IntegrationError(
+                "session scope does not match this bridge's memory scope"
+            )
         return await session.finish(outcome=outcome, reward=reward, notes=notes)
 
     def _ensure_writes(self) -> None:

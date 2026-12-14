@@ -18,6 +18,8 @@ from .models import (
     MemoryStatus,
     RecallResult,
     _coerce_enum,
+    _is_probability,
+    _reject_surrogates,
 )
 
 if TYPE_CHECKING:
@@ -26,6 +28,7 @@ if TYPE_CHECKING:
     from .hashchain import ChainVerificationResult
     from .manifest import StoreManifest
     from .portable import ImportReport
+    from .provenance import DownstreamBlastRadius, SourceTrust
     from .utility import OutcomeSource, PrunePolicy, UtilityStats
 
 
@@ -41,12 +44,9 @@ class MemoryWrite:
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not self.content.strip():
             raise ValidationError("content must not be blank")
+        _reject_surrogates(self.content, "content")
         object.__setattr__(self, "kind", _coerce_enum(self.kind, MemoryKind, "kind"))
-        if (
-            isinstance(self.confidence, bool)
-            or not isinstance(self.confidence, (int, float))
-            or not 0.0 <= self.confidence <= 1.0
-        ):
+        if not _is_probability(self.confidence):
             raise ValidationError("confidence must be between 0 and 1")
         if self.metadata is not None and not isinstance(self.metadata, Mapping):
             raise ValidationError("metadata must be a mapping")
@@ -166,6 +166,27 @@ class MemoryStore(Protocol):
         reason: Optional[str] = None,
     ) -> MemoryRecord: ...
 
+    async def remember_derived(
+        self,
+        scope: MemoryScope,
+        content: str,
+        *,
+        source_memory_ids: Sequence[str],
+        kind: MemoryKind = MemoryKind.SUMMARY,
+        requested_trust: SourceTrust = ...,
+        origin: str | None = None,
+        caveats: Sequence[str] = (),
+        metadata: Optional[Mapping[str, Any]] = None,
+        confidence: float = 1.0,
+        idempotency_key: Optional[str] = None,
+    ) -> MemoryRecord: ...
+
+    async def trace_downstream(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+    ) -> DownstreamBlastRadius: ...
+
     async def rebuild(self, scope: MemoryScope) -> int: ...
 
     async def erase(
@@ -185,6 +206,8 @@ class MemoryStore(Protocol):
         description: str = "",
         char_limit: int = 4000,
         read_only: bool = False,
+        owner_agent_id: str | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock: ...
 
     async def get_block(
@@ -206,6 +229,7 @@ class MemoryStore(Protocol):
         *,
         separator: str = "\n",
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock: ...
 
     async def replace_block(
@@ -216,22 +240,32 @@ class MemoryStore(Protocol):
         new_text: str,
         *,
         expected_version: int | None = None,
+        caller_agent_id: str | None = None,
     ) -> MemoryBlock: ...
 
     async def delete_block(
         self,
         scope: MemoryScope,
         label: str,
+        *,
+        caller_agent_id: str | None = None,
     ) -> bool: ...
 
     async def verify_chain(
         self,
         scope: MemoryScope,
+        *,
+        hmac_key: bytes | str | None = None,
+        expected_head_hash: str | None = None,
+        expected_head_seq: int | None = None,
+        verify_triggers: bool = True,
     ) -> ChainVerificationResult: ...
 
     async def manifest(
         self,
         scope: MemoryScope,
+        *,
+        hmac_key: bytes | str | None = None,
     ) -> StoreManifest: ...
 
     async def export_bundle(
@@ -240,6 +274,8 @@ class MemoryStore(Protocol):
         *,
         include_blocks: bool = True,
         include_utility: bool = True,
+        allow_secrets: bool = False,
+        signing_key: bytes | str | None = None,
     ) -> dict[str, Any]: ...
 
     async def import_bundle(
@@ -249,6 +285,9 @@ class MemoryStore(Protocol):
         *,
         admission_filter: AdmissionFilter | None = None,
         trust_ledger: bool = False,
+        allow_rescope: bool = False,
+        allow_secrets: bool = False,
+        signing_key: bytes | str | None = None,
     ) -> ImportReport: ...
 
     async def record_outcome(

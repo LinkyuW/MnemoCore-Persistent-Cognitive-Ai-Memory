@@ -10,9 +10,33 @@ from typing import Any
 
 from .errors import ValidationError
 
+_MAX_DEPTH = 100
 
-def _normalize_value(value: Any, path: str = "$") -> Any:
-    if value is None or isinstance(value, (str, bool)):
+
+def _reject_surrogates(value: str, path: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as error:
+        raise ValidationError(
+            f"canonical JSON rejects lone UTF-16 surrogate at {path}"
+        ) from error
+
+
+def _normalize_value(
+    value: Any,
+    path: str = "$",
+    *,
+    _depth: int = 0,
+    _ancestors: frozenset[int] = frozenset(),
+) -> Any:
+    if _depth > _MAX_DEPTH:
+        raise ValidationError(
+            f"canonical JSON exceeds maximum nesting depth of {_MAX_DEPTH} at {path}"
+        )
+    if value is None or isinstance(value, bool):
+        return value
+    if isinstance(value, str):
+        _reject_surrogates(value, path)
         return value
     if isinstance(value, int):
         return value
@@ -21,18 +45,33 @@ def _normalize_value(value: Any, path: str = "$") -> Any:
             raise ValidationError(f"canonical JSON rejects non-finite float at {path}")
         # Normalize negative zero to positive zero for deterministic digests.
         return 0.0 if value == 0.0 else value
-    if isinstance(value, Mapping):
-        normalized: dict[str, Any] = {}
-        for key, item in value.items():
-            if not isinstance(key, str):
-                raise ValidationError(
-                    f"canonical JSON object keys must be strings at {path}"
+    if isinstance(value, (Mapping, list, tuple)):
+        if id(value) in _ancestors:
+            raise ValidationError(f"canonical JSON rejects cyclic reference at {path}")
+        next_ancestors = _ancestors | {id(value)}
+        if isinstance(value, Mapping):
+            normalized: dict[str, Any] = {}
+            for key, item in value.items():
+                if not isinstance(key, str):
+                    raise ValidationError(
+                        f"canonical JSON object keys must be strings at {path}"
+                    )
+                _reject_surrogates(key, f"{path}.<key>")
+                normalized[key] = _normalize_value(
+                    item,
+                    f"{path}.{key}",
+                    _depth=_depth + 1,
+                    _ancestors=next_ancestors,
                 )
-            normalized[key] = _normalize_value(item, f"{path}.{key}")
-        return normalized
-    if isinstance(value, (list, tuple)):
+            return normalized
         return [
-            _normalize_value(item, f"{path}[{idx}]") for idx, item in enumerate(value)
+            _normalize_value(
+                item,
+                f"{path}[{idx}]",
+                _depth=_depth + 1,
+                _ancestors=next_ancestors,
+            )
+            for idx, item in enumerate(value)
         ]
     raise ValidationError(
         f"canonical JSON does not support value of type {type(value).__name__} at {path}"
@@ -88,7 +127,7 @@ def canonical_loads(raw: str | bytes) -> Any:
         )
     except ValidationError:
         raise
-    except (json.JSONDecodeError, ValueError) as error:
+    except (json.JSONDecodeError, ValueError, RecursionError) as error:
         raise ValidationError(f"invalid canonical JSON: {error}") from error
     return _normalize_value(parsed)
 
