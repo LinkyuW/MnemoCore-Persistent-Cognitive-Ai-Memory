@@ -5,7 +5,7 @@ from __future__ import annotations
 import builtins
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Optional, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
 from .erasure import ErasureReceipt
 from .models import (
@@ -17,6 +17,14 @@ from .models import (
     MemoryStatus,
     RecallResult,
 )
+
+if TYPE_CHECKING:
+    from .admission import AdmissionFilter
+    from .blocks import MemoryBlock
+    from .hashchain import ChainVerificationResult
+    from .manifest import StoreManifest
+    from .portable import ImportReport
+    from .utility import OutcomeSource, PrunePolicy, UtilityStats
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,5 +157,118 @@ class MemoryStore(Protocol):
         *,
         cascade: bool = False,
     ) -> ErasureReceipt: ...
+
+    async def upsert_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+        value: str,
+        *,
+        description: str = "",
+        char_limit: int = 4000,
+        read_only: bool = False,
+    ) -> MemoryBlock: ...
+
+    async def get_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+    ) -> MemoryBlock | None: ...
+
+    async def list_blocks(
+        self,
+        scope: MemoryScope,
+    ) -> builtins.list[MemoryBlock]: ...
+
+    async def append_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+        text: str,
+        *,
+        separator: str = "\n",
+        expected_version: int | None = None,
+    ) -> MemoryBlock: ...
+
+    async def replace_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+        old_text: str,
+        new_text: str,
+        *,
+        expected_version: int | None = None,
+    ) -> MemoryBlock: ...
+
+    async def delete_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+    ) -> bool: ...
+
+    async def verify_chain(
+        self,
+        scope: MemoryScope,
+    ) -> ChainVerificationResult: ...
+
+    async def manifest(
+        self,
+        scope: MemoryScope,
+    ) -> StoreManifest: ...
+
+    async def export_bundle(
+        self,
+        scope: MemoryScope,
+        *,
+        include_blocks: bool = True,
+        include_utility: bool = True,
+    ) -> dict[str, Any]: ...
+
+    async def import_bundle(
+        self,
+        scope: MemoryScope,
+        bundle: Mapping[str, Any],
+        *,
+        admission_filter: AdmissionFilter | None = None,
+        trust_ledger: bool = False,
+    ) -> ImportReport: ...
+
+    async def record_outcome(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        task_id: str,
+        delta: float,
+        *,
+        source: OutcomeSource = ...,
+        situation_key: str = "",
+        model_id: str = "",
+        agent_id: str = "",
+        verdict: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        policy: PrunePolicy | None = None,
+    ) -> bool: ...
+
+    async def utility_stats(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+    ) -> UtilityStats: ...
+
+    async def hidden_for(
+        self,
+        scope: MemoryScope,
+        model_id: str,
+        memory_ids: Sequence[str] | None = None,
+        *,
+        policy: PrunePolicy | None = None,
+    ) -> set[str]: ...
+
+    async def unretire(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        model_id: str | None = None,
+    ) -> None: ...
 
     async def close(self) -> None: ...

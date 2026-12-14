@@ -24,18 +24,35 @@ from typing import Any
 
 import psutil
 
-from mnemocore.agent_memory import AgentMemory, MemoryKind, MemoryScope
+REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
+_SRC_ROOT = REPOSITORY_ROOT / "src"
+if _SRC_ROOT.is_dir() and str(_SRC_ROOT) not in sys.path:
+    sys.path.insert(0, str(_SRC_ROOT))
+
+from mnemocore.agent_memory import AgentMemory, MemoryKind, MemoryScope  # noqa: E402
 
 SEED = 1729
 SCHEMA_VERSION = 1
-REPOSITORY_ROOT = Path(__file__).resolve().parent.parent
 
-_WORKER_ENV_ALLOWLIST = frozenset({
-    "PATH", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC",
-    "TEMP", "TMP", "TMPDIR", "HOME", "USERPROFILE",
-    "LANG", "LC_ALL", "LC_CTYPE",
-    "VIRTUAL_ENV", "CONDA_PREFIX", "CONDA_DEFAULT_ENV",
-})
+_WORKER_ENV_ALLOWLIST = frozenset(
+    {
+        "PATH",
+        "SYSTEMROOT",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "TEMP",
+        "TMP",
+        "TMPDIR",
+        "HOME",
+        "USERPROFILE",
+        "LANG",
+        "LC_ALL",
+        "LC_CTYPE",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "CONDA_DEFAULT_ENV",
+    }
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -76,7 +93,9 @@ def build_corpus(count: int, seed: int = SEED) -> list[str]:
 
 
 def corpus_sha256(corpus: list[str]) -> str:
-    encoded = json.dumps(corpus, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+    encoded = json.dumps(corpus, ensure_ascii=False, separators=(",", ":")).encode(
+        "utf-8"
+    )
     return hashlib.sha256(encoded).hexdigest()
 
 
@@ -225,9 +244,19 @@ def _checkpoint_and_pragmas(path: Path) -> tuple[dict[str, Any], dict[str, int]]
         connection.execute("PRAGMA journal_mode=WAL")
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=10000")
-        names = ("journal_mode", "synchronous", "foreign_keys", "page_size", "cache_size")
-        values = {name: connection.execute(f"PRAGMA {name}").fetchone()[0] for name in names}
-        checkpoint_row = connection.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+        names = (
+            "journal_mode",
+            "synchronous",
+            "foreign_keys",
+            "page_size",
+            "cache_size",
+        )
+        values = {
+            name: connection.execute(f"PRAGMA {name}").fetchone()[0] for name in names
+        }
+        checkpoint_row = connection.execute(
+            "PRAGMA wal_checkpoint(TRUNCATE)"
+        ).fetchone()
     checkpoint = dict(zip(("busy", "log", "checkpointed"), map(int, checkpoint_row)))
     _validate_checkpoint(checkpoint)
     return values, checkpoint
@@ -236,8 +265,12 @@ def _checkpoint_and_pragmas(path: Path) -> tuple[dict[str, Any], dict[str, int]]
 def _sqlite_sizes(path: Path) -> dict[str, int]:
     sizes = {
         "main": path.stat().st_size,
-        "wal": Path(f"{path}-wal").stat().st_size if Path(f"{path}-wal").exists() else 0,
-        "shm": Path(f"{path}-shm").stat().st_size if Path(f"{path}-shm").exists() else 0,
+        "wal": (
+            Path(f"{path}-wal").stat().st_size if Path(f"{path}-wal").exists() else 0
+        ),
+        "shm": (
+            Path(f"{path}-shm").stat().st_size if Path(f"{path}-shm").exists() else 0
+        ),
     }
     sizes["total"] = sum(sizes.values())
     return sizes
@@ -286,10 +319,14 @@ async def _worker(config: BenchmarkConfig) -> dict[str, Any]:
                 elapsed, results = await _timed(memory.recall("unique0000", limit=10))
                 latencies["lexical_hit"].append(elapsed)
                 scenario_results["hit"] = results
-                elapsed, results = await _timed(memory.recall("absenttokenzz", limit=10))
+                elapsed, results = await _timed(
+                    memory.recall("absenttokenzz", limit=10)
+                )
                 latencies["lexical_miss"].append(elapsed)
                 scenario_results["miss"] = results
-                elapsed, results = await _timed(memory.recall("selectiveeven", limit=10))
+                elapsed, results = await _timed(
+                    memory.recall("selectiveeven", limit=10)
+                )
                 latencies["lexical_selectivity"].append(elapsed)
                 scenario_results["selectivity"] = results
 
@@ -303,9 +340,9 @@ async def _worker(config: BenchmarkConfig) -> dict[str, Any]:
                 "Generic timeline replacement timelinesignal",
                 effective_at="2026-02-01T00:00:00Z",
             )
-            known_after = replacement.updated_at.isoformat(timespec="microseconds").replace(
-                "+00:00", "Z"
-            )
+            known_after = replacement.updated_at.isoformat(
+                timespec="microseconds"
+            ).replace("+00:00", "Z")
             timeline_ok = True
             for _ in range(config.recall_operations):
                 elapsed, before = await _timed(
@@ -344,7 +381,13 @@ async def _worker(config: BenchmarkConfig) -> dict[str, Any]:
                 "context_receipted": all(
                     any(
                         item.receipt.evidence_ids
-                        for level in (pack.core, pack.working, pack.episodic, pack.semantic, pack.procedural)
+                        for level in (
+                            pack.core,
+                            pack.working,
+                            pack.episodic,
+                            pack.semantic,
+                            pack.procedural,
+                        )
                         for item in level
                     )
                     for pack in packs
@@ -418,7 +461,9 @@ def _resource_summary(runs: list[dict[str, Any]]) -> dict[str, Any]:
     return result
 
 
-def run_baseline(config: BenchmarkConfig, *, output_path: Path | None = None) -> dict[str, Any]:
+def run_baseline(
+    config: BenchmarkConfig, *, output_path: Path | None = None
+) -> dict[str, Any]:
     corpus = build_corpus(config.corpus_size, config.seed)
     runs = []
     worker_environment = {
@@ -426,6 +471,18 @@ def run_baseline(config: BenchmarkConfig, *, output_path: Path | None = None) ->
         for key, value in os.environ.items()
         if key in _WORKER_ENV_ALLOWLIST or key.startswith("PYTHON")
     }
+    src_dir = str(REPOSITORY_ROOT / "src")
+    repo_dir = str(REPOSITORY_ROOT)
+    existing_pythonpath = [
+        entry
+        for entry in worker_environment.get("PYTHONPATH", "").split(os.pathsep)
+        if entry
+    ]
+    pythonpath_entries: list[str] = []
+    for entry in (src_dir, repo_dir, *existing_pythonpath):
+        if entry not in pythonpath_entries:
+            pythonpath_entries.append(entry)
+    worker_environment["PYTHONPATH"] = os.pathsep.join(pythonpath_entries)
     worker_environment["MNEMOCORE_TELEMETRY"] = "0"
     worker_environment["PYTHONDONTWRITEBYTECODE"] = "1"
     worker_environment["PYTHONIOENCODING"] = "utf-8"
@@ -454,20 +511,28 @@ def run_baseline(config: BenchmarkConfig, *, output_path: Path | None = None) ->
     }
     if output_path is not None:
         output_path.parent.mkdir(parents=True, exist_ok=True)
-        output_path.write_text(json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        output_path.write_text(
+            json.dumps(result, indent=2, sort_keys=True) + "\n", encoding="utf-8"
+        )
     return result
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--worker", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument("--output", type=Path, default=Path("benchmark_results/agent_memory.json"))
+    parser.add_argument(
+        "--output", type=Path, default=Path("benchmark_results/agent_memory.json")
+    )
     parser.add_argument("--repetitions", type=int, default=5)
     parser.add_argument("--smoke", action="store_true")
     args = parser.parse_args(argv)
     if args.worker:
         config = BenchmarkConfig(**json.loads(sys.stdin.read()))
-        print(json.dumps(asyncio.run(_network_denied_worker(config)), separators=(",", ":")))
+        print(
+            json.dumps(
+                asyncio.run(_network_denied_worker(config)), separators=(",", ":")
+            )
+        )
         return 0
     config = (
         BenchmarkConfig(
@@ -482,7 +547,11 @@ def main(argv: list[str] | None = None) -> int:
         else BenchmarkConfig(repetitions=args.repetitions)
     )
     result = run_baseline(config, output_path=args.output)
-    print(json.dumps({"output": str(args.output), "runs": len(result["runs"])}, sort_keys=True))
+    print(
+        json.dumps(
+            {"output": str(args.output), "runs": len(result["runs"])}, sort_keys=True
+        )
+    )
     return 0
 
 

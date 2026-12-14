@@ -310,3 +310,21 @@ def test_hybrid_retriever_with_prebuilt_fts_index_and_sync_agent_memory(
 
     assert not resp.abstained
     assert resp.results[0].memory.id == m1.id
+
+
+@pytest.mark.parametrize("use_fts5", [True, False])
+def test_scoped_fts_index_rebuild_deduplicates_duplicate_ids_keeping_latest(
+    use_fts5: bool,
+) -> None:
+    scope = _scope("dedup")
+    r_old = _record("dup-1", "outdated legacy token alpha", scope=scope)
+    r_new = _record("dup-1", "current refreshed token omega", scope=scope)
+    r_other = _record("other-2", "unrelated baseline record", scope=scope)
+
+    with ScopedFTSIndex(scope, use_fts5=use_fts5) as index:
+        count = index.rebuild([r_old, r_other, r_new])
+        assert count == 2
+        assert index.document_count == 2
+        assert index.search(scope, "outdated alpha") == ()
+        hits = index.search(scope, "refreshed omega")
+        assert [hit.memory_id for hit in hits] == ["dup-1"]

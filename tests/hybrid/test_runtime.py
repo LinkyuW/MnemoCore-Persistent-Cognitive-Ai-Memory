@@ -553,3 +553,95 @@ async def test_recall_candidate_budget_bounds_paged_scan(tmp_path):
 
     assert target.id not in {result.memory.id for result in results}
     assert runtime.last_retrieval_observability.candidate_count == 1000
+
+
+@pytest.mark.asyncio
+async def test_recall_filters_hidden_memory_ids_before_limit_truncation_and_reuses_hdv_cache(
+    tmp_path,
+):
+    scope = _scope("local")
+    async with await AgentMemory.open(tmp_path / "memory.db", scope=scope) as memory:
+        a = await memory.remember("Postgres port 9999", kind=MemoryKind.FACT)
+        b = await memory.remember(
+            "The development Postgres port is 5432.", kind=MemoryKind.FACT
+        )
+        c = await memory.remember(
+            "Postgres port 9999 legacy note", kind=MemoryKind.FACT
+        )
+        pref = await memory.remember(
+            "Postgres port preference uses 5432", kind=MemoryKind.PREFERENCE
+        )
+
+        runtime = HybridMemoryRuntime(memory, scope=scope)
+
+        # Without hidden IDs, `a` matches exact query strongly.
+        unfiltered = await runtime.recall(scope, "Postgres port 9999", limit=1)
+        assert unfiltered[0].memory.id == a.id
+
+        # Hiding `a` must return visible hits at BOTH limit=1 and limit=2 (not empty!).
+        hidden_one_lim1 = await runtime.recall(
+            scope, "Postgres port 9999", limit=1, hidden_memory_ids={a.id}
+        )
+        hidden_one_lim2 = await runtime.recall(
+            scope, "Postgres port 9999", limit=2, hidden_memory_ids={a.id}
+        )
+        assert len(hidden_one_lim1) == 1
+        assert hidden_one_lim1[0].memory.id != a.id
+        assert len(hidden_one_lim2) == 2
+        assert a.id not in {hit.memory.id for hit in hidden_one_lim2}
+
+        # Multiple hidden top hits still return `b` cleanly at limit=1 with kind=FACT.
+        hidden_multi = await runtime.recall(
+            scope,
+            "Postgres port 9999",
+            limit=1,
+            hidden_memory_ids={a.id, c.id},
+            kind=MemoryKind.FACT,
+        )
+        assert [hit.memory.id for hit in hidden_multi] == [b.id]
+
+        # Kind filter returns only PREFERENCE records.
+        pref_hits = await runtime.recall(
+            scope, "Postgres port", limit=5, kind=MemoryKind.PREFERENCE
+        )
+        assert [hit.memory.id for hit in pref_hits] == [pref.id]
+
+        # Hiding all records returns empty tuple cleanly.
+        all_hidden = await runtime.recall(
+            scope,
+            "Postgres port 9999",
+            limit=5,
+            hidden_memory_ids={a.id, b.id, c.id, pref.id},
+        )
+        assert all_hidden == ()
+
+        # Vector cache must record hits across repeated recalls (v5-M8).
+        stats = runtime.vector_cache.stats()
+        assert stats.hits > 0
+        assert stats.size > 0
+
+
+def test_sync_runtime_recall_filters_hidden_and_kind_before_limit_with_cache(tmp_path):
+    scope = _scope("sync-local")
+    with SyncAgentMemory.open(tmp_path / "sync_memory.db", scope=scope) as memory:
+        a = memory.remember("Postgres port 9999", kind=MemoryKind.FACT)
+        b = memory.remember(
+            "The development Postgres port is 5432.", kind=MemoryKind.FACT
+        )
+        runtime = SyncHybridMemoryRuntime(memory, scope=scope)
+
+        for lim in (1, 2):
+            hits = runtime.recall(
+                scope,
+                "Postgres port 9999",
+                limit=lim,
+                hidden_memory_ids={a.id},
+                kind=MemoryKind.FACT,
+            )
+            assert [hit.memory.id for hit in hits] == [b.id]
+
+        assert runtime.vector_cache.stats().hits >= 1
+        with pytest.raises(TypeError, match="hidden_memory_ids"):
+            runtime.recall(scope, "Postgres", hidden_memory_ids="not-a-set")  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match="kind"):
+            runtime.recall(scope, "Postgres", kind="fact")  # type: ignore[arg-type]

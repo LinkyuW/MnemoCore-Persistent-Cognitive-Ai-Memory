@@ -1,0 +1,316 @@
+"""Per-scope append-only SHA-256 hash-chained audit journal and salted commitments."""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import secrets
+import sqlite3
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import Any
+from uuid import uuid4
+
+from .canonical import canonical_dumps, canonical_loads, canonical_sha256
+from .errors import ValidationError
+from .models import utc_now
+
+GENESIS = "0" * 64
+_COMMITMENT_PREFIX = "mnemocore:commit:v1:"
+
+
+@dataclass(frozen=True, slots=True)
+class JournalEntry:
+    """One content-free entry in a scope's append-only hash chain."""
+
+    scope_key: str
+    seq: int
+    entry_id: str
+    event_type: str
+    memory_id: str | None
+    commitment: str | None
+    payload: Mapping[str, Any]
+    prev_hash: str
+    entry_hash: str
+    created_at: str
+
+
+@dataclass(frozen=True, slots=True)
+class ChainVerificationResult:
+    """Outcome of verifying a scope's append-only audit journal."""
+
+    scope_key: str
+    valid: bool
+    entry_count: int
+    head_seq: int
+    head_hash: str
+    error: str | None = None
+    broken_seq: int | None = None
+
+
+def generate_salt() -> str:
+    """Generate a cryptographically secure 256-bit hex salt."""
+    return secrets.token_hex(32)
+
+
+def salted_commitment(salt: str, content: str) -> str:
+    """Compute a domain-separated SHA-256 commitment over ``salt`` and ``content``."""
+    if not isinstance(salt, str) or not salt:
+        raise ValidationError("salt must be a non-empty string")
+    if not isinstance(content, str):
+        raise ValidationError("content must be a string")
+    material = f"{_COMMITMENT_PREFIX}{salt}\x00{content}".encode("utf-8")
+    return hashlib.sha256(material).hexdigest()
+
+
+def _is_valid_hex_digest(value: Any) -> bool:
+    return (
+        isinstance(value, str)
+        and len(value) == 64
+        and value.isascii()
+        and all(ch in "0123456789abcdefABCDEF" for ch in value)
+    )
+
+
+def verify_salted_commitment(salt: str, content: str, expected_commitment: str) -> bool:
+    """Constant-time verification of a salted content commitment."""
+    if not _is_valid_hex_digest(expected_commitment):
+        return False
+    actual = salted_commitment(salt, content)
+    return hmac.compare_digest(actual, expected_commitment)
+
+
+def compute_entry_hash(
+    *,
+    scope_key: str,
+    seq: int,
+    entry_id: str,
+    event_type: str,
+    memory_id: str | None,
+    commitment: str | None,
+    payload: Mapping[str, Any],
+    prev_hash: str,
+    created_at: str,
+) -> str:
+    """Compute the deterministic SHA-256 hash linking one audit journal entry."""
+    return canonical_sha256(
+        {
+            "scope_key": scope_key,
+            "seq": seq,
+            "entry_id": entry_id,
+            "event_type": event_type,
+            "memory_id": memory_id,
+            "commitment": commitment,
+            "payload": dict(payload),
+            "prev_hash": prev_hash,
+            "created_at": created_at,
+        }
+    )
+
+
+def journal_head(conn: sqlite3.Connection, scope_key: str) -> tuple[int, str]:
+    """Return ``(head_seq, head_hash)`` for *scope_key*, or ``(0, GENESIS)`` if empty."""
+    row = conn.execute(
+        """
+        SELECT seq, entry_hash
+        FROM audit_journal
+        WHERE scope_key = ?
+        ORDER BY seq DESC
+        LIMIT 1
+        """,
+        (scope_key,),
+    ).fetchone()
+    if row is None:
+        return (0, GENESIS)
+    return (int(row[0]), str(row[1]))
+
+
+def append_journal_entry(
+    conn: sqlite3.Connection,
+    *,
+    scope_key: str,
+    event_type: str,
+    memory_id: str | None = None,
+    commitment: str | None = None,
+    payload: Mapping[str, Any] | None = None,
+    created_at: str | None = None,
+    entry_id: str | None = None,
+) -> JournalEntry:
+    """Append one content-free hash-chained entry for *scope_key*.
+
+    Callers are responsible for holding an active SQLite write transaction.
+    """
+    if not isinstance(scope_key, str) or not scope_key:
+        raise ValidationError("scope_key must be a non-empty string")
+    if not isinstance(event_type, str) or not event_type:
+        raise ValidationError("event_type must be a non-empty string")
+    payload_dict: dict[str, Any] = {} if payload is None else dict(payload)
+    payload_json = canonical_dumps(payload_dict)
+    normalized_payload = canonical_loads(payload_json)
+    timestamp = (
+        created_at
+        if created_at is not None
+        else utc_now().isoformat(timespec="microseconds").replace("+00:00", "Z")
+    )
+    resolved_entry_id = uuid4().hex if entry_id is None else entry_id
+    prev_seq, prev_hash = journal_head(conn, scope_key)
+    seq = prev_seq + 1
+    entry_hash = compute_entry_hash(
+        scope_key=scope_key,
+        seq=seq,
+        entry_id=resolved_entry_id,
+        event_type=event_type,
+        memory_id=memory_id,
+        commitment=commitment,
+        payload=normalized_payload,
+        prev_hash=prev_hash,
+        created_at=timestamp,
+    )
+    conn.execute(
+        """
+        INSERT INTO audit_journal (
+            scope_key, seq, entry_id, event_type, memory_id,
+            commitment, payload_json, prev_hash, entry_hash, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            scope_key,
+            seq,
+            resolved_entry_id,
+            event_type,
+            memory_id,
+            commitment,
+            payload_json,
+            prev_hash,
+            entry_hash,
+            timestamp,
+        ),
+    )
+    return JournalEntry(
+        scope_key=scope_key,
+        seq=seq,
+        entry_id=resolved_entry_id,
+        event_type=event_type,
+        memory_id=memory_id,
+        commitment=commitment,
+        payload=normalized_payload,
+        prev_hash=prev_hash,
+        entry_hash=entry_hash,
+        created_at=timestamp,
+    )
+
+
+def verify_chain(conn: sqlite3.Connection, scope_key: str) -> ChainVerificationResult:
+    """Verify contiguity, hash linkage, and entry digests for *scope_key*."""
+    rows = conn.execute(
+        """
+        SELECT seq, entry_id, event_type, memory_id, commitment,
+               payload_json, prev_hash, entry_hash, created_at
+        FROM audit_journal
+        WHERE scope_key = ?
+        ORDER BY seq ASC
+        """,
+        (scope_key,),
+    ).fetchall()
+
+    expected_seq = 1
+    expected_prev_hash = GENESIS
+    count = 0
+
+    for row in rows:
+        seq = int(row[0])
+        entry_id = row[1]
+        event_type = row[2]
+        memory_id = row[3]
+        commitment = row[4]
+        payload_json = row[5]
+        prev_hash = row[6]
+        entry_hash = row[7]
+        created_at = row[8]
+
+        if seq != expected_seq:
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=len(rows),
+                head_seq=expected_seq - 1,
+                head_hash=expected_prev_hash,
+                error=f"sequence gap or reorder: expected seq {expected_seq}, found {seq}",
+                broken_seq=seq,
+            )
+        if not _is_valid_hex_digest(prev_hash) or not hmac.compare_digest(
+            prev_hash, expected_prev_hash
+        ):
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=len(rows),
+                head_seq=expected_seq - 1,
+                head_hash=expected_prev_hash,
+                error=f"prev_hash mismatch at seq {seq}",
+                broken_seq=seq,
+            )
+        try:
+            payload = canonical_loads(payload_json)
+            if not isinstance(payload, dict):
+                raise ValidationError("payload_json must decode to a JSON object")
+            recomputed = compute_entry_hash(
+                scope_key=scope_key,
+                seq=seq,
+                entry_id=str(entry_id),
+                event_type=str(event_type),
+                memory_id=None if memory_id is None else str(memory_id),
+                commitment=None if commitment is None else str(commitment),
+                payload=payload,
+                prev_hash=prev_hash,
+                created_at=str(created_at),
+            )
+        except ValidationError as error:
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=len(rows),
+                head_seq=expected_seq - 1,
+                head_hash=expected_prev_hash,
+                error=f"invalid payload at seq {seq}: {error}",
+                broken_seq=seq,
+            )
+
+        if not _is_valid_hex_digest(entry_hash) or not hmac.compare_digest(
+            recomputed, entry_hash
+        ):
+            return ChainVerificationResult(
+                scope_key=scope_key,
+                valid=False,
+                entry_count=len(rows),
+                head_seq=expected_seq - 1,
+                head_hash=expected_prev_hash,
+                error=f"entry_hash mismatch at seq {seq}",
+                broken_seq=seq,
+            )
+
+        expected_prev_hash = entry_hash
+        expected_seq += 1
+        count += 1
+
+    return ChainVerificationResult(
+        scope_key=scope_key,
+        valid=True,
+        entry_count=count,
+        head_seq=count,
+        head_hash=expected_prev_hash,
+    )
+
+
+__all__ = [
+    "ChainVerificationResult",
+    "GENESIS",
+    "JournalEntry",
+    "append_journal_entry",
+    "compute_entry_hash",
+    "generate_salt",
+    "journal_head",
+    "salted_commitment",
+    "verify_chain",
+    "verify_salted_commitment",
+]

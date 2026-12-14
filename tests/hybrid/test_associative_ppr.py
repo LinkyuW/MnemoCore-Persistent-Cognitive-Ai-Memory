@@ -414,3 +414,54 @@ def test_bitemporal_ppr_and_relation_edge_validation() -> None:
         bitemporal_ppr({"a": 1.0}, [], [], scope=scope, limit=0)
     with pytest.raises(ValueError, match="seed_scores"):
         bitemporal_ppr({"a": -0.5}, [_record("a", "A")], [], scope=scope)
+
+
+def test_bitemporal_ppr_superseded_history_depends_on_effective_known_at() -> None:
+    scope = _scope()
+    jan1 = _utc(2026, 1, 1)
+    jan15 = _utc(2026, 1, 15)
+    feb1 = _utc(2026, 2, 1)
+    mar1 = _utc(2026, 3, 1)
+
+    old_superseded = _record(
+        "old_owner",
+        "Alice owned billing in January.",
+        status=MemoryStatus.SUPERSEDED,
+        valid_from=jan1,
+        valid_to=feb1,
+        superseded_at=mar1,
+        previous_valid_to=None,
+        created_at=jan1,
+    )
+    # Historical valid_at=jan15 must behave identically whether known_at is omitted
+    # (defaulting to current UTC time >= mar1) or explicitly passed as current UTC time.
+    hits_omitted = bitemporal_ppr(
+        {"old_owner": 1.0},
+        [old_superseded],
+        [],
+        scope=scope,
+        valid_at=jan15,
+    )
+    hits_explicit = bitemporal_ppr(
+        {"old_owner": 1.0},
+        [old_superseded],
+        [],
+        scope=scope,
+        valid_at=jan15,
+        known_at=_utc(2026, 12, 14),
+    )
+    assert [h.memory_id for h in hits_omitted] == ["old_owner"]
+    assert [h.memory_id for h in hits_explicit] == ["old_owner"]
+
+    # At present valid_at (after valid_to=feb1), the superseded record is excluded
+    # whether known_at is omitted or explicitly passed.
+    assert (
+        bitemporal_ppr(
+            {"old_owner": 1.0},
+            [old_superseded],
+            [],
+            scope=scope,
+            valid_at=_utc(2026, 6, 1),
+        )
+        == []
+    )

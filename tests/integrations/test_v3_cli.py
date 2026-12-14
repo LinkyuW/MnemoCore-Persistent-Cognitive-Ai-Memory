@@ -4,7 +4,11 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import stat
 from pathlib import Path
+
+import pytest
 
 from mnemocore.cli.v3_cli import main
 
@@ -239,7 +243,15 @@ def test_cli_mcp_subcommand_delegates_to_v3_stdio(tmp_path: Path) -> None:
         t["name"]
         for t in json.loads(mcp_out_ro.getvalue().decode("utf-8"))["result"]["tools"]
     }
-    assert tools_ro == {"memory_search", "memory_get", "memory_history", "memory_stats"}
+    assert tools_ro == {
+        "memory_search",
+        "memory_get",
+        "memory_history",
+        "memory_stats",
+        "memory_verify",
+        "memory_manifest",
+        "memory_blocks_list",
+    }
 
     mcp_out_rw = io.BytesIO()
     assert (
@@ -259,6 +271,284 @@ def test_cli_mcp_subcommand_delegates_to_v3_stdio(tmp_path: Path) -> None:
         "memory_get",
         "memory_history",
         "memory_stats",
+        "memory_verify",
+        "memory_manifest",
+        "memory_blocks_list",
         "memory_remember",
         "memory_forget",
+        "memory_record_outcome",
+        "memory_block_append",
+        "memory_block_replace",
     }
+
+
+def test_cli_verify_manifest_blocks_export_import(tmp_path: Path) -> None:
+    src_db = tmp_path / "src.db"
+    dst_db = tmp_path / "dst.db"
+    bundle_file = tmp_path / "bundle.json"
+
+    out_rem = io.StringIO()
+    assert (
+        main(
+            [
+                "--db",
+                str(src_db),
+                "--json",
+                "remember",
+                "Keep WAL mode enabled.",
+            ],
+            stdout=out_rem,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+
+    out_blk_set = io.StringIO()
+    assert (
+        main(
+            [
+                "--db",
+                str(src_db),
+                "--json",
+                "blocks",
+                "set",
+                "rules",
+                "Run pytest first.",
+                "--description",
+                "ci rule",
+            ],
+            stdout=out_blk_set,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(out_blk_set.getvalue())["version"] == 1
+
+    out_blk_app = io.StringIO()
+    assert (
+        main(
+            [
+                "--db",
+                str(src_db),
+                "--json",
+                "blocks",
+                "append",
+                "rules",
+                "Verify chain.",
+                "--expected-version",
+                "1",
+            ],
+            stdout=out_blk_app,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(out_blk_app.getvalue())["version"] == 2
+
+    out_blk_list = io.StringIO()
+    assert (
+        main(
+            ["--db", str(src_db), "--json", "blocks", "list"],
+            stdout=out_blk_list,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(out_blk_list.getvalue())["blocks"][0]["value"] == (
+        "Run pytest first.\nVerify chain."
+    )
+
+    out_verify = io.StringIO()
+    assert (
+        main(
+            ["--db", str(src_db), "--json", "verify"],
+            stdout=out_verify,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(out_verify.getvalue())["valid"] is True
+
+    out_manifest = io.StringIO()
+    assert (
+        main(
+            ["--db", str(src_db), "--json", "manifest"],
+            stdout=out_manifest,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(out_manifest.getvalue())["format"] == "mnemocore-manifest-1"
+
+    out_export = io.StringIO()
+    assert (
+        main(
+            ["--db", str(src_db), "--json", "export", "--output", str(bundle_file)],
+            stdout=out_export,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(out_export.getvalue())["memories"] == 1
+
+    out_import = io.StringIO()
+    assert (
+        main(
+            ["--db", str(dst_db), "--json", "import", str(bundle_file)],
+            stdout=out_import,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    rep = json.loads(out_import.getvalue())
+    assert rep["imported"] == 1
+    assert rep["blocks_imported"] == 1
+
+
+def test_cli_export_import_signing_rescope_and_secret_scan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+
+    src_db = tmp_path / "cli_sec_src.db"
+    dst_db = tmp_path / "cli_sec_dst.db"
+    rescope_db = tmp_path / "cli_rescope_dst.db"
+    bundle_file = tmp_path / "signed_bundle.json"
+
+    secret_token = "sk-" + "proj-" + ("AbCdEfGh1234567890" * 2)
+
+    assert (
+        main(
+            [
+                "--db",
+                str(src_db),
+                "--workspace",
+                "proj-a",
+                "remember",
+                f"Accidental secret {secret_token}",
+            ],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+
+    # Default export blocks secrets (M1).
+    err_secret = io.StringIO()
+    assert (
+        main(
+            [
+                "--db",
+                str(src_db),
+                "--workspace",
+                "proj-a",
+                "export",
+                "--output",
+                str(bundle_file),
+            ],
+            stdout=io.StringIO(),
+            stderr=err_secret,
+        )
+        == 1
+    )
+    assert not bundle_file.exists()
+
+    # Clean signed export in proj-a.
+    clean_db = tmp_path / "cli_clean_src.db"
+    assert (
+        main(
+            [
+                "--db",
+                str(clean_db),
+                "--workspace",
+                "proj-a",
+                "remember",
+                "Clean signed architectural note.",
+            ],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    monkeypatch.setenv("MNEMOCORE_TEST_HMAC_KEY", "cli-test-signing-key")
+    assert (
+        main(
+            [
+                "--db",
+                str(clean_db),
+                "--workspace",
+                "proj-a",
+                "--json",
+                "export",
+                "--output",
+                str(bundle_file),
+                "--signing-key-env",
+                "MNEMOCORE_TEST_HMAC_KEY",
+            ],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert bundle_file.exists()
+    if os.name != "nt":
+        assert stat.S_IMODE(bundle_file.stat().st_mode) == 0o600
+
+    # Wrong signing key fails (M3).
+    monkeypatch.setenv("MNEMOCORE_BAD_HMAC_KEY", "wrong-key")
+    assert (
+        main(
+            [
+                "--db",
+                str(dst_db),
+                "--workspace",
+                "proj-a",
+                "import",
+                str(bundle_file),
+                "--signing-key-env",
+                "MNEMOCORE_BAD_HMAC_KEY",
+            ],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 1
+    )
+
+    # Cross-scope import fails by default (M2), succeeds with --allow-rescope.
+    assert (
+        main(
+            [
+                "--db",
+                str(rescope_db),
+                "--workspace",
+                "proj-b",
+                "import",
+                str(bundle_file),
+                "--signing-key-env",
+                "MNEMOCORE_TEST_HMAC_KEY",
+            ],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 1
+    )
+    out_rescope = io.StringIO()
+    assert (
+        main(
+            [
+                "--db",
+                str(rescope_db),
+                "--workspace",
+                "proj-b",
+                "--json",
+                "import",
+                str(bundle_file),
+                "--allow-rescope",
+                "--signing-key-env",
+                "MNEMOCORE_TEST_HMAC_KEY",
+            ],
+            stdout=out_rescope,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(out_rescope.getvalue())["imported"] == 1

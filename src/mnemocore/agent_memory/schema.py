@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from .hashchain import generate_salt, salted_commitment
 from .models import (
     MAX_IDENTIFIER_LENGTH,
     MemoryKind,
@@ -19,7 +20,7 @@ from .models import (
     MemoryStatus,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 
 _TABLE_SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS memory_events (
@@ -214,6 +215,118 @@ CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts USING fts5(
 );
 """
 
+_UTILITY_TABLE_STATEMENTS: tuple[str, ...] = (
+    """CREATE TABLE IF NOT EXISTS memory_utility (
+    memory_id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    alpha REAL NOT NULL DEFAULT 1.0,
+    beta REAL NOT NULL DEFAULT 1.0,
+    neutral_count INTEGER NOT NULL DEFAULT 0,
+    helped_count INTEGER NOT NULL DEFAULT 0,
+    harmed_count INTEGER NOT NULL DEFAULT 0,
+    distinct_harmful_tasks INTEGER NOT NULL DEFAULT 0,
+    retrieval_count INTEGER NOT NULL DEFAULT 0,
+    last_outcome_at TEXT,
+    retired INTEGER NOT NULL DEFAULT 0,
+    retired_reason TEXT,
+    dormant INTEGER NOT NULL DEFAULT 0,
+    unretired_at TEXT,
+    updated_at TEXT NOT NULL
+);""",
+    """CREATE TABLE IF NOT EXISTS memory_utility_context (
+    memory_id TEXT NOT NULL,
+    scope_key TEXT NOT NULL,
+    situation_key TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    agent_id TEXT NOT NULL DEFAULT '',
+    alpha REAL NOT NULL DEFAULT 1.0,
+    beta REAL NOT NULL DEFAULT 1.0,
+    helped_count INTEGER NOT NULL DEFAULT 0,
+    harmed_count INTEGER NOT NULL DEFAULT 0,
+    neutral_count INTEGER NOT NULL DEFAULT 0,
+    distinct_harmful_tasks INTEGER NOT NULL DEFAULT 0,
+    hidden INTEGER NOT NULL DEFAULT 0,
+    unretired_at TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(memory_id, scope_key, situation_key, model_id, agent_id)
+);""",
+    """CREATE TABLE IF NOT EXISTS memory_outcome_observations (
+    id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    memory_id TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    outcome TEXT NOT NULL,
+    source TEXT NOT NULL,
+    situation_key TEXT NOT NULL DEFAULT '',
+    model_id TEXT NOT NULL DEFAULT '',
+    agent_id TEXT NOT NULL DEFAULT '',
+    weight REAL NOT NULL DEFAULT 1.0,
+    verdict_json TEXT NOT NULL DEFAULT '{}',
+    idempotency_key TEXT,
+    created_at TEXT NOT NULL
+);""",
+)
+
+_UTILITY_INDEX_STATEMENTS: tuple[str, ...] = (
+    """CREATE INDEX IF NOT EXISTS ix_memory_utility_scope_retired
+    ON memory_utility(scope_key, retired);""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_utility_context_scope_model
+    ON memory_utility_context(scope_key, model_id, agent_id, hidden);""",
+    """CREATE UNIQUE INDEX IF NOT EXISTS ux_memory_outcome_scope_idempotency
+    ON memory_outcome_observations(scope_key, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;""",
+    """CREATE INDEX IF NOT EXISTS ix_memory_outcome_scope_memory_task
+    ON memory_outcome_observations(scope_key, memory_id, outcome, task_id);""",
+)
+
+UTILITY_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    *_UTILITY_TABLE_STATEMENTS,
+    *_UTILITY_INDEX_STATEMENTS,
+)
+
+_TABLE_SCHEMA_V3_EXTENSION = (
+    """
+CREATE TABLE IF NOT EXISTS memory_commitments (
+    memory_id TEXT PRIMARY KEY,
+    scope_key TEXT NOT NULL,
+    content_salt TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    metadata_hash TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS audit_journal (
+    scope_key TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    entry_id TEXT NOT NULL,
+    event_type TEXT NOT NULL,
+    memory_id TEXT,
+    commitment TEXT,
+    payload_json TEXT NOT NULL,
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY(scope_key, seq)
+);
+"""
+    + "\n".join(_UTILITY_TABLE_STATEMENTS)
+    + """
+CREATE TABLE IF NOT EXISTS memory_blocks (
+    scope_key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    value TEXT NOT NULL,
+    description TEXT NOT NULL,
+    char_limit INTEGER NOT NULL,
+    read_only INTEGER NOT NULL DEFAULT 0,
+    version INTEGER NOT NULL DEFAULT 1,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY(scope_key, label)
+);
+"""
+)
+
+_TABLE_SCHEMA_V3 = _TABLE_SCHEMA_V2 + "\n" + _TABLE_SCHEMA_V3_EXTENSION
+
 _GUARD_TRIGGER_SQL = {
     "trg_memory_evidence_scope_insert": """
         CREATE TRIGGER IF NOT EXISTS trg_memory_evidence_scope_insert
@@ -274,17 +387,131 @@ _IMMUTABLE_TRIGGER_SQL = {
     """,
 }
 
-_AUXILIARY_SCHEMA_V2 = _AUXILIARY_SCHEMA_V1 + "\n" + "\n".join(
-    [
-        """
+_GUARD_TRIGGER_SQL_V3 = {
+    **_GUARD_TRIGGER_SQL,
+    "trg_memory_commitments_scope_insert": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_commitments_scope_insert
+        BEFORE INSERT ON memory_commitments
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_commitments scope mismatch');
+        END
+    """,
+    "trg_memory_commitments_scope_update": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_commitments_scope_update
+        BEFORE UPDATE ON memory_commitments
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_commitments scope mismatch');
+        END
+    """,
+    "trg_memory_utility_scope_insert": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_utility_scope_insert
+        BEFORE INSERT ON memory_utility
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_utility scope mismatch');
+        END
+    """,
+    "trg_memory_utility_scope_update": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_utility_scope_update
+        BEFORE UPDATE ON memory_utility
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_utility scope mismatch');
+        END
+    """,
+    "trg_memory_utility_context_scope_insert": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_utility_context_scope_insert
+        BEFORE INSERT ON memory_utility_context
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_utility_context scope mismatch');
+        END
+    """,
+    "trg_memory_utility_context_scope_update": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_utility_context_scope_update
+        BEFORE UPDATE ON memory_utility_context
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_utility_context scope mismatch');
+        END
+    """,
+    "trg_memory_outcome_scope_insert": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_outcome_scope_insert
+        BEFORE INSERT ON memory_outcome_observations
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_outcome_observations scope mismatch');
+        END
+    """,
+    "trg_memory_outcome_scope_update": """
+        CREATE TRIGGER IF NOT EXISTS trg_memory_outcome_scope_update
+        BEFORE UPDATE ON memory_outcome_observations
+        WHEN (SELECT scope_key FROM memories WHERE id = NEW.memory_id) IS NOT NEW.scope_key
+        BEGIN
+            SELECT RAISE(ABORT, 'memory_outcome_observations scope mismatch');
+        END
+    """,
+}
+
+_IMMUTABLE_TRIGGER_SQL_V3 = {
+    **_IMMUTABLE_TRIGGER_SQL,
+    "trg_audit_journal_immutable_update": """
+        CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_update
+        BEFORE UPDATE ON audit_journal
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_journal is immutable');
+        END
+    """,
+    "trg_audit_journal_immutable_delete": """
+        CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_delete
+        BEFORE DELETE ON audit_journal
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_journal is immutable');
+        END
+    """,
+}
+
+_AUXILIARY_SCHEMA_V2 = (
+    _AUXILIARY_SCHEMA_V1
+    + "\n"
+    + "\n".join(
+        [
+            """
         CREATE INDEX IF NOT EXISTS ix_memory_lifecycle_scope_status_known
             ON memory_lifecycle(scope_key, status, known_from, known_to);
         CREATE INDEX IF NOT EXISTS ix_memory_lifecycle_memory_known
             ON memory_lifecycle(memory_id, known_from, known_to);
         """,
-        *[definition + ";" for definition in _GUARD_TRIGGER_SQL.values()],
+            *[definition + ";" for definition in _GUARD_TRIGGER_SQL.values()],
+        ]
+    )
+)
+
+_AUXILIARY_SCHEMA_V3_EXTENSION = "\n".join(
+    [
+        """
+        CREATE INDEX IF NOT EXISTS ix_memory_commitments_scope
+            ON memory_commitments(scope_key, status);
+        CREATE UNIQUE INDEX IF NOT EXISTS ux_audit_journal_entry_id
+            ON audit_journal(entry_id);
+        """,
+        *_UTILITY_INDEX_STATEMENTS,
+        *[
+            definition + ";"
+            for name, definition in _GUARD_TRIGGER_SQL_V3.items()
+            if name not in _GUARD_TRIGGER_SQL
+        ],
+        *[
+            definition + ";"
+            for name, definition in _IMMUTABLE_TRIGGER_SQL_V3.items()
+            if name not in _IMMUTABLE_TRIGGER_SQL
+        ],
     ]
 )
+
+_AUXILIARY_SCHEMA_V3 = _AUXILIARY_SCHEMA_V2 + "\n" + _AUXILIARY_SCHEMA_V3_EXTENSION
 
 _COMMON_TABLE_INFO = {
     "memory_events": (
@@ -376,18 +603,113 @@ _TABLE_INFO_V2 = {
     ),
 }
 
+_TABLE_INFO_V3 = {
+    **_TABLE_INFO_V2,
+    "memory_commitments": (
+        ("memory_id", "TEXT", 0, None, 1),
+        ("scope_key", "TEXT", 1, None, 0),
+        ("content_salt", "TEXT", 1, None, 0),
+        ("content_hash", "TEXT", 1, None, 0),
+        ("metadata_hash", "TEXT", 1, None, 0),
+        ("status", "TEXT", 1, None, 0),
+        ("created_at", "TEXT", 1, None, 0),
+    ),
+    "audit_journal": (
+        ("scope_key", "TEXT", 1, None, 1),
+        ("seq", "INTEGER", 1, None, 2),
+        ("entry_id", "TEXT", 1, None, 0),
+        ("event_type", "TEXT", 1, None, 0),
+        ("memory_id", "TEXT", 0, None, 0),
+        ("commitment", "TEXT", 0, None, 0),
+        ("payload_json", "TEXT", 1, None, 0),
+        ("prev_hash", "TEXT", 1, None, 0),
+        ("entry_hash", "TEXT", 1, None, 0),
+        ("created_at", "TEXT", 1, None, 0),
+    ),
+    "memory_utility": (
+        ("memory_id", "TEXT", 0, None, 1),
+        ("scope_key", "TEXT", 1, None, 0),
+        ("alpha", "REAL", 1, "1.0", 0),
+        ("beta", "REAL", 1, "1.0", 0),
+        ("neutral_count", "INTEGER", 1, "0", 0),
+        ("helped_count", "INTEGER", 1, "0", 0),
+        ("harmed_count", "INTEGER", 1, "0", 0),
+        ("distinct_harmful_tasks", "INTEGER", 1, "0", 0),
+        ("retrieval_count", "INTEGER", 1, "0", 0),
+        ("last_outcome_at", "TEXT", 0, None, 0),
+        ("retired", "INTEGER", 1, "0", 0),
+        ("retired_reason", "TEXT", 0, None, 0),
+        ("dormant", "INTEGER", 1, "0", 0),
+        ("unretired_at", "TEXT", 0, None, 0),
+        ("updated_at", "TEXT", 1, None, 0),
+    ),
+    "memory_utility_context": (
+        ("memory_id", "TEXT", 1, None, 1),
+        ("scope_key", "TEXT", 1, None, 2),
+        ("situation_key", "TEXT", 1, "''", 3),
+        ("model_id", "TEXT", 1, "''", 4),
+        ("agent_id", "TEXT", 1, "''", 5),
+        ("alpha", "REAL", 1, "1.0", 0),
+        ("beta", "REAL", 1, "1.0", 0),
+        ("helped_count", "INTEGER", 1, "0", 0),
+        ("harmed_count", "INTEGER", 1, "0", 0),
+        ("neutral_count", "INTEGER", 1, "0", 0),
+        ("distinct_harmful_tasks", "INTEGER", 1, "0", 0),
+        ("hidden", "INTEGER", 1, "0", 0),
+        ("unretired_at", "TEXT", 0, None, 0),
+        ("updated_at", "TEXT", 1, None, 0),
+    ),
+    "memory_outcome_observations": (
+        ("id", "TEXT", 0, None, 1),
+        ("scope_key", "TEXT", 1, None, 0),
+        ("memory_id", "TEXT", 1, None, 0),
+        ("task_id", "TEXT", 1, None, 0),
+        ("outcome", "TEXT", 1, None, 0),
+        ("source", "TEXT", 1, None, 0),
+        ("situation_key", "TEXT", 1, "''", 0),
+        ("model_id", "TEXT", 1, "''", 0),
+        ("agent_id", "TEXT", 1, "''", 0),
+        ("weight", "REAL", 1, "1.0", 0),
+        ("verdict_json", "TEXT", 1, "'{}'", 0),
+        ("idempotency_key", "TEXT", 0, None, 0),
+        ("created_at", "TEXT", 1, None, 0),
+    ),
+    "memory_blocks": (
+        ("scope_key", "TEXT", 1, None, 1),
+        ("label", "TEXT", 1, None, 2),
+        ("value", "TEXT", 1, None, 0),
+        ("description", "TEXT", 1, None, 0),
+        ("char_limit", "INTEGER", 1, None, 0),
+        ("read_only", "INTEGER", 1, "0", 0),
+        ("version", "INTEGER", 1, "1", 0),
+        ("updated_at", "TEXT", 1, None, 0),
+    ),
+}
+
 _COMMON_INDEXES = {
     "ux_memory_events_scope_idempotency": (
-        "memory_events", ("scope_key", "idempotency_key"), True, True
+        "memory_events",
+        ("scope_key", "idempotency_key"),
+        True,
+        True,
     ),
     "ix_memories_scope_status_kind_created": (
-        "memories", ("scope_key", "status", "kind", "created_at"), False, False
+        "memories",
+        ("scope_key", "status", "kind", "created_at"),
+        False,
+        False,
     ),
     "ix_memories_scope_validity": (
-        "memories", ("scope_key", "valid_from", "valid_to"), False, False
+        "memories",
+        ("scope_key", "valid_from", "valid_to"),
+        False,
+        False,
     ),
     "ix_memory_relations_scope_validity": (
-        "memory_relations", ("scope_key", "valid_from", "valid_to"), False, False
+        "memory_relations",
+        ("scope_key", "valid_from", "valid_to"),
+        False,
+        False,
     ),
 }
 _INDEXES_V2 = {
@@ -399,7 +721,49 @@ _INDEXES_V2 = {
         False,
     ),
     "ix_memory_lifecycle_memory_known": (
-        "memory_lifecycle", ("memory_id", "known_from", "known_to"), False, False
+        "memory_lifecycle",
+        ("memory_id", "known_from", "known_to"),
+        False,
+        False,
+    ),
+}
+_INDEXES_V3 = {
+    **_INDEXES_V2,
+    "ix_memory_commitments_scope": (
+        "memory_commitments",
+        ("scope_key", "status"),
+        False,
+        False,
+    ),
+    "ux_audit_journal_entry_id": (
+        "audit_journal",
+        ("entry_id",),
+        True,
+        False,
+    ),
+    "ix_memory_utility_scope_retired": (
+        "memory_utility",
+        ("scope_key", "retired"),
+        False,
+        False,
+    ),
+    "ix_memory_utility_context_scope_model": (
+        "memory_utility_context",
+        ("scope_key", "model_id", "agent_id", "hidden"),
+        False,
+        False,
+    ),
+    "ux_memory_outcome_scope_idempotency": (
+        "memory_outcome_observations",
+        ("scope_key", "idempotency_key"),
+        True,
+        True,
+    ),
+    "ix_memory_outcome_scope_memory_task": (
+        "memory_outcome_observations",
+        ("scope_key", "memory_id", "outcome", "task_id"),
+        False,
+        False,
     ),
 }
 _FOREIGN_KEYS_V1 = {
@@ -443,6 +807,7 @@ _ALLOWED_SQLITE_INTERNAL_TABLES = {
 }
 _TABLES_V1 = {*_TABLE_INFO_V1, *_FTS_TABLES}
 _TABLES_V2 = {*_TABLE_INFO_V2, *_FTS_TABLES}
+_TABLES_V3 = {*_TABLE_INFO_V3, *_FTS_TABLES}
 _AUTO_INDEXES_V1 = {
     "sqlite_autoindex_memory_events_1",
     "sqlite_autoindex_memories_1",
@@ -452,6 +817,15 @@ _AUTO_INDEXES_V1 = {
 _AUTO_INDEXES_V2 = {
     *_AUTO_INDEXES_V1,
     "sqlite_autoindex_memory_lifecycle_1",
+}
+_AUTO_INDEXES_V3 = {
+    *_AUTO_INDEXES_V2,
+    "sqlite_autoindex_memory_commitments_1",
+    "sqlite_autoindex_audit_journal_1",
+    "sqlite_autoindex_memory_utility_1",
+    "sqlite_autoindex_memory_utility_context_1",
+    "sqlite_autoindex_memory_outcome_observations_1",
+    "sqlite_autoindex_memory_blocks_1",
 }
 _AUTO_INDEX_FINGERPRINTS_V1 = {
     "sqlite_autoindex_memory_events_1": (("id", False, "BINARY"),),
@@ -465,6 +839,27 @@ _AUTO_INDEX_FINGERPRINTS_V2 = {
         ("memory_id", False, "BINARY"),
         ("known_from", False, "BINARY"),
         ("status", False, "BINARY"),
+    ),
+}
+_AUTO_INDEX_FINGERPRINTS_V3 = {
+    **_AUTO_INDEX_FINGERPRINTS_V2,
+    "sqlite_autoindex_memory_commitments_1": (("memory_id", False, "BINARY"),),
+    "sqlite_autoindex_audit_journal_1": (
+        ("scope_key", False, "BINARY"),
+        ("seq", False, "BINARY"),
+    ),
+    "sqlite_autoindex_memory_utility_1": (("memory_id", False, "BINARY"),),
+    "sqlite_autoindex_memory_utility_context_1": (
+        ("memory_id", False, "BINARY"),
+        ("scope_key", False, "BINARY"),
+        ("situation_key", False, "BINARY"),
+        ("model_id", False, "BINARY"),
+        ("agent_id", False, "BINARY"),
+    ),
+    "sqlite_autoindex_memory_outcome_observations_1": (("id", False, "BINARY"),),
+    "sqlite_autoindex_memory_blocks_1": (
+        ("scope_key", False, "BINARY"),
+        ("label", False, "BINARY"),
     ),
 }
 
@@ -488,9 +883,13 @@ def _normalize_sql(sql: str) -> str:
     return " ".join(sql.casefold().split()).rstrip(";")
 
 
-def _validate_tables(connection: sqlite3.Connection, expected: dict[str, tuple]) -> None:
+def _validate_tables(
+    connection: sqlite3.Connection, expected: dict[str, tuple]
+) -> None:
     for table, fingerprint in expected.items():
-        actual = tuple(row[1:6] for row in connection.execute(f'PRAGMA table_info("{table}")'))
+        actual = tuple(
+            row[1:6] for row in connection.execute(f'PRAGMA table_info("{table}")')
+        )
         if actual != fingerprint:
             raise sqlite3.DatabaseError(
                 f"{table} columns do not match schema; {table} table_info fingerprint differs"
@@ -517,29 +916,29 @@ def _validate_owned_objects(
             "trigger": {*_IMMUTABLE_TRIGGER_SQL, *_GUARD_TRIGGER_SQL},
             "view": set(),
         }
+    elif version == 3:
+        expected = {
+            "table": _TABLES_V3,
+            "index": {*_INDEXES_V3, *_AUTO_INDEXES_V3},
+            "trigger": {*_IMMUTABLE_TRIGGER_SQL_V3, *_GUARD_TRIGGER_SQL_V3},
+            "view": set(),
+        }
     else:
         raise sqlite3.DatabaseError(f"unsupported schema version {version}")
 
-    actual: dict[str, set[str]] = {
-        object_type: set() for object_type in expected
-    }
-    for object_type, name in connection.execute(
-        """
+    actual: dict[str, set[str]] = {object_type: set() for object_type in expected}
+    owned_objects_sql = """
         SELECT type, name FROM sqlite_master
         WHERE type IN ('table', 'index', 'trigger', 'view')
         """
-    ):
+    for object_type, name in connection.execute(owned_objects_sql):
         actual[object_type].add(name)
 
     for object_type, expected_names in expected.items():
         allowed_optional = (
-            _ALLOWED_SQLITE_INTERNAL_TABLES
-            if object_type == "table"
-            else set()
+            _ALLOWED_SQLITE_INTERNAL_TABLES if object_type == "table" else set()
         )
-        unexpected = sorted(
-            actual[object_type] - expected_names - allowed_optional
-        )
+        unexpected = sorted(actual[object_type] - expected_names - allowed_optional)
         if unexpected:
             raise sqlite3.DatabaseError(
                 f"unexpected {object_type} {unexpected[0]!r} in schema version {version}"
@@ -551,18 +950,20 @@ def _validate_owned_objects(
             )
 
 
-def _validate_indexes(connection: sqlite3.Connection, expected: dict[str, tuple]) -> None:
+def _validate_indexes(
+    connection: sqlite3.Connection, expected: dict[str, tuple]
+) -> None:
     for name, (table, columns, unique, partial) in expected.items():
-        indexes = {row[1]: row for row in connection.execute(f'PRAGMA index_list("{table}")')}
+        indexes = {
+            row[1]: row for row in connection.execute(f'PRAGMA index_list("{table}")')
+        }
         index = indexes.get(name)
         actual_columns = tuple(
             (row[2], bool(row[3]), row[4])
             for row in connection.execute(f'PRAGMA index_xinfo("{name}")')
             if bool(row[5])
         )
-        expected_columns = tuple(
-            (column, False, "BINARY") for column in columns
-        )
+        expected_columns = tuple((column, False, "BINARY") for column in columns)
         if (
             index is None
             or actual_columns != expected_columns
@@ -572,7 +973,8 @@ def _validate_indexes(connection: sqlite3.Connection, expected: dict[str, tuple]
             raise sqlite3.DatabaseError(f"index {name} does not match schema")
         if partial:
             row = connection.execute(
-                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (name,)
+                "SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?",
+                (name,),
             ).fetchone()
             sql = "" if row is None or row[0] is None else _normalize_sql(row[0])
             if not re.search(r"\bwhere idempotency_key is not null$", sql):
@@ -593,7 +995,9 @@ def _validate_auto_indexes(
             raise sqlite3.DatabaseError(f"index {name} does not match schema")
 
 
-def _validate_foreign_keys(connection: sqlite3.Connection, expected: dict[str, set]) -> None:
+def _validate_foreign_keys(
+    connection: sqlite3.Connection, expected: dict[str, set]
+) -> None:
     for table, fingerprint in expected.items():
         actual = {
             (row[3], row[2], row[4], row[6])
@@ -603,7 +1007,9 @@ def _validate_foreign_keys(connection: sqlite3.Connection, expected: dict[str, s
             raise sqlite3.DatabaseError(f"{table} foreign keys do not match schema")
 
 
-def _validate_triggers(connection: sqlite3.Connection, expected: dict[str, str]) -> None:
+def _validate_triggers(
+    connection: sqlite3.Connection, expected: dict[str, str]
+) -> None:
     actual = {
         row[0]: row[1]
         for row in connection.execute(
@@ -614,11 +1020,13 @@ def _validate_triggers(connection: sqlite3.Connection, expected: dict[str, str])
         normalized = _normalize_sql(definition)
         accepted = {normalized, normalized.replace(" if not exists", "", 1)}
         if actual.get(name) is None or _normalize_sql(actual[name]) not in accepted:
-            if name.startswith("trg_memory_events"):
+            if name.startswith(("trg_memory_events", "trg_audit_journal")):
                 raise sqlite3.DatabaseError(
-                    f"trigger {name} does not enforce immutable memory_events"
+                    f"trigger {name} does not enforce immutable audit log"
                 )
-            raise sqlite3.DatabaseError(f"trigger {name} does not enforce scope ownership")
+            raise sqlite3.DatabaseError(
+                f"trigger {name} does not enforce scope ownership"
+            )
 
 
 def _validate_fts(connection: sqlite3.Connection) -> None:
@@ -628,7 +1036,9 @@ def _validate_fts(connection: sqlite3.Connection) -> None:
     sql = "" if row is None or row[0] is None else row[0]
     if not _FTS5_PATTERN.search(sql):
         raise sqlite3.DatabaseError("memory_fts must be an FTS5 virtual table")
-    columns = tuple(row[1] for row in connection.execute('PRAGMA table_info("memory_fts")'))
+    columns = tuple(
+        row[1] for row in connection.execute('PRAGMA table_info("memory_fts")')
+    )
     if columns != ("memory_id", "content"):
         raise sqlite3.DatabaseError("memory_fts columns do not match schema")
     if not _UNICODE61_PATTERN.search(sql):
@@ -651,6 +1061,14 @@ def _validate_schema(connection: sqlite3.Connection, version: int) -> None:
         _validate_indexes(connection, _INDEXES_V2)
         _validate_foreign_keys(connection, _FOREIGN_KEYS_V2)
         _validate_triggers(connection, {**_IMMUTABLE_TRIGGER_SQL, **_GUARD_TRIGGER_SQL})
+    elif version == 3:
+        _validate_tables(connection, _TABLE_INFO_V3)
+        _validate_auto_indexes(connection, _AUTO_INDEX_FINGERPRINTS_V3)
+        _validate_indexes(connection, _INDEXES_V3)
+        _validate_foreign_keys(connection, _FOREIGN_KEYS_V2)
+        _validate_triggers(
+            connection, {**_IMMUTABLE_TRIGGER_SQL_V3, **_GUARD_TRIGGER_SQL_V3}
+        )
     else:
         raise sqlite3.DatabaseError(f"unsupported schema version {version}")
     _validate_fts(connection)
@@ -784,7 +1202,9 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
         memory_id = _validate_stored_id(event["memory_id"], "memory id")
         prior_owner = owners.setdefault(memory_id, event["scope_key"])
         if prior_owner != event["scope_key"]:
-            raise sqlite3.DatabaseError(f"memory {memory_id!r} has cross-scope event ownership")
+            raise sqlite3.DatabaseError(
+                f"memory {memory_id!r} has cross-scope event ownership"
+            )
         projection = memory_rows.get(memory_id)
         if projection is None:
             raise sqlite3.DatabaseError(f"memory {memory_id!r} has no projection owner")
@@ -802,7 +1222,9 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
                 f"event {event_id!r} has invalid payload: {error}"
             ) from error
         if not isinstance(payload, dict) or payload.get("memory_id") != memory_id:
-            raise sqlite3.DatabaseError(f"event {event_id!r} has incomplete payload memory_id")
+            raise sqlite3.DatabaseError(
+                f"event {event_id!r} has incomplete payload memory_id"
+            )
         occurred = _parse_timestamp(event["occurred_at"], "occurred_at", event_id)
         occurred_at = _timestamp_to_storage(occurred)
         created_at = _timestamp_to_storage(
@@ -810,7 +1232,9 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
         )
         if event["event_type"] == "remembered":
             if memory_id in active or memory_id in completed:
-                raise sqlite3.DatabaseError(f"duplicate remembered stream for memory {memory_id!r}")
+                raise sqlite3.DatabaseError(
+                    f"duplicate remembered stream for memory {memory_id!r}"
+                )
             record = _hydrate_remembered_observation(
                 payload.get("observation"),
                 event_id=event_id,
@@ -846,7 +1270,9 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
         elif event["event_type"] == "forgotten":
             current = active.get(memory_id)
             if current is None or memory_id in completed or occurred <= current[0]:
-                raise sqlite3.DatabaseError(f"forgotten event {event_id!r} is out-of-order")
+                raise sqlite3.DatabaseError(
+                    f"forgotten event {event_id!r} is out-of-order"
+                )
             lifecycle[active_positions[memory_id]][4] = occurred_at
             lifecycle.append(
                 [
@@ -878,8 +1304,7 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
         )
 
     evidence: list[tuple] = []
-    for row in connection.execute(
-        """
+    evidence_sql = """
         SELECT evidence.*, target.scope_key AS target_scope,
                source.scope_key AS source_scope, event.scope_key AS event_scope
         FROM memory_evidence AS evidence
@@ -887,18 +1312,23 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
         LEFT JOIN memories AS source ON source.id = evidence.source_memory_id
         LEFT JOIN memory_events AS event ON event.id = evidence.event_id
         """
-    ):
+    for row in connection.execute(evidence_sql):
         scope = row["target_scope"]
         if scope is None or row["source_scope"] != scope or row["event_scope"] != scope:
-            raise sqlite3.DatabaseError("memory_evidence contains a cross-scope endpoint")
+            raise sqlite3.DatabaseError(
+                "memory_evidence contains a cross-scope endpoint"
+            )
         evidence.append(
             (
-                row["memory_id"], row["source_memory_id"], row["event_id"], scope,
-                row["relation"], row["created_at"],
+                row["memory_id"],
+                row["source_memory_id"],
+                row["event_id"],
+                scope,
+                row["relation"],
+                row["created_at"],
             )
         )
-    for row in connection.execute(
-        """
+    relation_sql = """
         SELECT relation.id FROM memory_relations AS relation
         LEFT JOIN memories AS source ON source.id = relation.source_id
         LEFT JOIN memories AS target ON target.id = relation.target_id
@@ -908,7 +1338,7 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
            OR event.scope_key IS NOT relation.scope_key
         LIMIT 1
         """
-    ):
+    for row in connection.execute(relation_sql):
         raise sqlite3.DatabaseError(
             f"memory_relations row {row['id']!r} contains a cross-scope endpoint"
         )
@@ -918,8 +1348,7 @@ def _migration_plan(connection: sqlite3.Connection) -> tuple[list[tuple], list[t
 def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     lifecycle, evidence = _migration_plan(connection)
     connection.execute("ALTER TABLE memory_evidence RENAME TO memory_evidence_v1")
-    connection.execute(
-        """
+    connection.execute("""
         CREATE TABLE memory_evidence (
             memory_id TEXT NOT NULL,
             source_memory_id TEXT NOT NULL,
@@ -931,8 +1360,7 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
             FOREIGN KEY (source_memory_id) REFERENCES memories(id) ON DELETE CASCADE,
             FOREIGN KEY (event_id) REFERENCES memory_events(id)
         )
-        """
-    )
+        """)
     connection.executemany(
         """
         INSERT INTO memory_evidence (
@@ -942,8 +1370,7 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
         evidence,
     )
     connection.execute("DROP TABLE memory_evidence_v1")
-    connection.execute(
-        """
+    connection.execute("""
         CREATE TABLE memory_lifecycle (
             memory_id TEXT NOT NULL,
             scope_key TEXT NOT NULL,
@@ -958,8 +1385,7 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
             FOREIGN KEY(memory_id) REFERENCES memories(id),
             FOREIGN KEY(event_id) REFERENCES memory_events(id)
         )
-        """
-    )
+        """)
     connection.executemany(
         """
         INSERT INTO memory_lifecycle (
@@ -972,18 +1398,62 @@ def _migrate_v1_to_v2(connection: sqlite3.Connection) -> None:
     _execute_statements(connection, _AUXILIARY_SCHEMA_V2)
 
 
+def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
+    _execute_statements(connection, _TABLE_SCHEMA_V3_EXTENSION)
+    _execute_statements(connection, _AUXILIARY_SCHEMA_V3_EXTENSION)
+
+    rows = connection.execute("""
+        SELECT id, scope_key, content, metadata_json, status, created_at
+        FROM memories
+        ORDER BY created_at ASC, id ASC
+        """).fetchall()
+    commitments: list[tuple[str, str, str, str, str, str, str]] = []
+    for row in rows:
+        memory_id = str(row[0])
+        scope_key = str(row[1])
+        content = str(row[2])
+        metadata_json = str(row[3])
+        created_at = str(row[5])
+        salt = generate_salt()
+        commitments.append(
+            (
+                memory_id,
+                scope_key,
+                salt,
+                salted_commitment(salt, content),
+                salted_commitment(salt, metadata_json),
+                "committed",
+                created_at,
+            )
+        )
+    if commitments:
+        connection.executemany(
+            """
+            INSERT OR IGNORE INTO memory_commitments (
+                memory_id, scope_key, content_salt, content_hash,
+                metadata_hash, status, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?)
+            """,
+            commitments,
+        )
+
+
 def initialize_or_migrate(connection: sqlite3.Connection, path: Path) -> None:
     """Initialize or migrate *connection* atomically, validating exact fingerprints."""
     try:
         connection.execute("BEGIN IMMEDIATE")
         version = connection.execute("PRAGMA user_version").fetchone()[0]
         if version == 0:
-            _execute_statements(connection, _TABLE_SCHEMA_V2)
-            _validate_tables(connection, _TABLE_INFO_V2)
-            _execute_statements(connection, _AUXILIARY_SCHEMA_V2)
+            _execute_statements(connection, _TABLE_SCHEMA_V3)
+            _validate_tables(connection, _TABLE_INFO_V3)
+            _execute_statements(connection, _AUXILIARY_SCHEMA_V3)
         elif version == 1:
             _validate_schema(connection, 1)
             _migrate_v1_to_v2(connection)
+            _migrate_v2_to_v3(connection)
+        elif version == 2:
+            _validate_schema(connection, 2)
+            _migrate_v2_to_v3(connection)
         elif version != SCHEMA_VERSION:
             raise sqlite3.DatabaseError(
                 f"unsupported schema version {version}; expected {SCHEMA_VERSION}"

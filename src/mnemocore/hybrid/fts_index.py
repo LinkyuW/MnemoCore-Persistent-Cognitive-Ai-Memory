@@ -269,10 +269,16 @@ class ScopedFTSIndex:
             )
 
     def rebuild(self, records: Iterable[MemoryRecord]) -> int:
-        """Replace all indexed entries from canonical exact-scope *records*."""
-        materialized = tuple(records)
-        for record in materialized:
+        """Replace all indexed entries from canonical exact-scope *records*.
+
+        Duplicate record IDs are deduplicated deterministically by keeping the
+        latest record for each ID.
+        """
+        deduped: dict[str, MemoryRecord] = {}
+        for record in records:
             self._check_record(record)
+            deduped[record.id] = record
+        materialized = tuple(deduped.values())
 
         if self._use_fts5:
             assert self._conn is not None

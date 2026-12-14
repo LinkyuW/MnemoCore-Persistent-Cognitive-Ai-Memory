@@ -18,6 +18,7 @@ from .errors import (
     StorageError,
     ValidationError,
 )
+from .hashchain import append_journal_entry
 from .models import utc_now
 
 
@@ -32,6 +33,8 @@ class ErasureReceipt:
     erased_at: datetime | None = None
     source_sha256: str | None = None
     replacement_sha256: str | None = None
+    journal_seq: int | None = None
+    journal_hash: str | None = None
 
 
 def _restrict_file_permissions(path: Path) -> None:
@@ -244,6 +247,22 @@ def physically_erase(
                 (*params, scope_key),
             )
             rewritten.execute(
+                f"DELETE FROM memory_commitments WHERE scope_key = ? AND memory_id IN ({marks})",
+                (scope_key, *params),
+            )
+            rewritten.execute(
+                f"DELETE FROM memory_utility WHERE scope_key = ? AND memory_id IN ({marks})",
+                (scope_key, *params),
+            )
+            rewritten.execute(
+                f"DELETE FROM memory_utility_context WHERE scope_key = ? AND memory_id IN ({marks})",
+                (scope_key, *params),
+            )
+            rewritten.execute(
+                f"DELETE FROM memory_outcome_observations WHERE scope_key = ? AND memory_id IN ({marks})",
+                (scope_key, *params),
+            )
+            rewritten.execute(
                 f"DELETE FROM memory_lifecycle WHERE scope_key = ? AND memory_id IN ({marks})",
                 (scope_key, *params),
             )
@@ -277,12 +296,32 @@ def physically_erase(
                 )
             for trigger_sql in immutable_triggers:
                 rewritten.execute(trigger_sql)
-            rewritten.commit()
             retained_row = rewritten.execute(
                 "SELECT count(*) FROM memories WHERE scope_key = ?",
                 (scope_key,),
             ).fetchone()
             retained_count = int(retained_row[0]) if retained_row is not None else 0
+            erased_ids = tuple(sorted(erased))
+            erased_at = utc_now()
+            erased_at_str = erased_at.isoformat(timespec="microseconds").replace(
+                "+00:00", "Z"
+            )
+            journal_entry = append_journal_entry(
+                rewritten,
+                scope_key=scope_key,
+                event_type="erased",
+                memory_id=erased_ids[0] if len(erased_ids) == 1 else None,
+                commitment=None,
+                payload={
+                    "cascade": bool(cascade),
+                    "erased_count": len(erased_ids),
+                    "memory_ids": list(erased_ids),
+                    "retained_count": retained_count,
+                    "source_sha256": source_sha256,
+                },
+                created_at=erased_at_str,
+            )
+            rewritten.commit()
             rewritten.execute("VACUUM")
             rewritten.execute("PRAGMA journal_mode=DELETE")
             foreign_key_errors = rewritten.execute(
@@ -314,15 +353,16 @@ def physically_erase(
                 # Replacement has committed; durability probing cannot safely
                 # roll it back or turn success into a false failure.
                 pass
-        erased_ids = tuple(sorted(erased))
         return ErasureReceipt(
             scope_key=scope_key,
             memory_ids=erased_ids,
             erased_count=len(erased_ids),
             retained_count=retained_count,
-            erased_at=utc_now(),
+            erased_at=erased_at,
             source_sha256=source_sha256,
             replacement_sha256=replacement_sha256,
+            journal_seq=journal_entry.seq,
+            journal_hash=journal_entry.entry_hash,
         )
     except (MemoryConflictError, MemoryNotFoundError, ValidationError):
         raise

@@ -1,5 +1,22 @@
 """Public API for MnemoCore's persistent bitemporal agent memory."""
 
+from .blocks import (
+    MemoryBlock,
+    append_block,
+    delete_block,
+    get_block,
+    list_blocks,
+    render_blocks_prompt,
+    replace_block,
+    upsert_block,
+)
+from .canonical import canonical_dumps, canonical_loads, canonical_sha256
+from .checks import (
+    CheckVerdict,
+    ReceiptError,
+    verdict_from_checks,
+    verdict_from_tests,
+)
 from .client import AgentMemory, MemorySession, SyncAgentMemory, SyncMemorySession
 from .erasure import ErasureReceipt
 from .errors import (
@@ -10,6 +27,18 @@ from .errors import (
     ScopeError,
     StorageError,
     ValidationError,
+)
+from .hashchain import (
+    GENESIS,
+    ChainVerificationResult,
+    JournalEntry,
+    verify_chain,
+)
+from .manifest import (
+    MANIFEST_FORMAT,
+    StoreManifest,
+    build_manifest,
+    verify_manifest,
 )
 from .models import (
     ContextItem,
@@ -26,34 +55,97 @@ from .models import (
     RecallResult,
     utc_now,
 )
+from .portable import (
+    BUNDLE_FORMAT,
+    BundleError,
+    ImportReport,
+    export_bundle,
+    import_bundle,
+    verify_bundle,
+)
+from .review import (
+    MemoryReviewSession,
+    ReviewBatch,
+    ReviewBudget,
+    ReviewFinding,
+    ReviewItem,
+    ReviewPolicy,
+    ReviewSubmissionResult,
+)
 from .store import MemoryStore, MemoryWrite
+from .utility import (
+    OutcomeSource,
+    PrunePolicy,
+    UtilityLedger,
+    UtilityStats,
+)
 
 __all__ = [
     "AgentMemory",
     "AgentMemoryError",
+    "BUNDLE_FORMAT",
+    "BundleError",
+    "ChainVerificationResult",
+    "CheckVerdict",
     "ClosedStoreError",
-    "ErasureReceipt",
     "ContextItem",
     "ContextPack",
+    "ErasureReceipt",
+    "GENESIS",
+    "ImportReport",
+    "JournalEntry",
+    "MANIFEST_FORMAT",
+    "MemoryBlock",
     "MemoryConflictError",
     "MemoryEvent",
     "MemoryEventType",
     "MemoryHistoryEntry",
     "MemoryKind",
     "MemoryNotFoundError",
-    "MemoryRecord",
     "MemoryReceipt",
+    "MemoryRecord",
     "MemoryRelation",
+    "MemoryReviewSession",
     "MemoryScope",
+    "MemorySession",
     "MemoryStatus",
     "MemoryStore",
     "MemoryWrite",
+    "OutcomeSource",
+    "PrunePolicy",
     "RecallResult",
-    "MemorySession",
+    "ReceiptError",
+    "ReviewBatch",
+    "ReviewBudget",
+    "ReviewFinding",
+    "ReviewItem",
+    "ReviewPolicy",
+    "ReviewSubmissionResult",
     "ScopeError",
     "StorageError",
+    "StoreManifest",
     "SyncAgentMemory",
     "SyncMemorySession",
+    "UtilityLedger",
+    "UtilityStats",
     "ValidationError",
+    "append_block",
+    "build_manifest",
+    "canonical_dumps",
+    "canonical_loads",
+    "canonical_sha256",
+    "delete_block",
+    "export_bundle",
+    "get_block",
+    "import_bundle",
+    "list_blocks",
+    "render_blocks_prompt",
+    "replace_block",
+    "upsert_block",
     "utc_now",
+    "verdict_from_checks",
+    "verdict_from_tests",
+    "verify_bundle",
+    "verify_chain",
+    "verify_manifest",
 ]

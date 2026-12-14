@@ -4,8 +4,12 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
+import uuid
 from collections.abc import Sequence
+from dataclasses import asdict
+from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from mnemocore.agent_memory import (
@@ -15,10 +19,12 @@ from mnemocore.agent_memory import (
     MemoryStatus,
     SyncAgentMemory,
 )
+from mnemocore.agent_memory.erasure import _restrict_file_permissions
 from mnemocore.hybrid import SyncHybridMemoryRuntime
 from mnemocore.mcp import v3_stdio
 from mnemocore.mcp.v3_stdio import (
     DEFAULT_DB_PATH,
+    serialize_block,
     serialize_history_entry,
     serialize_recall_hit,
     serialize_record,
@@ -125,13 +131,125 @@ def build_parser() -> argparse.ArgumentParser:
     p_mcp.add_argument(
         "--allow-write",
         action="store_true",
-        help="Enable write tools (memory_remember, memory_forget). Read-only by default.",
+        help="Enable write tools in MCP mode. Read-only by default.",
+    )
+    p_mcp.add_argument(
+        "--allow-export",
+        action="store_true",
+        help="Enable memory_export tool in MCP mode.",
+    )
+    p_mcp.add_argument(
+        "--model",
+        default=None,
+        help="Optional caller model ID for per-model utility filtering.",
     )
     p_mcp.add_argument(
         "--candidate-budget",
         type=int,
         default=5000,
         help="Maximum candidate records scanned by HybridMemoryRuntime (default: 5000).",
+    )
+
+    p_verify = subparsers.add_parser(
+        "verify", help="Verify the SHA-256 hash-chained audit journal for the scope."
+    )
+    _add_common_options(p_verify, suppress_defaults=True)
+
+    p_manifest = subparsers.add_parser(
+        "manifest", help="Emit the content-free self-hashing store manifest."
+    )
+    _add_common_options(p_manifest, suppress_defaults=True)
+
+    p_export = subparsers.add_parser(
+        "export", help="Export a portable hash-verified memory bundle."
+    )
+    _add_common_options(p_export, suppress_defaults=True)
+    p_export.add_argument(
+        "--output",
+        default=None,
+        help="Optional output JSON file path (prints to stdout when omitted).",
+    )
+    p_export.add_argument(
+        "--no-blocks",
+        action="store_true",
+        help="Exclude pinned memory blocks from the exported bundle.",
+    )
+    p_export.add_argument(
+        "--no-utility",
+        action="store_true",
+        help="Exclude utility ledger statistics from the exported bundle.",
+    )
+    p_export.add_argument(
+        "--allow-secrets",
+        action="store_true",
+        help="Allow exporting memories flagged by secret detection (disabled by default).",
+    )
+    p_export.add_argument(
+        "--signing-key-env",
+        default=None,
+        help="Environment variable name containing the HMAC-SHA256 bundle signing key.",
+    )
+
+    p_import = subparsers.add_parser(
+        "import", help="Verify and import a portable memory bundle into the scope."
+    )
+    _add_common_options(p_import, suppress_defaults=True)
+    p_import.add_argument("bundle_path", help="Path to portable bundle JSON file.")
+    p_import.add_argument(
+        "--trust-ledger",
+        action="store_true",
+        help="Import utility ledger statistics from the bundle (disabled by default).",
+    )
+    p_import.add_argument(
+        "--allow-rescope",
+        action="store_true",
+        help="Allow importing a bundle whose recorded scope differs from target scope.",
+    )
+    p_import.add_argument(
+        "--signing-key-env",
+        default=None,
+        help="Environment variable name containing the HMAC-SHA256 bundle verification key.",
+    )
+
+    p_blocks = subparsers.add_parser(
+        "blocks", help="Manage pinned core memory blocks in the bound scope."
+    )
+    _add_common_options(p_blocks, suppress_defaults=True)
+    blocks_sub = p_blocks.add_subparsers(dest="blocks_command", required=True)
+
+    p_blocks_list = blocks_sub.add_parser("list", help="List pinned memory blocks.")
+    _add_common_options(p_blocks_list, suppress_defaults=True)
+
+    p_blocks_set = blocks_sub.add_parser(
+        "set", help="Create or replace a pinned block."
+    )
+    _add_common_options(p_blocks_set, suppress_defaults=True)
+    p_blocks_set.add_argument("label", help="Block label.")
+    p_blocks_set.add_argument("value", help="Block text value.")
+    p_blocks_set.add_argument("--description", default="", help="Optional description.")
+    p_blocks_set.add_argument(
+        "--char-limit",
+        type=int,
+        default=4000,
+        help="Maximum block characters (default: 4000).",
+    )
+    p_blocks_set.add_argument(
+        "--read-only",
+        action="store_true",
+        help="Mark block read-only (immutable directive).",
+    )
+
+    p_blocks_append = blocks_sub.add_parser(
+        "append", help="Append text to an existing mutable pinned block."
+    )
+    _add_common_options(p_blocks_append, suppress_defaults=True)
+    p_blocks_append.add_argument("label", help="Block label.")
+    p_blocks_append.add_argument("text", help="Text to append.")
+    p_blocks_append.add_argument(
+        "--expected-version",
+        type=int,
+        default=None,
+        help="Optional CAS expected version.",
     )
 
     return root
@@ -183,6 +301,44 @@ def _collect_stats(memory: SyncAgentMemory, scope: MemoryScope) -> dict[str, Any
     }
 
 
+def _read_signing_key_from_env(env_var: str | None) -> str | None:
+    if env_var is None:
+        return None
+    val = os.environ.get(env_var)
+    if not val:
+        raise ValueError(
+            f"Signing key environment variable {env_var!r} is unset or empty"
+        )
+    return val
+
+
+def _write_restricted_text(path: Path, content: str) -> None:
+    """Atomically write *content* as UTF-8 with owner-only 0600 permissions on POSIX."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
+    encoded = content.encode("utf-8")
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    try:
+        fd = os.open(tmp_path, flags, 0o600)
+        try:
+            view = memoryview(encoded)
+            written = 0
+            while written < len(encoded):
+                written += os.write(fd, view[written:])
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        _restrict_file_permissions(tmp_path)
+        os.replace(tmp_path, path)
+        _restrict_file_permissions(path)
+    except BaseException:
+        try:
+            tmp_path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
 def _emit(
     out: TextIO, payload: Any, *, as_json: bool, text_lines: Sequence[str]
 ) -> None:
@@ -228,6 +384,10 @@ def main(
                 mcp_argv.extend(["--workspace", scope.project_id])
             if args.allow_write:
                 mcp_argv.append("--allow-write")
+            if args.allow_export:
+                mcp_argv.append("--allow-export")
+            if args.model is not None:
+                mcp_argv.extend(["--model", args.model])
             return int(v3_stdio.main(mcp_argv, stdin=mcp_stdin, stdout=mcp_stdout))
 
         if args.command == "remember":
@@ -306,7 +466,8 @@ def main(
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
                 payload = _collect_stats(memory, scope)
             lines = [
-                f"Scope: tenant={scope.tenant_id} user={scope.user_id} agent={scope.agent_id} workspace={scope.project_id or '-'}",
+                f"Scope: tenant={scope.tenant_id} user={scope.user_id} "
+                f"agent={scope.agent_id} workspace={scope.project_id or '-'}",
                 f"Total records: {payload['total']}",
                 "By status: "
                 + ", ".join(f"{k}={v}" for k, v in payload["by_status"].items()),
@@ -321,9 +482,143 @@ def main(
             _emit(out, payload, as_json=as_json, text_lines=lines)
             return 0
 
+        if args.command == "verify":
+            with SyncAgentMemory.open(db_path, scope=scope) as memory:
+                verification = memory.verify_chain()
+            payload = asdict(verification)
+            lines = [
+                f"Chain valid={verification.valid} entries={verification.entry_count} "
+                f"head_seq={verification.head_seq} head_hash={verification.head_hash}"
+            ]
+            if verification.error:
+                lines.append(
+                    f"Error: {verification.error} (seq={verification.broken_seq})"
+                )
+            _emit(out, payload, as_json=as_json, text_lines=lines)
+            return 0 if verification.valid else 1
+
+        if args.command == "manifest":
+            with SyncAgentMemory.open(db_path, scope=scope) as memory:
+                manifest_obj = memory.manifest()
+            payload = manifest_obj.to_dict()
+            lines = [
+                f"Manifest format={manifest_obj.format} schema={manifest_obj.schema_version} "
+                f"journal_valid={manifest_obj.journal_valid} hash={manifest_obj.manifest_hash}"
+            ]
+            _emit(out, payload, as_json=as_json, text_lines=lines)
+            return 0
+
+        if args.command == "export":
+            signing_key = _read_signing_key_from_env(args.signing_key_env)
+            with SyncAgentMemory.open(db_path, scope=scope) as memory:
+                bundle = memory.export_bundle(
+                    include_blocks=not args.no_blocks,
+                    include_utility=not args.no_utility,
+                    allow_secrets=bool(args.allow_secrets),
+                    signing_key=signing_key,
+                )
+            if args.output is not None:
+                _write_restricted_text(
+                    Path(args.output),
+                    json.dumps(bundle, ensure_ascii=False, indent=2) + "\n",
+                )
+                summary = {
+                    "output": str(args.output),
+                    "format": bundle["format"],
+                    "body_sha256": bundle["body_sha256"],
+                    "signed": "hmac_sha256" in bundle,
+                    "memories": len(bundle["body"]["memories"]),
+                    "blocks": len(bundle["body"]["blocks"]),
+                }
+                _emit(
+                    out,
+                    summary,
+                    as_json=as_json,
+                    text_lines=[
+                        f"Exported {summary['memories']} memories and {summary['blocks']} blocks "
+                        f"to {args.output} (sha256={summary['body_sha256']})"
+                    ],
+                )
+            else:
+                out.write(json.dumps(bundle, ensure_ascii=False, indent=2) + "\n")
+                out.flush()
+            return 0
+
+        if args.command == "import":
+            signing_key = _read_signing_key_from_env(args.signing_key_env)
+            raw_bundle = json.loads(Path(args.bundle_path).read_text(encoding="utf-8"))
+            with SyncAgentMemory.open(db_path, scope=scope) as memory:
+                report = memory.import_bundle(
+                    raw_bundle,
+                    trust_ledger=bool(args.trust_ledger),
+                    allow_rescope=bool(args.allow_rescope),
+                    signing_key=signing_key,
+                )
+            payload = asdict(report)
+            lines = [
+                f"Imported={report.imported} skipped_existing={report.skipped_existing} "
+                f"blocks_imported={report.blocks_imported} sha256={report.body_sha256}"
+            ]
+            _emit(out, payload, as_json=as_json, text_lines=lines)
+            return 0
+
+        if args.command == "blocks":
+            with SyncAgentMemory.open(db_path, scope=scope) as memory:
+                if args.blocks_command == "list":
+                    blocks = memory.list_blocks()
+                    payload = {
+                        "scope": serialize_scope(scope),
+                        "count": len(blocks),
+                        "blocks": [serialize_block(b) for b in blocks],
+                    }
+                    lines = (
+                        [
+                            f"{b.label} (v{b.version}, read_only={b.read_only}): {b.value}"
+                            for b in blocks
+                        ]
+                        if blocks
+                        else ["No pinned blocks found."]
+                    )
+                    _emit(out, payload, as_json=as_json, text_lines=lines)
+                    return 0
+                if args.blocks_command == "set":
+                    block = memory.upsert_block(
+                        args.label,
+                        args.value,
+                        description=args.description,
+                        char_limit=args.char_limit,
+                        read_only=bool(args.read_only),
+                    )
+                    payload = serialize_block(block)
+                    _emit(
+                        out,
+                        payload,
+                        as_json=as_json,
+                        text_lines=[
+                            f"Set block {block.label!r} v{block.version} (read_only={block.read_only})"
+                        ],
+                    )
+                    return 0
+                if args.blocks_command == "append":
+                    block = memory.append_block(
+                        args.label,
+                        args.text,
+                        expected_version=args.expected_version,
+                    )
+                    payload = serialize_block(block)
+                    _emit(
+                        out,
+                        payload,
+                        as_json=as_json,
+                        text_lines=[
+                            f"Appended block {block.label!r} -> v{block.version}"
+                        ],
+                    )
+                    return 0
+
         parser.error(f"Unknown command: {args.command}")
         return 2
-    except (AgentMemoryError, ValueError, json.JSONDecodeError) as exc:
+    except (AgentMemoryError, OSError, ValueError, json.JSONDecodeError) as exc:
         err.write(f"Error: {exc}\n")
         err.flush()
         return 1

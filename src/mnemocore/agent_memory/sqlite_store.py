@@ -6,12 +6,26 @@ import asyncio
 import builtins
 import sqlite3
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
-from typing import Any, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Optional, TypeVar
 
+from .blocks import (
+    MemoryBlock,
+)
+from .blocks import append_block as _append_block
+from .blocks import delete_block as _delete_block
+from .blocks import get_block as _get_block
+from .blocks import list_blocks as _list_blocks
+from .blocks import replace_block as _replace_block
+from .blocks import upsert_block as _upsert_block
 from .erasure import ErasureReceipt, database_operation_lock, physically_erase
 from .errors import ClosedStoreError
 from .fingerprint import fingerprint_similarity
+from .hashchain import ChainVerificationResult
+from .hashchain import verify_chain as _verify_chain
+from .manifest import StoreManifest
+from .manifest import build_manifest as _build_manifest
 from .models import (
     MemoryHistoryEntry,
     MemoryKind,
@@ -41,8 +55,21 @@ from .sqlite_writes import (
     _thaw_json,
 )
 from .store import MemoryWrite
+from .utility import OutcomeSource, PrunePolicy, UtilityLedger, UtilityStats
+
+if TYPE_CHECKING:
+    from .admission import AdmissionFilter
+    from .portable import ImportReport
 
 _T = TypeVar("_T")
+
+
+def _with_conn(
+    path: Path,
+    operation: Callable[[sqlite3.Connection], _T],
+) -> _T:
+    with closing(_connect(path)) as connection:
+        return operation(connection)
 
 
 def _apply_hdv_rerank(
@@ -311,6 +338,251 @@ class SQLiteMemoryStore:
             valid_at=valid_at,
             known_at=known_at,
         )
+
+    async def upsert_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+        value: str,
+        *,
+        description: str = "",
+        char_limit: int = 4000,
+        read_only: bool = False,
+    ) -> MemoryBlock:
+        return await self._run(
+            _with_conn,
+            lambda conn: _upsert_block(
+                conn,
+                scope,
+                label,
+                value,
+                description=description,
+                char_limit=char_limit,
+                read_only=read_only,
+            ),
+        )
+
+    async def get_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+    ) -> MemoryBlock | None:
+        return await self._run(
+            _with_conn,
+            lambda conn: _get_block(conn, scope, label),
+        )
+
+    async def list_blocks(
+        self,
+        scope: MemoryScope,
+    ) -> builtins.list[MemoryBlock]:
+        return await self._run(
+            _with_conn,
+            lambda conn: _list_blocks(conn, scope),
+        )
+
+    async def append_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+        text: str,
+        *,
+        separator: str = "\n",
+        expected_version: int | None = None,
+    ) -> MemoryBlock:
+        return await self._run(
+            _with_conn,
+            lambda conn: _append_block(
+                conn,
+                scope,
+                label,
+                text,
+                separator=separator,
+                expected_version=expected_version,
+            ),
+        )
+
+    async def replace_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+        old_text: str,
+        new_text: str,
+        *,
+        expected_version: int | None = None,
+    ) -> MemoryBlock:
+        return await self._run(
+            _with_conn,
+            lambda conn: _replace_block(
+                conn,
+                scope,
+                label,
+                old_text,
+                new_text,
+                expected_version=expected_version,
+            ),
+        )
+
+    async def delete_block(
+        self,
+        scope: MemoryScope,
+        label: str,
+    ) -> bool:
+        return await self._run(
+            _with_conn,
+            lambda conn: _delete_block(conn, scope, label),
+        )
+
+    async def verify_chain(
+        self,
+        scope: MemoryScope,
+    ) -> ChainVerificationResult:
+        return await self._run(
+            _with_conn,
+            lambda conn: _verify_chain(conn, scope.scope_key),
+        )
+
+    async def manifest(
+        self,
+        scope: MemoryScope,
+    ) -> StoreManifest:
+        return await self._run(
+            _with_conn,
+            lambda conn: _build_manifest(conn, scope),
+        )
+
+    async def export_bundle(
+        self,
+        scope: MemoryScope,
+        *,
+        include_blocks: bool = True,
+        include_utility: bool = True,
+    ) -> dict[str, Any]:
+        from .portable import export_bundle as _export_bundle
+
+        return await self._run(
+            _with_conn,
+            lambda conn: _export_bundle(
+                conn,
+                scope,
+                include_blocks=include_blocks,
+                include_utility=include_utility,
+            ),
+        )
+
+    async def import_bundle(
+        self,
+        scope: MemoryScope,
+        bundle: Mapping[str, Any],
+        *,
+        admission_filter: AdmissionFilter | None = None,
+        trust_ledger: bool = False,
+    ) -> ImportReport:
+        from .portable import import_bundle as _import_bundle
+
+        return await self._run(
+            _with_conn,
+            lambda conn: _import_bundle(
+                conn,
+                scope,
+                bundle,
+                admission_filter=admission_filter,
+                trust_ledger=trust_ledger,
+            ),
+        )
+
+    async def record_outcome(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        task_id: str,
+        delta: float,
+        *,
+        source: OutcomeSource = OutcomeSource.COUNTERFACTUAL,
+        situation_key: str = "",
+        model_id: str = "",
+        agent_id: str = "",
+        verdict: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        policy: PrunePolicy | None = None,
+    ) -> bool:
+        return await self._run(
+            _with_conn,
+            lambda conn: UtilityLedger(conn, ensure_schema=False).record_outcome(
+                scope,
+                memory_id,
+                task_id,
+                delta,
+                source=source,
+                situation_key=situation_key,
+                model_id=model_id,
+                agent_id=agent_id,
+                verdict=verdict,
+                idempotency_key=idempotency_key,
+                policy=policy,
+            ),
+        )
+
+    async def utility_stats(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+    ) -> UtilityStats:
+        return await self._run(
+            _with_conn,
+            lambda conn: UtilityLedger(conn, ensure_schema=False).stats(
+                scope, memory_id
+            ),
+        )
+
+    async def hidden_for(
+        self,
+        scope: MemoryScope,
+        model_id: str,
+        memory_ids: Sequence[str] | None = None,
+        *,
+        policy: PrunePolicy | None = None,
+    ) -> set[str]:
+        def _op(conn: sqlite3.Connection) -> set[str]:
+            if memory_ids is None:
+                rows = conn.execute(
+                    """
+                    SELECT DISTINCT memory_id FROM memory_utility_context
+                    WHERE scope_key = ? AND model_id = ?
+                    UNION
+                    SELECT id AS memory_id FROM memories
+                    WHERE scope_key = ?
+                    """,
+                    (scope.scope_key, model_id.strip(), scope.scope_key),
+                ).fetchall()
+                target_ids: Sequence[str] = [str(row[0]) for row in rows]
+            else:
+                target_ids = memory_ids
+            return UtilityLedger(conn, ensure_schema=False).hidden_for(
+                scope,
+                model_id,
+                target_ids,
+                policy=policy,
+            )
+
+        return await self._run(_with_conn, _op)
+
+    async def unretire(
+        self,
+        scope: MemoryScope,
+        memory_id: str,
+        model_id: str | None = None,
+    ) -> None:
+        normalized_model = "" if model_id is None else model_id
+
+        def _op(conn: sqlite3.Connection) -> None:
+            UtilityLedger(conn, ensure_schema=False).unretire(
+                scope,
+                memory_id,
+                model_id=normalized_model,
+            )
+
+        await self._run(_with_conn, _op)
 
 
 __all__ = [

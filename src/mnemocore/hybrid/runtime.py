@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -28,6 +29,7 @@ from .plans import (
     validate_plan,
 )
 from .retrieval import DeterministicHybridRetriever
+from .vector_cache import ScopedHDVCache
 
 
 @dataclass(frozen=True, slots=True)
@@ -110,6 +112,29 @@ def _require_client_scope(memory: AgentMemory, scope: MemoryScope) -> None:
         raise ExactScopeError("runtime scope does not match the AgentMemory scope")
 
 
+def _normalize_hidden_ids(
+    hidden_memory_ids: AbstractSet[str] | None,
+) -> frozenset[str]:
+    if hidden_memory_ids is None:
+        return frozenset()
+    if isinstance(hidden_memory_ids, (str, bytes)) or not isinstance(
+        hidden_memory_ids, AbstractSet
+    ):
+        raise TypeError("hidden_memory_ids must be a set of memory IDs or None")
+    normalized: set[str] = set()
+    for memory_id in hidden_memory_ids:
+        if not isinstance(memory_id, str) or not memory_id:
+            raise ValueError("hidden_memory_ids must contain non-empty strings")
+        normalized.add(memory_id)
+    return frozenset(normalized)
+
+
+def _validate_optional_kind(kind: MemoryKind | None) -> MemoryKind | None:
+    if kind is not None and not isinstance(kind, MemoryKind):
+        raise TypeError("kind must be a MemoryKind or None")
+    return kind
+
+
 class HybridMemoryRuntime:
     """An async exact-scope retrieval runtime backed solely by AgentMemory."""
 
@@ -129,6 +154,7 @@ class HybridMemoryRuntime:
         self._scope = scope
         self._candidate_budget = _validate_candidate_budget(candidate_budget)
         self._retriever = DeterministicHybridRetriever()
+        self._vector_cache = ScopedHDVCache(scope)
         self._last_retrieval_observability = RetrievalObservability(candidate_count=0)
 
     @classmethod
@@ -151,36 +177,62 @@ class HybridMemoryRuntime:
         """Return content-free metadata for the most recent recall."""
         return self._last_retrieval_observability
 
+    @property
+    def vector_cache(self) -> ScopedHDVCache:
+        """Return this runtime's ephemeral exact-scope BinaryHDV vector cache."""
+        return self._vector_cache
+
     async def recall(
         self,
         scope: MemoryScope,
         query: str,
         *,
         limit: int = 10,
+        hidden_memory_ids: AbstractSet[str] | None = None,
+        kind: MemoryKind | None = None,
     ) -> tuple[HybridRecallResult, ...]:
         """Retrieve only records whose scope is exactly ``scope``.
 
-        AgentMemory remains the only durable source; this layer holds no index
-        or persisted projection and deliberately requests no ancestor scope.
+        Filters out ``hidden_memory_ids`` and non-matching ``kind`` before
+        retrieval ranking and truncation to ``limit`` across the full
+        ``candidate_budget``. AgentMemory remains the only durable source;
+        this layer holds no persisted projection and never requests an ancestor
+        scope.
         """
         request = RetrievalRequest(scope=scope, query=query, limit=limit)
         self._require_exact_scope(request.scope)
-        records: list[MemoryRecord] = []
+        hidden_set = _normalize_hidden_ids(hidden_memory_ids)
+        kind_filter = _validate_optional_kind(kind)
+
+        visible_records: list[MemoryRecord] = []
+        scanned = 0
         offset = 0
-        while len(records) < self._candidate_budget:
-            page_limit = min(
-                _CANDIDATE_PAGE_SIZE, self._candidate_budget - len(records)
-            )
-            page = await self._memory.list(limit=page_limit, offset=offset)
-            records.extend(page)
+        while scanned < self._candidate_budget:
+            page_limit = min(_CANDIDATE_PAGE_SIZE, self._candidate_budget - scanned)
+            if kind_filter is not None:
+                page = await self._memory.list(
+                    kind=kind_filter, limit=page_limit, offset=offset
+                )
+            else:
+                page = await self._memory.list(limit=page_limit, offset=offset)
+            scanned += len(page)
+            for record in page:
+                if hidden_set and record.id in hidden_set:
+                    continue
+                if kind_filter is not None and record.kind != kind_filter:
+                    continue
+                visible_records.append(record)
             if len(page) < page_limit:
                 break
             offset += len(page)
+
         self._last_retrieval_observability = RetrievalObservability(
-            candidate_count=len(records),
+            candidate_count=len(visible_records),
             scoring_version=SCORING_VERSION,
         )
-        return self._retriever.retrieve(request, records)
+        return self._retriever.retrieve(
+            request, visible_records, vector_cache=self._vector_cache
+        )
 
     async def remember(
         self,
@@ -250,6 +302,7 @@ class SyncHybridMemoryRuntime:
         self._scope = scope
         self._candidate_budget = _validate_candidate_budget(candidate_budget)
         self._retriever = DeterministicHybridRetriever()
+        self._vector_cache = ScopedHDVCache(scope)
         self._last_retrieval_observability = RetrievalObservability(candidate_count=0)
 
     @classmethod
@@ -271,31 +324,54 @@ class SyncHybridMemoryRuntime:
         """Return content-free metadata for the most recent recall."""
         return self._last_retrieval_observability
 
+    @property
+    def vector_cache(self) -> ScopedHDVCache:
+        """Return this runtime's ephemeral exact-scope BinaryHDV vector cache."""
+        return self._vector_cache
+
     def recall(
         self,
         scope: MemoryScope,
         query: str,
         *,
         limit: int = 10,
+        hidden_memory_ids: AbstractSet[str] | None = None,
+        kind: MemoryKind | None = None,
     ) -> tuple[HybridRecallResult, ...]:
         request = RetrievalRequest(scope=scope, query=query, limit=limit)
         self._require_exact_scope(request.scope)
-        records: list[MemoryRecord] = []
+        hidden_set = _normalize_hidden_ids(hidden_memory_ids)
+        kind_filter = _validate_optional_kind(kind)
+
+        visible_records: list[MemoryRecord] = []
+        scanned = 0
         offset = 0
-        while len(records) < self._candidate_budget:
-            page_limit = min(
-                _CANDIDATE_PAGE_SIZE, self._candidate_budget - len(records)
-            )
-            page = self._memory.list(limit=page_limit, offset=offset)
-            records.extend(page)
+        while scanned < self._candidate_budget:
+            page_limit = min(_CANDIDATE_PAGE_SIZE, self._candidate_budget - scanned)
+            if kind_filter is not None:
+                page = self._memory.list(
+                    kind=kind_filter, limit=page_limit, offset=offset
+                )
+            else:
+                page = self._memory.list(limit=page_limit, offset=offset)
+            scanned += len(page)
+            for record in page:
+                if hidden_set and record.id in hidden_set:
+                    continue
+                if kind_filter is not None and record.kind != kind_filter:
+                    continue
+                visible_records.append(record)
             if len(page) < page_limit:
                 break
             offset += len(page)
+
         self._last_retrieval_observability = RetrievalObservability(
-            candidate_count=len(records),
+            candidate_count=len(visible_records),
             scoring_version=SCORING_VERSION,
         )
-        return self._retriever.retrieve(request, records)
+        return self._retriever.retrieve(
+            request, visible_records, vector_cache=self._vector_cache
+        )
 
     def remember(
         self,

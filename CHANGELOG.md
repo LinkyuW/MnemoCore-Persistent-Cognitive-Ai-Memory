@@ -7,6 +7,23 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **SQLite Schema v3 & Provable Forgetting**: Added canonical JSON serialization (`canonical.py`), per-scope immutable SHA-256 hash-chained audit journal (`hashchain.py`), 256-bit salted content commitments, self-hashing content-free `StoreManifest` (`manifest.py`), and `py.typed` (PEP 561). Physical `erase()` destroys salts and utility rows while keeping `verify_chain()` valid.
+- **Counterfactual Utility Ledger & Check Receipts**: Added `UtilityLedger` (`utility.py`) tracking Beta posteriors across global, situation, and per-`(model, agent)` contexts with strict channel separation (online outcomes carry zero ranking/retirement weight), per-model `hidden_for()` isolation, reversible model-scoped `unretire()`, and deterministic `verdict_from_checks()` (`checks.py`).
+- **Sleep with Ground Truth & Consequence Benchmark**: Added pure-stdlib counterfactual replay engine (`hybrid/sleep.py`) with leave-one-out, add-one, and promotion probes, plus the deterministic offline synthetic benchmark (`benchmarks/consequence_eval.py`) evaluating strictly disjoint train vs held-out splits at equal `context_size = 3`.
+- **Pinned Core Memory Blocks & Portable Bundles (`mnemocore.portable/1`)**: Added always-in-context `memory_blocks` (`blocks.py`) with `char_limit`, `read_only` directives, and optimistic CAS `expected_version` concurrency, plus hash-verified portable bundles (`portable.py`) with atomic `AdmissionFilter` secret scanning, optional HMAC-SHA256 signing, scope enforcement, and `trust_ledger=False` defaults.
+- **Zero-LLM Associative Graph Builder & Query Parser**: Added deterministic entity/identifier extraction and bounded `co_entity` / session `follows` / BinaryHDV `similar_to` edge inference (`hybrid/graph_builder.py`), plus signal-scored natural-language temporal query parsing, 5-mode tag matching, and parameterized SQLite `json_extract` metadata filtering (`hybrid/query_parser.py`).
+- **Hybrid Ranking Extensions**: Added opt-in utility-aware ranking with evidence-sufficiency gating, soft access-aware memory decay (`DecayConfig`, 0.3x floor), and rank-space RRF strategy boosting (`HybridRetriever`), plus `ScopedHDVCache` reuse and pre-truncation hidden/kind filtering in `HybridMemoryRuntime`.
+- **Assisted Memory Review Mode (Opt-In, Proposals-Only)**: Added read-only assisted review policy (`agent_memory/review.py`) with trusted out-of-band approval, delimiter-framed untrusted payloads, revision checks, and token/batch/session budgets, exposed via `mnemocore-mcp --memory-review assisted` along with Claude Code / Codex templates and `examples/assisted_memory_review_demo.py`.
+- **CLI & MCP Expansion**: Added `blocks`, `verify`, `manifest`, `export`, and `import` subcommands to `mnemocore-v3`, and `memory_verify`, `memory_manifest`, `memory_export` (`--allow-export`), `memory_record_outcome` (strictly `online` over MCP), and `memory_blocks_*` tools to `mnemocore-mcp`.
+
+### Fixed
+
+- Unified `memory_utility` / `memory_utility_context` DDL between `schema.py` v3 and `utility.py`, bounded utility `delta` updates, and fixed global `unretire()` visibility across per-model summaries.
+- Hardened `parse_temporal_query()` against out-of-range relative year offsets, reversed `between` ranges, and ISO timestamps with time components; added hex/ASCII pre-validation before `hmac.compare_digest` in `hashchain.py` and `manifest.py`.
+- Fixed `README.md` `compute_idf_term_weights()` example, removed dead `benchmarks/memory_footprint.py`, updated `benchmarks/README.md`, added automatic `src/` `PYTHONPATH` propagation in `benchmarks/agent_memory_baseline.py`, strengthened `consequence_eval.py` and `retrieval_eval.py` probes, and guarded `.github/workflows/docker-publish.yml` when no `Dockerfile` is present.
+
 ## [5.0.0] — 2026-12-13
 
 ### Added

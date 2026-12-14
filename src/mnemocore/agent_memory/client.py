@@ -4,15 +4,19 @@ from __future__ import annotations
 
 import asyncio
 import builtins
+import inspect
 import threading
 from collections.abc import Callable, Coroutine, Mapping, Sequence
 from pathlib import Path
-from typing import Any, Optional, TypeVar
+from typing import TYPE_CHECKING, Any, Optional, TypeVar
 from uuid import uuid4
 
+from .blocks import MemoryBlock
 from .context import CONTEXT_LEVELS, compile_context_pack
 from .erasure import ErasureReceipt
 from .errors import AgentMemoryError, ClosedStoreError, StorageError
+from .hashchain import ChainVerificationResult
+from .manifest import StoreManifest
 from .models import (
     ContextPack,
     MemoryHistoryEntry,
@@ -23,8 +27,13 @@ from .models import (
     MemoryStatus,
     RecallResult,
 )
-from .sqlite_store import SQLiteMemoryStore
+from .sqlite_store import SQLiteMemoryStore, _with_conn
 from .store import MemoryStore, MemoryWrite
+from .utility import OutcomeSource, PrunePolicy, UtilityStats
+
+if TYPE_CHECKING:
+    from .admission import AdmissionFilter
+    from .portable import ImportReport
 
 _T = TypeVar("_T")
 
@@ -70,6 +79,13 @@ class AgentMemory:
     def _ensure_open(self) -> None:
         if self._closed:
             raise ClosedStoreError("Agent memory store is closed")
+
+    def _require_store_method(self, name: str, label: str) -> Callable[..., Any]:
+        self._ensure_open()
+        operation = getattr(self._store, name, None)
+        if not callable(operation):
+            raise StorageError(f"memory store does not support {label}")
+        return operation
 
     async def remember(
         self,
@@ -269,16 +285,255 @@ class AgentMemory:
         cascade: bool = False,
     ) -> ErasureReceipt:
         """Physically erase selected memories in this exact scope."""
-        self._ensure_open()
-        operation = getattr(self._store, "erase", None)
-        if not callable(operation):
-            raise StorageError("memory store does not support physical erasure")
+        operation = self._require_store_method("erase", "physical erasure")
         result: ErasureReceipt = await operation(
             self._scope,
             memory_ids,
             cascade=cascade,
         )
         return result
+
+    async def upsert_block(
+        self,
+        label: str,
+        value: str,
+        *,
+        description: str = "",
+        char_limit: int = 4000,
+        read_only: bool = False,
+    ) -> MemoryBlock:
+        operation = self._require_store_method("upsert_block", "pinned memory blocks")
+        result: MemoryBlock = await operation(
+            self._scope,
+            label,
+            value,
+            description=description,
+            char_limit=char_limit,
+            read_only=read_only,
+        )
+        return result
+
+    async def get_block(self, label: str) -> MemoryBlock | None:
+        operation = self._require_store_method("get_block", "pinned memory blocks")
+        result: MemoryBlock | None = await operation(self._scope, label)
+        return result
+
+    async def list_blocks(self) -> builtins.list[MemoryBlock]:
+        operation = self._require_store_method("list_blocks", "pinned memory blocks")
+        result: builtins.list[MemoryBlock] = await operation(self._scope)
+        return result
+
+    async def append_block(
+        self,
+        label: str,
+        text: str,
+        *,
+        separator: str = "\n",
+        expected_version: int | None = None,
+    ) -> MemoryBlock:
+        operation = self._require_store_method("append_block", "pinned memory blocks")
+        result: MemoryBlock = await operation(
+            self._scope,
+            label,
+            text,
+            separator=separator,
+            expected_version=expected_version,
+        )
+        return result
+
+    async def replace_block(
+        self,
+        label: str,
+        old_text: str,
+        new_text: str,
+        *,
+        expected_version: int | None = None,
+    ) -> MemoryBlock:
+        operation = self._require_store_method("replace_block", "pinned memory blocks")
+        result: MemoryBlock = await operation(
+            self._scope,
+            label,
+            old_text,
+            new_text,
+            expected_version=expected_version,
+        )
+        return result
+
+    async def delete_block(self, label: str) -> bool:
+        operation = self._require_store_method("delete_block", "pinned memory blocks")
+        result: bool = await operation(self._scope, label)
+        return result
+
+    async def verify_chain(self) -> ChainVerificationResult:
+        operation = self._require_store_method(
+            "verify_chain", "audit journal verification"
+        )
+        result: ChainVerificationResult = await operation(self._scope)
+        return result
+
+    async def manifest(self) -> StoreManifest:
+        operation = self._require_store_method("manifest", "store manifests")
+        result: StoreManifest = await operation(self._scope)
+        return result
+
+    async def export_bundle(
+        self,
+        *,
+        include_blocks: bool = True,
+        include_utility: bool = True,
+        allow_secrets: bool = False,
+        signing_key: bytes | str | None = None,
+    ) -> dict[str, Any]:
+        operation = self._require_store_method(
+            "export_bundle", "portable bundle export"
+        )
+        if not allow_secrets and signing_key is None:
+            result: dict[str, Any] = await operation(
+                self._scope,
+                include_blocks=include_blocks,
+                include_utility=include_utility,
+            )
+            return result
+        params = inspect.signature(operation).parameters
+        if "allow_secrets" in params and "signing_key" in params:
+            result = await operation(
+                self._scope,
+                include_blocks=include_blocks,
+                include_utility=include_utility,
+                allow_secrets=allow_secrets,
+                signing_key=signing_key,
+            )
+            return result
+        if isinstance(self._store, SQLiteMemoryStore):
+            from .portable import export_bundle as _export_bundle
+
+            result = await self._store._run(
+                _with_conn,
+                lambda conn: _export_bundle(
+                    conn,
+                    self._scope,
+                    include_blocks=include_blocks,
+                    include_utility=include_utility,
+                    allow_secrets=allow_secrets,
+                    signing_key=signing_key,
+                ),
+            )
+            return result
+        raise StorageError(
+            "Configured store does not support allow_secrets or signing_key on export_bundle"
+        )
+
+    async def import_bundle(
+        self,
+        bundle: Mapping[str, Any],
+        *,
+        admission_filter: AdmissionFilter | None = None,
+        trust_ledger: bool = False,
+        allow_rescope: bool = False,
+        signing_key: bytes | str | None = None,
+    ) -> ImportReport:
+        operation = self._require_store_method(
+            "import_bundle", "portable bundle import"
+        )
+        if not allow_rescope and signing_key is None:
+            result: ImportReport = await operation(
+                self._scope,
+                bundle,
+                admission_filter=admission_filter,
+                trust_ledger=trust_ledger,
+            )
+            return result
+        params = inspect.signature(operation).parameters
+        if "allow_rescope" in params and "signing_key" in params:
+            result = await operation(
+                self._scope,
+                bundle,
+                admission_filter=admission_filter,
+                trust_ledger=trust_ledger,
+                allow_rescope=allow_rescope,
+                signing_key=signing_key,
+            )
+            return result
+        if isinstance(self._store, SQLiteMemoryStore):
+            from .portable import import_bundle as _import_bundle
+
+            result = await self._store._run(
+                _with_conn,
+                lambda conn: _import_bundle(
+                    conn,
+                    self._scope,
+                    bundle,
+                    admission_filter=admission_filter,
+                    trust_ledger=trust_ledger,
+                    allow_rescope=allow_rescope,
+                    signing_key=signing_key,
+                ),
+            )
+            return result
+        raise StorageError(
+            "Configured store does not support allow_rescope or signing_key on import_bundle"
+        )
+
+    async def record_outcome(
+        self,
+        memory_id: str,
+        task_id: str,
+        delta: float,
+        *,
+        source: OutcomeSource = OutcomeSource.COUNTERFACTUAL,
+        situation_key: str = "",
+        model_id: str = "",
+        agent_id: str = "",
+        verdict: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        policy: PrunePolicy | None = None,
+    ) -> bool:
+        operation = self._require_store_method(
+            "record_outcome", "utility ledger outcomes"
+        )
+        result: bool = await operation(
+            self._scope,
+            memory_id,
+            task_id,
+            delta,
+            source=source,
+            situation_key=situation_key,
+            model_id=model_id,
+            agent_id=agent_id,
+            verdict=verdict,
+            idempotency_key=idempotency_key,
+            policy=policy,
+        )
+        return result
+
+    async def utility_stats(self, memory_id: str) -> UtilityStats:
+        operation = self._require_store_method("utility_stats", "utility ledger stats")
+        result: UtilityStats = await operation(self._scope, memory_id)
+        return result
+
+    async def hidden_for(
+        self,
+        model_id: str,
+        memory_ids: Sequence[str] | None = None,
+        *,
+        policy: PrunePolicy | None = None,
+    ) -> set[str]:
+        operation = self._require_store_method("hidden_for", "per-model utility hiding")
+        result: set[str] = await operation(
+            self._scope,
+            model_id,
+            memory_ids,
+            policy=policy,
+        )
+        return result
+
+    async def unretire(
+        self,
+        memory_id: str,
+        model_id: str | None = None,
+    ) -> None:
+        operation = self._require_store_method("unretire", "utility unretirement")
+        await operation(self._scope, memory_id, model_id)
 
     async def start_session(
         self,
@@ -525,6 +780,164 @@ class SyncAgentMemory:
     ) -> ErasureReceipt:
         """Synchronously physically erase selected memories in this exact scope."""
         return self._run(lambda: self._client.erase(memory_ids, cascade=cascade))
+
+    def upsert_block(
+        self,
+        label: str,
+        value: str,
+        *,
+        description: str = "",
+        char_limit: int = 4000,
+        read_only: bool = False,
+    ) -> MemoryBlock:
+        return self._run(
+            lambda: self._client.upsert_block(
+                label,
+                value,
+                description=description,
+                char_limit=char_limit,
+                read_only=read_only,
+            )
+        )
+
+    def get_block(self, label: str) -> MemoryBlock | None:
+        return self._run(lambda: self._client.get_block(label))
+
+    def list_blocks(self) -> builtins.list[MemoryBlock]:
+        return self._run(self._client.list_blocks)
+
+    def append_block(
+        self,
+        label: str,
+        text: str,
+        *,
+        separator: str = "\n",
+        expected_version: int | None = None,
+    ) -> MemoryBlock:
+        return self._run(
+            lambda: self._client.append_block(
+                label,
+                text,
+                separator=separator,
+                expected_version=expected_version,
+            )
+        )
+
+    def replace_block(
+        self,
+        label: str,
+        old_text: str,
+        new_text: str,
+        *,
+        expected_version: int | None = None,
+    ) -> MemoryBlock:
+        return self._run(
+            lambda: self._client.replace_block(
+                label,
+                old_text,
+                new_text,
+                expected_version=expected_version,
+            )
+        )
+
+    def delete_block(self, label: str) -> bool:
+        return self._run(lambda: self._client.delete_block(label))
+
+    def verify_chain(self) -> ChainVerificationResult:
+        return self._run(self._client.verify_chain)
+
+    def manifest(self) -> StoreManifest:
+        return self._run(self._client.manifest)
+
+    def export_bundle(
+        self,
+        *,
+        include_blocks: bool = True,
+        include_utility: bool = True,
+        allow_secrets: bool = False,
+        signing_key: bytes | str | None = None,
+    ) -> dict[str, Any]:
+        return self._run(
+            lambda: self._client.export_bundle(
+                include_blocks=include_blocks,
+                include_utility=include_utility,
+                allow_secrets=allow_secrets,
+                signing_key=signing_key,
+            )
+        )
+
+    def import_bundle(
+        self,
+        bundle: Mapping[str, Any],
+        *,
+        admission_filter: AdmissionFilter | None = None,
+        trust_ledger: bool = False,
+        allow_rescope: bool = False,
+        signing_key: bytes | str | None = None,
+    ) -> ImportReport:
+        return self._run(
+            lambda: self._client.import_bundle(
+                bundle,
+                admission_filter=admission_filter,
+                trust_ledger=trust_ledger,
+                allow_rescope=allow_rescope,
+                signing_key=signing_key,
+            )
+        )
+
+    def record_outcome(
+        self,
+        memory_id: str,
+        task_id: str,
+        delta: float,
+        *,
+        source: OutcomeSource = OutcomeSource.COUNTERFACTUAL,
+        situation_key: str = "",
+        model_id: str = "",
+        agent_id: str = "",
+        verdict: Mapping[str, Any] | None = None,
+        idempotency_key: str | None = None,
+        policy: PrunePolicy | None = None,
+    ) -> bool:
+        return self._run(
+            lambda: self._client.record_outcome(
+                memory_id,
+                task_id,
+                delta,
+                source=source,
+                situation_key=situation_key,
+                model_id=model_id,
+                agent_id=agent_id,
+                verdict=verdict,
+                idempotency_key=idempotency_key,
+                policy=policy,
+            )
+        )
+
+    def utility_stats(self, memory_id: str) -> UtilityStats:
+        return self._run(lambda: self._client.utility_stats(memory_id))
+
+    def hidden_for(
+        self,
+        model_id: str,
+        memory_ids: Sequence[str] | None = None,
+        *,
+        policy: PrunePolicy | None = None,
+    ) -> set[str]:
+        return self._run(
+            lambda: self._client.hidden_for(
+                model_id,
+                memory_ids,
+                policy=policy,
+            )
+        )
+
+    def unretire(
+        self,
+        memory_id: str,
+        model_id: str | None = None,
+    ) -> None:
+        self._run(lambda: self._client.unretire(memory_id, model_id))
 
     def start_session(
         self,

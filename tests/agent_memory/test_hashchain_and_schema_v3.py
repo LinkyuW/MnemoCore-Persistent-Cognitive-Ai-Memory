@@ -1,0 +1,517 @@
+"""Tests for canonical JSON, hash-chained audit journal, manifest, and schema v3."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from mnemocore.agent_memory import (
+    AgentMemory,
+    MemoryKind,
+    MemoryScope,
+    MemoryStatus,
+    ValidationError,
+)
+from mnemocore.agent_memory.canonical import (
+    canonical_dumps,
+    canonical_loads,
+    canonical_sha256,
+)
+from mnemocore.agent_memory.hashchain import (
+    GENESIS,
+    append_journal_entry,
+    generate_salt,
+    journal_head,
+    salted_commitment,
+    verify_chain,
+    verify_salted_commitment,
+)
+from mnemocore.agent_memory.manifest import (
+    MANIFEST_FORMAT,
+    StoreManifest,
+    build_manifest,
+    verify_manifest,
+)
+from mnemocore.agent_memory.sqlite_store import SQLiteMemoryStore
+from mnemocore.agent_memory.store import MemoryWrite
+
+# ---------------------------------------------------------------------------
+# Canonical JSON
+# ---------------------------------------------------------------------------
+
+
+def test_canonical_json_handles_finite_floats_and_negative_zero():
+    assert canonical_dumps({"b": 1, "a": 2.5}) == '{"a":2.5,"b":1}'
+    assert canonical_dumps(-0.0) == "0.0"
+    assert canonical_sha256({"x": -0.0}) == canonical_sha256({"x": 0.0})
+    assert canonical_loads('{"z": -0.0, "a": true}') == {"a": True, "z": 0.0}
+    assert canonical_loads(b'{"k": 42}') == {"k": 42}
+
+
+@pytest.mark.parametrize("bad_value", [float("nan"), float("inf"), float("-inf")])
+def test_canonical_dumps_rejects_non_finite_floats(bad_value):
+    with pytest.raises(ValidationError, match="non-finite"):
+        canonical_dumps({"score": bad_value})
+
+
+@pytest.mark.parametrize(
+    "raw_json", ['{"a": 1, "a": 2}', '{"x": NaN}', '{"x": Infinity}']
+)
+def test_canonical_loads_rejects_duplicate_keys_and_non_finite_constants(raw_json):
+    with pytest.raises(ValidationError):
+        canonical_loads(raw_json)
+
+
+def test_canonical_dumps_rejects_non_string_keys_and_unsupported_types():
+    with pytest.raises(ValidationError, match="keys must be strings"):
+        canonical_dumps({1: "one"})
+    with pytest.raises(ValidationError, match="does not support"):
+        canonical_dumps(object())
+
+
+# ---------------------------------------------------------------------------
+# Salted Commitments & Hash-Chained Audit Journal
+# ---------------------------------------------------------------------------
+
+
+def test_salted_commitment_is_domain_separated_and_salt_sensitive():
+    salt_a = generate_salt()
+    salt_b = generate_salt()
+    assert salt_a != salt_b
+    digest_a = salted_commitment(salt_a, "sensitive memory text")
+    digest_b = salted_commitment(salt_b, "sensitive memory text")
+    assert digest_a != digest_b
+    assert verify_salted_commitment(salt_a, "sensitive memory text", digest_a)
+    assert not verify_salted_commitment(salt_b, "sensitive memory text", digest_a)
+    assert not verify_salted_commitment(salt_a, "tampered text", digest_a)
+
+
+@pytest.mark.asyncio
+async def test_writes_populate_commitments_and_valid_per_scope_hash_chain(tmp_path):
+    db_path = tmp_path / "journal.db"
+    scope_a = MemoryScope(user_id="alice", agent_id="planner", project_id="core")
+    scope_b = MemoryScope(user_id="bob", agent_id="planner", project_id="core")
+
+    async with await AgentMemory.open(db_path, scope=scope_a) as mem_a:
+        rec1 = await mem_a.remember("Launch window opens Tuesday", kind=MemoryKind.FACT)
+        batch = await mem_a.remember_many(
+            (MemoryWrite("Batch observation one", MemoryKind.OBSERVATION, 0.9),)
+        )
+        rec2 = await mem_a.supersede(
+            rec1.id,
+            "Launch window opens Wednesday",
+            effective_at="2026-07-20T00:00:00Z",
+            reason="rescheduled",
+        )
+        await mem_a.forget(batch[0].id, reason="obsolete secret phrase")
+
+    async with await AgentMemory.open(db_path, scope=scope_b) as mem_b:
+        await mem_b.remember("Completely separate tenant note")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        res_a = verify_chain(conn, scope_a.scope_key)
+        res_b = verify_chain(conn, scope_b.scope_key)
+        assert res_a.valid is True
+        assert res_a.entry_count == 4
+        assert res_a.head_seq == 4
+        assert res_a.head_hash != GENESIS
+
+        assert res_b.valid is True
+        assert res_b.entry_count == 1
+        assert res_b.head_seq == 1
+        assert res_b.head_hash != res_a.head_hash
+
+        # Audit journal must be strictly content-free and salt-free.
+        journal_rows = conn.execute(
+            "SELECT payload_json, commitment FROM audit_journal WHERE scope_key = ?",
+            (scope_a.scope_key,),
+        ).fetchall()
+        joined_payloads = "\n".join(str(r[0]) for r in journal_rows)
+        assert "Launch window" not in joined_payloads
+        assert "Batch observation" not in joined_payloads
+        assert "obsolete secret phrase" not in joined_payloads
+
+        salts = [
+            row[0]
+            for row in conn.execute(
+                "SELECT content_salt FROM memory_commitments WHERE scope_key = ?",
+                (scope_a.scope_key,),
+            ).fetchall()
+        ]
+        assert len(salts) == 3  # rec1, batch[0], rec2
+        for salt in salts:
+            assert salt not in joined_payloads
+
+        # Verify replacement commitment matches content.
+        row = conn.execute(
+            "SELECT content_salt, content_hash FROM memory_commitments WHERE memory_id = ?",
+            (rec2.id,),
+        ).fetchone()
+        assert row is not None
+        assert verify_salted_commitment(row[0], "Launch window opens Wednesday", row[1])
+
+        # Immutability triggers reject direct UPDATE/DELETE on audit_journal.
+        with pytest.raises(sqlite3.IntegrityError, match="audit_journal is immutable"):
+            conn.execute(
+                "UPDATE audit_journal SET event_type = 'tampered' WHERE scope_key = ?",
+                (scope_a.scope_key,),
+            )
+        with pytest.raises(sqlite3.IntegrityError, match="audit_journal is immutable"):
+            conn.execute(
+                "DELETE FROM audit_journal WHERE scope_key = ?",
+                (scope_a.scope_key,),
+            )
+
+
+@pytest.mark.asyncio
+async def test_verify_chain_detects_tampering_and_sequence_gaps(tmp_path):
+    db_path = tmp_path / "tamper.db"
+    scope = MemoryScope(user_id="alice", agent_id="auditor")
+
+    async with await AgentMemory.open(db_path, scope=scope) as memory:
+        await memory.remember("First entry")
+        await memory.remember("Second entry")
+        await memory.remember("Third entry")
+
+    # Tamper payload on seq=2 by temporarily dropping immutability trigger.
+    with closing(sqlite3.connect(db_path)) as conn:
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_update")
+        conn.execute(
+            "UPDATE audit_journal SET payload_json = '{\"tampered\":true}' "
+            "WHERE scope_key = ? AND seq = 2",
+            (scope.scope_key,),
+        )
+        conn.commit()
+        broken = verify_chain(conn, scope.scope_key)
+        assert broken.valid is False
+        assert broken.broken_seq == 2
+        assert broken.error is not None and "entry_hash mismatch" in broken.error
+
+    # Tamper via deletion (sequence gap).
+    db_path_gap = tmp_path / "gap.db"
+    async with await AgentMemory.open(db_path_gap, scope=scope) as memory:
+        await memory.remember("Alpha")
+        await memory.remember("Beta")
+
+    with closing(sqlite3.connect(db_path_gap)) as conn:
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_delete")
+        conn.execute(
+            "DELETE FROM audit_journal WHERE scope_key = ? AND seq = 1",
+            (scope.scope_key,),
+        )
+        conn.commit()
+        gap_result = verify_chain(conn, scope.scope_key)
+        assert gap_result.valid is False
+        assert gap_result.broken_seq == 2
+        assert gap_result.error is not None and "sequence gap" in gap_result.error
+
+
+# ---------------------------------------------------------------------------
+# Provable Forgetting: erase() destroys salt & utility while chain stays valid
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_erase_destroys_salt_and_utility_while_preserving_valid_hash_chain(
+    tmp_path,
+):
+    db_path = tmp_path / "provable-erase.db"
+    local = MemoryScope(user_id="alice", agent_id="privacy")
+    foreign = MemoryScope(user_id="bob", agent_id="privacy")
+
+    store = await SQLiteMemoryStore.open(db_path)
+    secret = await store.remember(local, "canary-cryptographic-forget-token-xyz")
+    kept = await store.remember(local, "retained local memory")
+    foreign_rec = await store.remember(foreign, "foreign untouched memory")
+
+    # Seed utility/context/observation rows for both local and foreign scopes.
+    with closing(sqlite3.connect(db_path)) as conn:
+        salt_row = conn.execute(
+            "SELECT content_salt, content_hash FROM memory_commitments WHERE memory_id = ?",
+            (secret.id,),
+        ).fetchone()
+        assert salt_row is not None
+        original_salt, original_commitment = str(salt_row[0]), str(salt_row[1])
+
+        now_ts = "2026-07-15T00:00:00.000000Z"
+        for mem_id, sc in ((secret.id, local), (foreign_rec.id, foreign)):
+            conn.execute(
+                "INSERT INTO memory_utility (memory_id, scope_key, updated_at) VALUES (?, ?, ?)",
+                (mem_id, sc.scope_key, now_ts),
+            )
+            conn.execute(
+                """
+                INSERT INTO memory_utility_context (
+                    memory_id, scope_key, situation_key, model_id, agent_id, updated_at
+                ) VALUES (?, ?, '', 'model-a', 'agent-1', ?)
+                """,
+                (mem_id, sc.scope_key, now_ts),
+            )
+            conn.execute(
+                """
+                INSERT INTO memory_outcome_observations (
+                    id, scope_key, memory_id, task_id, outcome, source, created_at
+                ) VALUES (?, ?, ?, 'task-1', 'helped', 'counterfactual', ?)
+                """,
+                (f"obs-{mem_id}", sc.scope_key, mem_id, now_ts),
+            )
+        conn.commit()
+
+    receipt = await store.erase(local, [secret.id])
+    await store.close()
+
+    assert receipt.erased_count == 1
+    assert receipt.retained_count == 1
+    assert receipt.journal_seq == 3  # 2 remembers + 1 erased
+    assert receipt.journal_hash is not None
+
+    # Physical file contains neither plaintext canary nor destroyed salt.
+    raw = db_path.read_bytes()
+    assert b"canary-cryptographic-forget-token-xyz" not in raw
+    assert original_salt.encode("utf-8") not in raw
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        # Hash chain remains 100% valid before & after erasure!
+        chain_local = verify_chain(conn, local.scope_key)
+        chain_foreign = verify_chain(conn, foreign.scope_key)
+        assert chain_local.valid is True
+        assert chain_local.entry_count == 3
+        assert chain_local.head_seq == receipt.journal_seq
+        assert chain_local.head_hash == receipt.journal_hash
+        assert chain_foreign.valid is True
+        assert chain_foreign.entry_count == 1
+
+        # Historical commitment digest remains in audit_journal without salt.
+        committed_in_journal = conn.execute(
+            "SELECT commitment FROM audit_journal WHERE scope_key = ? AND seq = 1",
+            (local.scope_key,),
+        ).fetchone()[0]
+        assert committed_in_journal == original_commitment
+
+        # Local commitment + utility rows for erased memory are gone; kept & foreign remain.
+        for table in (
+            "memory_commitments",
+            "memory_utility",
+            "memory_utility_context",
+            "memory_outcome_observations",
+        ):
+            assert (
+                conn.execute(
+                    f"SELECT count(*) FROM {table} WHERE memory_id = ?",
+                    (secret.id,),
+                ).fetchone()[0]
+                == 0
+            )
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM memory_commitments WHERE memory_id = ?",
+                (kept.id,),
+            ).fetchone()[0]
+            == 1
+        )
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM memory_utility WHERE memory_id = ?",
+                (foreign_rec.id,),
+            ).fetchone()[0]
+            == 1
+        )
+
+
+# ---------------------------------------------------------------------------
+# Content-Free Self-Hashing Manifest & Rebuild Salt Preservation
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_content_free_manifest_self_hash_and_tamper_detection(tmp_path):
+    db_path = tmp_path / "manifest.db"
+    scope = MemoryScope(user_id="alice", agent_id="ops")
+    foreign = MemoryScope(user_id="bob", agent_id="ops")
+
+    async with await AgentMemory.open(db_path, scope=scope) as memory:
+        rec = await memory.remember("super-secret-content-never-in-manifest")
+        await memory.forget(rec.id)
+        await memory.remember("active-secret-content-never-in-manifest")
+
+    async with await AgentMemory.open(db_path, scope=foreign) as other:
+        await other.remember("foreign-only-content")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        manifest = build_manifest(conn, scope)
+        assert isinstance(manifest, StoreManifest)
+        assert manifest.format == MANIFEST_FORMAT
+        assert manifest.schema_version == 3
+        assert manifest.journal_valid is True
+        assert manifest.journal_entry_count == 3
+        assert manifest.memory_counts[MemoryStatus.ACTIVE.value] == 1
+        assert manifest.memory_counts[MemoryStatus.FORGOTTEN.value] == 1
+        assert manifest.commitment_count == 2
+        assert verify_manifest(manifest) is True
+
+        payload = manifest.to_dict()
+        serialized = canonical_dumps(payload)
+        assert "super-secret-content" not in serialized
+        assert "active-secret-content" not in serialized
+        assert "foreign-only-content" not in serialized
+        assert verify_manifest(payload) is True
+
+        tampered = dict(payload)
+        tampered["commitment_count"] = 999
+        assert verify_manifest(tampered) is False
+
+        bad_format = dict(payload)
+        bad_format["format"] = "other-format-1"
+        assert verify_manifest(bad_format) is False
+
+
+@pytest.mark.asyncio
+async def test_rebuild_preserves_commitments_salts_and_hash_chain(tmp_path):
+    db_path = tmp_path / "rebuild-v3.db"
+    scope = MemoryScope(user_id="alice", agent_id="builder")
+
+    store = await SQLiteMemoryStore.open(db_path)
+    rec = await store.remember(scope, "Preserve my salt across rebuild")
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        before_commitment = conn.execute(
+            "SELECT content_salt, content_hash FROM memory_commitments WHERE memory_id = ?",
+            (rec.id,),
+        ).fetchone()
+        before_head = journal_head(conn, scope.scope_key)
+
+    rebuilt = await store.rebuild(scope)
+    assert rebuilt == 1
+    await store.close()
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        after_commitment = conn.execute(
+            "SELECT content_salt, content_hash FROM memory_commitments WHERE memory_id = ?",
+            (rec.id,),
+        ).fetchone()
+        after_head = journal_head(conn, scope.scope_key)
+        assert after_commitment == before_commitment
+        assert after_head == before_head
+        assert verify_chain(conn, scope.scope_key).valid is True
+
+
+@pytest.mark.asyncio
+async def test_scope_guard_triggers_reject_cross_scope_v3_table_inserts(tmp_path):
+    db_path = tmp_path / "scope-guards.db"
+    scope_a = MemoryScope(user_id="alice", agent_id="ops")
+    scope_b = MemoryScope(user_id="bob", agent_id="ops")
+
+    store = await SQLiteMemoryStore.open(db_path)
+    rec_a = await store.remember(scope_a, "Owned by scope A")
+    await store.close()
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        with pytest.raises(
+            sqlite3.IntegrityError, match="memory_utility scope mismatch"
+        ):
+            conn.execute(
+                "INSERT INTO memory_utility (memory_id, scope_key, updated_at) "
+                "VALUES (?, ?, '2026-07-15T00:00:00.000000Z')",
+                (rec_a.id, scope_b.scope_key),
+            )
+        with pytest.raises(
+            sqlite3.IntegrityError, match="memory_utility_context scope mismatch"
+        ):
+            conn.execute(
+                "INSERT INTO memory_utility_context (memory_id, scope_key, updated_at) "
+                "VALUES (?, ?, '2026-07-15T00:00:00.000000Z')",
+                (rec_a.id, scope_b.scope_key),
+            )
+        with pytest.raises(
+            sqlite3.IntegrityError, match="memory_outcome_observations scope mismatch"
+        ):
+            conn.execute(
+                "INSERT INTO memory_outcome_observations "
+                "(id, scope_key, memory_id, task_id, outcome, source, created_at) "
+                "VALUES ('bad-obs', ?, ?, 't1', 'helped', 'online', '2026-07-15T00:00:00.000000Z')",
+                (scope_b.scope_key, rec_a.id),
+            )
+
+
+def test_py_typed_marker_exists():
+    marker = Path(__file__).resolve().parents[2] / "src" / "mnemocore" / "py.typed"
+    assert marker.is_file()
+
+
+def test_append_journal_entry_genesis_and_chaining_direct():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        assert journal_head(conn, "scope-1") == (0, GENESIS)
+        e1 = append_journal_entry(
+            conn,
+            scope_key="scope-1",
+            event_type="remembered",
+            memory_id="m1",
+            commitment="abc123",
+            payload={"count": 1},
+        )
+        e2 = append_journal_entry(
+            conn,
+            scope_key="scope-1",
+            event_type="forgotten",
+            memory_id="m1",
+            commitment="abc123",
+            payload={"count": 1},
+        )
+        assert e1.seq == 1
+        assert e1.prev_hash == GENESIS
+        assert e2.seq == 2
+        assert e2.prev_hash == e1.entry_hash
+        assert journal_head(conn, "scope-1") == (2, e2.entry_hash)
+        res = verify_chain(conn, "scope-1")
+        assert res.valid is True
+        assert res.entry_count == 2
+
+
+def test_non_ascii_tampered_digests_return_false_without_type_error():
+    """M5: Non-ASCII tampered digests must return invalid/False instead of TypeError."""
+    salt = generate_salt()
+    assert verify_salted_commitment(salt, "hello", "é" * 64) is False
+    assert verify_salted_commitment(salt, "hello", "not-hex") is False
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        e1 = append_journal_entry(
+            conn,
+            scope_key="scope-nonascii",
+            event_type="remembered",
+            memory_id="m1",
+            commitment="abc123",
+            payload={"count": 1},
+        )
+        assert e1.seq == 1
+
+        manifest = build_manifest(conn, "scope-nonascii")
+        tampered_manifest = dict(manifest.to_dict())
+        tampered_manifest["manifest_hash"] = "ü" * 64
+        assert verify_manifest(tampered_manifest) is False
+
+        # Drop triggers temporarily to inject non-ASCII entry_hash and prev_hash tampering.
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_update")
+        conn.execute(
+            "UPDATE audit_journal SET entry_hash = ? WHERE scope_key = 'scope-nonascii' AND seq = 1",
+            ("ä" * 64,),
+        )
+        bad_entry = verify_chain(conn, "scope-nonascii")
+        assert bad_entry.valid is False
+        assert bad_entry.broken_seq == 1
+
+        conn.execute(
+            "UPDATE audit_journal SET prev_hash = ? WHERE scope_key = 'scope-nonascii' AND seq = 1",
+            ("ö" * 64,),
+        )
+        bad_prev = verify_chain(conn, "scope-nonascii")
+        assert bad_prev.valid is False
+        assert bad_prev.broken_seq == 1

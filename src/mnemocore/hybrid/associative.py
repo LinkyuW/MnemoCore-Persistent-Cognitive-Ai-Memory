@@ -139,7 +139,6 @@ def _record_is_active_at(
     scope: MemoryScope,
     valid_at: datetime,
     known_at: datetime,
-    allow_superseded_history: bool,
 ) -> bool:
     if record.scope != scope:
         return False
@@ -147,10 +146,13 @@ def _record_is_active_at(
         return False
     valid_to = record.valid_to
     if record.status == MemoryStatus.SUPERSEDED:
-        if not allow_superseded_history:
+        if record.superseded_at is not None:
+            if known_at < record.superseded_at:
+                valid_to = record.previous_valid_to
+            elif valid_to is None:
+                return False
+        elif valid_to is None:
             return False
-        if record.superseded_at is not None and known_at < record.superseded_at:
-            valid_to = record.previous_valid_to
     return record.created_at <= known_at and _contains_half_open(
         valid_at, record.valid_from, valid_to
     )
@@ -313,7 +315,6 @@ def bitemporal_ppr(
     assert eff_valid_at is not None
     assert eff_known_at is not None
 
-    allow_superseded_history = known_at is not None
     active_nodes: dict[str, MemoryRecord] = {}
     for record in records:
         if _record_is_active_at(
@@ -321,7 +322,6 @@ def bitemporal_ppr(
             scope=scope,
             valid_at=eff_valid_at,
             known_at=eff_known_at,
-            allow_superseded_history=allow_superseded_history,
         ):
             active_nodes[record.id] = record
 

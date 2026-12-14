@@ -37,6 +37,7 @@ from mnemocore.agent_memory import (
     MemoryKind,
     MemoryRecord,
     MemoryScope,
+    MemoryStatus,
     SyncAgentMemory,
 )
 from mnemocore.hybrid import (
@@ -709,17 +710,23 @@ def _seed_store(
     return key_to_id, superseded_key_to_id, foreign_key_to_id
 
 
-def _load_active_scope_records(memory: SyncAgentMemory) -> tuple[MemoryRecord, ...]:
+def _load_scope_records(
+    memory: SyncAgentMemory, *, status: MemoryStatus = MemoryStatus.ACTIVE
+) -> tuple[MemoryRecord, ...]:
     records: list[MemoryRecord] = []
     offset = 0
     page_size = 500
     while True:
-        page = memory.list(limit=page_size, offset=offset)
+        page = memory.list(status=status, limit=page_size, offset=offset)
         records.extend(page)
         if len(page) < page_size:
             break
         offset += len(page)
     return tuple(records)
+
+
+def _load_active_scope_records(memory: SyncAgentMemory) -> tuple[MemoryRecord, ...]:
+    return _load_scope_records(memory, status=MemoryStatus.ACTIVE)
 
 
 def _stabilize_hits(
@@ -745,7 +752,7 @@ def _run_lexical_only(
 ) -> tuple[tuple[HybridRecallResult, ...], bool]:
     ranked: list[HybridRecallResult] = []
     for record in records:
-        if record.scope != request.scope:
+        if record.scope != request.scope or record.status != MemoryStatus.ACTIVE:
             continue
         lex = lexical_similarity(request.query, record.content)
         if lex > 0.0:
@@ -780,7 +787,7 @@ def _run_hdv_only(
     query_vec = BinaryHDV.encode(request.query)
     ranked: list[HybridRecallResult] = []
     for record in records:
-        if record.scope != request.scope:
+        if record.scope != request.scope or record.status != MemoryStatus.ACTIVE:
             continue
         hdv = _hdv_vector_similarity(query_vec, record_vectors[record.id])
         if hdv >= _HDV_MINIMUM_SIMILARITY:
@@ -946,9 +953,9 @@ def _evaluate_packing_retention(
                 conditional_retention=(
                     100.0 * cond_num / cond_denom if cond_denom > 0 else 0.0
                 ),
-                avg_packed_tokens=statistics.mean(token_totals)
-                if token_totals
-                else 0.0,
+                avg_packed_tokens=(
+                    statistics.mean(token_totals) if token_totals else 0.0
+                ),
                 avg_packed_items=statistics.mean(item_counts) if item_counts else 0.0,
             )
         )
@@ -1017,6 +1024,7 @@ def evaluate_retrieval(
 
         with (
             SyncAgentMemory.open(resolved_db, scope=target_scope) as target_mem,
+            SyncAgentMemory.open(resolved_db, scope=foreign_scope) as foreign_mem,
             SyncHybridMemoryRuntime.open(
                 resolved_db,
                 scope=target_scope,
@@ -1034,6 +1042,61 @@ def evaluate_retrieval(
                 )
 
             active_records = _load_active_scope_records(target_mem)
+            superseded_records = _load_scope_records(
+                target_mem, status=MemoryStatus.SUPERSEDED
+            )
+            foreign_records = _load_active_scope_records(foreign_mem)
+            if len(superseded_records) != len(temporal_pairs):
+                raise AssertionError(
+                    "Expected all superseded bitemporal decoy records to exist in SQLite"
+                )
+            if len(foreign_records) != len(foreign_facts):
+                raise AssertionError(
+                    "Expected all foreign-scope decoy records to exist in SQLite"
+                )
+
+            # Verify live bitemporal SQLite recall excludes superseded v1 decoys
+            # at current time while time-travel recall recovers v1 pre-supersession.
+            for spec in queries:
+                if spec.category != "temporal_update":
+                    continue
+                expected_ids = {key_to_id[k] for k in spec.expected_keys}
+                forbidden_v1_ids = {
+                    superseded_key_to_id[k]
+                    for k in spec.forbidden_keys
+                    if k in superseded_key_to_id
+                }
+                current_ids = [
+                    hit.memory.id for hit in target_mem.recall(spec.query, limit=5)
+                ]
+                if not (set(current_ids) & expected_ids) or (
+                    set(current_ids) & forbidden_v1_ids
+                ):
+                    raise AssertionError(
+                        f"Bitemporal store recall failed current-time gating for {spec.query_id}"
+                    )
+                historical_ids = {
+                    hit.memory.id
+                    for hit in target_mem.recall(
+                        spec.query,
+                        limit=5,
+                        valid_at="2026-02-01T00:00:00Z",
+                    )
+                }
+                if not (historical_ids & forbidden_v1_ids):
+                    raise AssertionError(
+                        f"Bitemporal time-travel recall failed to recover v1 for {spec.query_id}"
+                    )
+
+            # Feed actual cross-scope and superseded decoys into in-memory retrievers
+            # so scope_isolation and temporal_update exercise real gating rather than
+            # pre-filtering all decoys away beforehand.
+            mixed_scope_records = (*active_records, *foreign_records)
+            all_decoy_records = (
+                *active_records,
+                *superseded_records,
+                *foreign_records,
+            )
             hdv_cache_cls = _get_scoped_hdv_cache_cls()
             hdv_cache_available = hdv_cache_cls is not None
 
@@ -1041,7 +1104,7 @@ def evaluate_retrieval(
             hdv_only_build_ms: float | None = None
             if "hdv" in selected_modes:
                 t_build = time.perf_counter_ns()
-                record_vectors = _encode_record_vectors(active_records)
+                record_vectors = _encode_record_vectors(all_decoy_records)
                 hdv_only_build_ms = (time.perf_counter_ns() - t_build) / 1_000_000.0
 
             runtime_abstention_field = hasattr(
@@ -1059,10 +1122,30 @@ def evaluate_retrieval(
                 t_build = time.perf_counter_ns()
                 fts_index = index_cls(target_scope)
                 fts_index.rebuild(active_records)
+                if foreign_records:
+                    try:
+                        fts_index.upsert(foreign_records[0])
+                    except ExactScopeError:
+                        pass
+                    else:
+                        raise AssertionError(
+                            "ScopedFTSIndex failed to reject foreign-scope record"
+                        )
                 if hdv_cache_cls is not None:
                     scoped_vector_cache = hdv_cache_cls(target_scope)
                     for rec in active_records:
                         scoped_vector_cache.get_or_encode(rec, encode=BinaryHDV.encode)
+                    if foreign_records:
+                        try:
+                            scoped_vector_cache.get_or_encode(
+                                foreign_records[0], encode=BinaryHDV.encode
+                            )
+                        except ExactScopeError:
+                            pass
+                        else:
+                            raise AssertionError(
+                                "ScopedHDVCache failed to reject foreign-scope record"
+                            )
                 fts_cache_build_ms = (time.perf_counter_ns() - t_build) / 1_000_000.0
 
             try:
@@ -1104,18 +1187,18 @@ def evaluate_retrieval(
                             req = RetrievalRequest(
                                 scope=target_scope, query=query_text, limit=query_limit
                             )
-                            return _run_lexical_only(req, active_records)
+                            return _run_lexical_only(req, all_decoy_records)
                         if active_mode == "hdv":
                             req = RetrievalRequest(
                                 scope=target_scope, query=query_text, limit=query_limit
                             )
-                            return _run_hdv_only(req, active_records, record_vectors)
+                            return _run_hdv_only(req, all_decoy_records, record_vectors)
                         if active_mode == "hybrid_fts5":
                             return _run_hybrid_fts(
                                 fts_retriever,
                                 fts_index,
                                 target_scope,
-                                active_records,
+                                mixed_scope_records,
                                 query_text,
                                 query_limit,
                                 vector_cache=scoped_vector_cache,
@@ -1307,7 +1390,10 @@ def format_markdown_report(report: EvalReport) -> str:
             f"`runtime_abstention_field={report.runtime_abstention_field}`"
         ),
         "",
-        "| Mode | Recall@1 | Recall@5 | MRR | Scope Isolation | Abstention Acc | Cold Build (ms) | Warm p50 (ms) | Warm p95 (ms) | Cache Hit | Peak RAM (MB) |",
+        (
+            "| Mode | Recall@1 | Recall@5 | MRR | Scope Isolation | Abstention Acc "
+            "| Cold Build (ms) | Warm p50 (ms) | Warm p95 (ms) | Cache Hit | Peak RAM (MB) |"
+        ),
         "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for item in report.mode_metrics:
@@ -1350,7 +1436,10 @@ def format_markdown_report(report: EvalReport) -> str:
                 "",
                 f"#### Packing Retention (`{report.breakdown_mode}` + `pack_context`)",
                 "",
-                "| Token Budget | Positive Queries | Pre-Pack All-Evidence | Post-Pack All-Evidence | Conditional Retention | Avg Packed Tokens | Avg Packed Items |",
+                (
+                    "| Token Budget | Positive Queries | Pre-Pack All-Evidence "
+                    "| Post-Pack All-Evidence | Conditional Retention | Avg Packed Tokens | Avg Packed Items |"
+                ),
                 "| ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
             ]
         )

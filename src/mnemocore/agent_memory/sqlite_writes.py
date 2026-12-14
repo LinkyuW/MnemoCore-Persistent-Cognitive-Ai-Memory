@@ -20,6 +20,7 @@ from .errors import (
     StorageError,
     ValidationError,
 )
+from .hashchain import append_journal_entry, generate_salt, salted_commitment
 from .models import (
     MemoryEvent,
     MemoryEventType,
@@ -117,6 +118,38 @@ def _record_observation_payload(record: MemoryRecord) -> dict[str, Any]:
             "updated_at": _timestamp_to_storage(record.updated_at),
         },
     }
+
+
+def _record_commitment(
+    connection: sqlite3.Connection,
+    *,
+    memory_id: str,
+    scope_key: str,
+    content: str,
+    metadata_json: str,
+    timestamp: str,
+) -> tuple[str, str]:
+    salt = generate_salt()
+    content_hash = salted_commitment(salt, content)
+    metadata_hash = salted_commitment(salt, metadata_json)
+    connection.execute(
+        """
+        INSERT INTO memory_commitments (
+            memory_id, scope_key, content_salt, content_hash,
+            metadata_hash, status, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            memory_id,
+            scope_key,
+            salt,
+            content_hash,
+            metadata_hash,
+            "committed",
+            timestamp,
+        ),
+    )
+    return content_hash, metadata_hash
 
 
 def _initialize_schema(path: Path) -> None:
@@ -313,6 +346,28 @@ def _remember(
                     "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
                     (memory_id, record.content),
                 )
+                content_hash, metadata_hash = _record_commitment(
+                    connection,
+                    memory_id=memory_id,
+                    scope_key=scope.scope_key,
+                    content=record.content,
+                    metadata_json=metadata_json,
+                    timestamp=timestamp,
+                )
+                append_journal_entry(
+                    connection,
+                    scope_key=scope.scope_key,
+                    event_type=MemoryEventType.REMEMBERED.value,
+                    memory_id=memory_id,
+                    commitment=content_hash,
+                    payload={
+                        "event_id": event.id,
+                        "kind": record.kind.value,
+                        "metadata_hash": metadata_hash,
+                        "status": record.status.value,
+                    },
+                    created_at=timestamp,
+                )
                 connection.commit()
                 return record
             except Exception:
@@ -403,6 +458,7 @@ def _remember_many(
                             timestamp,
                         ),
                     )
+                    metadata_json = _canonical_json(record.metadata)
                     connection.execute(
                         """INSERT INTO memories (
                             id, scope_key, tenant_id, user_id, agent_id, project_id,
@@ -419,7 +475,7 @@ def _remember_many(
                             scope.session_id,
                             record.kind.value,
                             record.content,
-                            _canonical_json(record.metadata),
+                            metadata_json,
                             record.status.value,
                             record.confidence,
                             timestamp,
@@ -463,6 +519,28 @@ def _remember_many(
                     connection.execute(
                         "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
                         (memory_id, record.content),
+                    )
+                    content_hash, metadata_hash = _record_commitment(
+                        connection,
+                        memory_id=memory_id,
+                        scope_key=scope.scope_key,
+                        content=record.content,
+                        metadata_json=metadata_json,
+                        timestamp=timestamp,
+                    )
+                    append_journal_entry(
+                        connection,
+                        scope_key=scope.scope_key,
+                        event_type=MemoryEventType.REMEMBERED.value,
+                        memory_id=memory_id,
+                        commitment=content_hash,
+                        payload={
+                            "event_id": event.id,
+                            "kind": record.kind.value,
+                            "metadata_hash": metadata_hash,
+                            "status": record.status.value,
+                        },
+                        created_at=timestamp,
                     )
                     records.append(record)
                 connection.commit()
@@ -661,6 +739,26 @@ def _forget(
                 connection.execute(
                     "DELETE FROM memory_fts WHERE memory_id = ?",
                     (memory_id,),
+                )
+                commitment_row = connection.execute(
+                    "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
+                    (scope.scope_key, memory_id),
+                ).fetchone()
+                append_journal_entry(
+                    connection,
+                    scope_key=scope.scope_key,
+                    event_type=MemoryEventType.FORGOTTEN.value,
+                    memory_id=memory_id,
+                    commitment=(
+                        None
+                        if commitment_row is None
+                        else str(commitment_row["content_hash"])
+                    ),
+                    payload={
+                        "event_id": event.id,
+                        "status": MemoryStatus.FORGOTTEN.value,
+                    },
+                    created_at=timestamp,
                 )
                 forgotten = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
@@ -1058,6 +1156,29 @@ def _supersede(
                 connection.execute(
                     "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
                     (replacement.id, replacement.content),
+                )
+                replacement_hash, replacement_meta_hash = _record_commitment(
+                    connection,
+                    memory_id=replacement.id,
+                    scope_key=scope.scope_key,
+                    content=replacement.content,
+                    metadata_json=metadata_json,
+                    timestamp=timestamp,
+                )
+                append_journal_entry(
+                    connection,
+                    scope_key=scope.scope_key,
+                    event_type=MemoryEventType.SUPERSEDED.value,
+                    memory_id=replacement.id,
+                    commitment=replacement_hash,
+                    payload={
+                        "event_id": event.id,
+                        "metadata_hash": replacement_meta_hash,
+                        "replacement_memory_id": replacement.id,
+                        "source_memory_id": source.id,
+                        "status": MemoryStatus.ACTIVE.value,
+                    },
+                    created_at=timestamp,
                 )
                 connection.commit()
                 return replacement
