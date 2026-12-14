@@ -6,14 +6,14 @@ colorTo: blue
 sdk: static
 pinned: false
 license: mit
-short_description: Interactive demo for MnemoCore v6.1 zero-dep SQLite memory
+short_description: Interactive demo for MnemoCore v6.2 zero-dep SQLite memory
 ---
 
-# MnemoCore Interactive Playground (`v6.1.0`)
+# MnemoCore Interactive Playground (`v6.2.0`)
 
 Browser-based interactive playground demonstrating **MnemoCore** — a local-first, zero-dependency, bitemporal SQLite memory engine for AI agents (`dependencies = []`).
 
-- **Install**: `pip install "mnemocore>=6.1.0"`
+- **Install**: `pip install "mnemocore>=6.2.0"`
 - **GitHub**: [RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory](https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory)
-- **PyPI**: [pypi.org/project/mnemocore/6.1.0](https://pypi.org/project/mnemocore/6.1.0/)
+- **PyPI**: [pypi.org/project/mnemocore/6.2.0](https://pypi.org/project/mnemocore/6.2.0/)
 - **Model Mirror**: [huggingface.co/Granis87/MnemoCore](https://huggingface.co/Granis87/MnemoCore)

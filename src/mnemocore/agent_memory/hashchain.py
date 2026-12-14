@@ -238,7 +238,24 @@ def verify_commitments(
     with the earliest journal entry that minted it since the memory's last
     erasure, so rewriting both the row and the commitment table is still
     detected. Read-only.
+
+    The row scan and the journal scan run inside one read transaction, so a
+    concurrent writer cannot make a freshly written memory look unanchored or
+    missing between the two queries. An already-open transaction is reused.
     """
+    own_transaction = not conn.in_transaction
+    if own_transaction:
+        conn.execute("BEGIN")
+    try:
+        return _verify_commitments_snapshot(conn, scope_key)
+    finally:
+        if own_transaction and conn.in_transaction:
+            conn.execute("ROLLBACK")
+
+
+def _verify_commitments_snapshot(
+    conn: sqlite3.Connection, scope_key: str
+) -> CommitmentVerificationResult:
     rows = conn.execute(
         """
         SELECT m.id, m.content, m.metadata_json,

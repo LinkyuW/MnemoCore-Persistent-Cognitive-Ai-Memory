@@ -177,7 +177,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "verify_manifest": manifest_mod.verify_manifest,
     }
 
-    assert __version__ == "6.1.0"
+    assert __version__ == "6.2.0"
     for name, target in expected.items():
         assert name in mnemocore.__all__
         assert getattr(mnemocore, name) is target

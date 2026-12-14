@@ -254,3 +254,17 @@ def test_cli_verify_fails_on_tampered_content(tmp_path: Path) -> None:
     assert payload["chain"]["valid"] is True
     assert payload["commitments"]["valid"] is False
     assert payload["commitments"]["mismatched_ids"] == [rec.id]
+
+
+def test_verify_commitments_reads_one_snapshot_and_leaves_no_transaction(
+    tmp_path: Path,
+) -> None:
+    db = tmp_path / "snapshot.db"
+    _populate(db)
+    with closing(sqlite3.connect(db)) as conn:
+        assert verify_commitments(conn, SCOPE.scope_key).valid
+        assert not conn.in_transaction
+        conn.execute("BEGIN")
+        assert verify_commitments(conn, SCOPE.scope_key).valid
+        assert conn.in_transaction  # a caller-owned transaction is left open
+        conn.rollback()

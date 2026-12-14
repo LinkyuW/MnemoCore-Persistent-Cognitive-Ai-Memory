@@ -1,6 +1,6 @@
 # MnemoCore CLI Reference
 
-> **Version**: 6.1.0 &nbsp;|&nbsp; **Entry Points**: `mnemocore-v3`, `mnemocore-cli`, or `python -m mnemocore.cli.v3_cli` &nbsp;|&nbsp; **Dependencies**: Zero (Python 3.10+ stdlib)
+> **Version**: 6.2.0 &nbsp;|&nbsp; **Entry Points**: `mnemocore-v3`, `mnemocore-cli`, or `python -m mnemocore.cli.v3_cli` &nbsp;|&nbsp; **Dependencies**: Zero (Python 3.10+ stdlib)
 
 `mnemocore-v3` is MnemoCore's local-first, zero-daemon command-line interface for exact-scope bitemporal SQLite memory, pinned core blocks, cache-stable context compilation, quarantine and lineage inspection, audit-journal verification, portable bundles, and stdio MCP hosting.
 

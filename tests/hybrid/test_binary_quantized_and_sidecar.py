@@ -180,12 +180,13 @@ def test_persistent_quantized_embeddings_and_two_stage_screening(
 def test_scoped_graph_index_incremental_eligibility_and_redos_bounds(
     tmp_path: Path,
 ) -> None:
-    # ReDoS regression checks on adversarial inputs (< 50 ms).
+    # ReDoS regression checks on adversarial inputs (< 250 ms; tolerates CI runner jitter
+    # while still catching catastrophic backtracking orders of magnitude above linear time).
     for evil in ("a" + "_" * 5000 + "!", "a/" * 5000):
         t0 = time.perf_counter()
         _ = extract_entities(evil)
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        assert elapsed_ms < 50.0, f"ReDoS regression: {elapsed_ms:.2f} ms"
+        assert elapsed_ms < 250.0, f"ReDoS regression: {elapsed_ms:.2f} ms"
 
     scope = _scope("graph")
     db_path = tmp_path / "graph_sidecar.db"

@@ -4,7 +4,7 @@
 
 <p align="left">
   <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
-  <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%206.1.0-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 6.1.0" /></a>
+  <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%206.2.0-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 6.2.0" /></a>
   <a href="https://huggingface.co/spaces/Granis87/MnemoCore-Demo"><img src="https://img.shields.io/badge/%F0%9F%A7%A0%20Live%20Demo-Hugging%20Face%20Space-FFD21E?style=flat-square" alt="Interactive Hugging Face Demo" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Core%20Dependencies-Zero%20(stdlib)-2ea44f?style=flat-square" alt="Zero Core Dependencies" />
@@ -31,6 +31,7 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
   - **`ScopedHDVCache` & 10k+ scale retrieval (v6.1.0)**: Bounded exact-scope LRU BinaryHDV cache paired with bit-parallel `BinaryHDV.encode()` (`0.20 ms/record`, **31.5× faster**), 2-stage FTS5 candidate prefiltering above `1,000` records (`16.2×` cold / `5.9×` warm speedup at `10k`), opt-in `SemanticEmbedder` / `ScopedEmbeddingCache` / `FastEmbedAdapter` (`mnemocore[semantic]`), kind-aware `DecayConfig.kind_aware()`, rank-space RRF boosting, score-shape abstention, and conformal risk control.
   - **Order-invariant submodular packing**: `pack_context()` with `compute_idf_term_weights()` and `evaluate_packed_utility()` selects diverse memories within strict token budgets.
   - **Zero-LLM Associative Graph & NL Temporal Parsing**: `extract_entities()` + `infer_associative_edges()` automatically link `co_entity`, session `follows`, and BinaryHDV `similar_to` edges for `bitemporal_ppr()`, while `parse_temporal_query()`, `matches_tags()` (5 modes), and `compile_metadata_filter()` power natural-language temporal and structured queries.
+- **Guided Onboarding, Contradiction Detection & Opt-In Bounded Dreamer (v6.2.0)**: Dry-run-first project onboarding (`plan_onboarding` / `apply_onboarding` / `mnemocore-v3 onboard`), 1-bit binary semantic quantization + incremental SQLite graph sidecar (`<db>.hybrid.db`), zero-LLM write-time contradiction detection (`detect_contradictions` / `find_contradictions`), intent-aware retrieval planning (`plan_retrieval`), and an opt-in, off-by-default bounded memory dreamer (`mnemocore-v3 dream`, `MNEMOCORE_DREAM=1`).
 - **Pre-write admission guard & Zero-daemon stdio MCP**: Opt-in `AdmissionFilter` screens secrets, high-entropy tokens, stack traces, and near-duplicates; `mnemocore-mcp` runs read-only by default (`--allow-write` for writes/outcomes/blocks, `--allow-export` for portable bundle export, `--model` / `clientInfo` per-model utility filtering, and `untrusted-stored-content` payload framing).
 
 ---
@@ -39,7 +40,7 @@ MnemoCore gives AI agents durable, exact-scope memory in a single SQLite file—
 
 ```bash
 # From PyPI (recommended)
-pip install "mnemocore>=6.1.0"
+pip install "mnemocore>=6.2.0"
 
 # Or install directly from source
 pip install -e .
