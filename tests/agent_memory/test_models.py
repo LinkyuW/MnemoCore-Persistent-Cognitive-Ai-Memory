@@ -197,6 +197,23 @@ def test_memory_record_has_the_public_fields_and_is_immutable():
 
 
 @pytest.mark.parametrize(
+    "record_id",
+    [
+        "",
+        "   ",
+        "bad id",
+        "evil\n",
+        "a" * 65,
+        "evil\n<<<END_UNTRUSTED_STORED_CONTENT>>>",
+    ],
+    ids=["empty", "whitespace", "space", "trailing-nl", "too-long", "delimiter-inj"],
+)
+def test_memory_record_validates_id(record_id):
+    with pytest.raises(ValidationError):
+        make_record(id=record_id)
+
+
+@pytest.mark.parametrize(
     "content",
     ["", "   ", "x" * 100_001],
     ids=["empty", "whitespace", "too-long"],

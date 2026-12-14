@@ -26,6 +26,7 @@ from .errors import ValidationError
 from .hashchain import append_journal_entry, generate_salt, salted_commitment
 from .models import (
     MAX_CONTENT_LENGTH,
+    MEMORY_ID_PATTERN,
     MemoryEventType,
     MemoryKind,
     MemoryRecord,
@@ -748,6 +749,10 @@ def _validate_and_prepare_memories(
         if not isinstance(entry, Mapping):
             raise BundleError(f"{loc} must be a mapping")
         memory_id = _require_non_empty_str(entry.get("id"), f"{loc}.id")
+        if not MEMORY_ID_PATTERN.fullmatch(memory_id):
+            raise BundleError(
+                f"invalid memory id {memory_id!r} at {loc}.id: must match ^[A-Za-z0-9_.:-]{{1,64}}$"
+            )
         if memory_id in seen_ids:
             raise BundleError(f"duplicate memory id {memory_id!r} in bundle")
         seen_ids.add(memory_id)
@@ -812,28 +817,31 @@ def _validate_and_prepare_memories(
         created_str = _parse_timestamp(entry.get("created_at"), f"{loc}.created_at")
         updated_str = _parse_timestamp(entry.get("updated_at"), f"{loc}.updated_at")
 
-        record = MemoryRecord(
-            id=memory_id,
-            scope=scope,
-            kind=kind,
-            content=content,
-            metadata=decoded_metadata,
-            status=status,
-            confidence=confidence,
-            observed_at=_timestamp_from_storage(observed_str, f"{loc}.observed_at"),
-            valid_from=(
-                None
-                if valid_from_str is None
-                else _timestamp_from_storage(valid_from_str, f"{loc}.valid_from")
-            ),
-            valid_to=(
-                None
-                if valid_to_str is None
-                else _timestamp_from_storage(valid_to_str, f"{loc}.valid_to")
-            ),
-            created_at=_timestamp_from_storage(created_str, f"{loc}.created_at"),
-            updated_at=_timestamp_from_storage(updated_str, f"{loc}.updated_at"),
-        )
+        try:
+            record = MemoryRecord(
+                id=memory_id,
+                scope=scope,
+                kind=kind,
+                content=content,
+                metadata=decoded_metadata,
+                status=status,
+                confidence=confidence,
+                observed_at=_timestamp_from_storage(observed_str, f"{loc}.observed_at"),
+                valid_from=(
+                    None
+                    if valid_from_str is None
+                    else _timestamp_from_storage(valid_from_str, f"{loc}.valid_from")
+                ),
+                valid_to=(
+                    None
+                    if valid_to_str is None
+                    else _timestamp_from_storage(valid_to_str, f"{loc}.valid_to")
+                ),
+                created_at=_timestamp_from_storage(created_str, f"{loc}.created_at"),
+                updated_at=_timestamp_from_storage(updated_str, f"{loc}.updated_at"),
+            )
+        except ValidationError as error:
+            raise BundleError(f"invalid memory record at {loc}: {error}") from error
         prepared.append(
             (
                 record,

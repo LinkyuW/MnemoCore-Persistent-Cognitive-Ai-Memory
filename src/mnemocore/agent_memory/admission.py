@@ -96,17 +96,94 @@ _SECRET_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = (
         "generic_credential",
         re.compile(
             r"(?i)\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|"
-            r"refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd)"
-            r"\s*[:=]\s*['\"]?[A-Za-z0-9._\-/+!@#$%^&*]{8,}['\"]?"
+            r"refresh[_-]?token|client[_-]?secret|private[_-]?key|password|passwd|passphrase)"
+            r"\s*[:=]\s*(?:['\"][^'\"\r\n]{8,}['\"]|[A-Za-z0-9._\-/+!@#$%^&*]{8,})"
+        ),
+    ),
+    (
+        "generic_credential",
+        re.compile(
+            r"(?i)\b(?:password|passwd|passphrase)\s*[:=]\s*"
+            r"(?=[A-Za-z0-9._\-/+!@#$%^&* \t]{12,})"
+            r"[A-Za-z0-9._\-/+!@#$%^&*]{2,}(?:[ \t]+[A-Za-z0-9._\-/+!@#$%^&*]{2,}){1,7}"
         ),
     ),
 )
 
 _URL_TOKEN_RE = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.-]*://\S+$")
+_DATA_URI_RE = re.compile(
+    r"^data:[a-zA-Z0-9!#$&^_.+-]+/[a-zA-Z0-9!#$&^_.+-]+(?:;[a-zA-Z0-9._=-]+)*,\S*$",
+    re.IGNORECASE,
+)
+_DIGEST_TOKEN_RE = re.compile(
+    r"^(?:sha1|sha256|sha384|sha512|md5|blake2b|blake2s)[:=-][0-9a-fA-F]{16,128}$",
+    re.IGNORECASE,
+)
+_HEX_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{32,128}$")
+_CONFIG_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
+_REL_FILE_PATH_RE = re.compile(
+    r"^(?:\.{0,2}/)?(?:[A-Za-z0-9_.-]{1,32}/){1,12}[A-Za-z0-9_.-]{1,64}\.[A-Za-z0-9]{1,8}$"
+)
+_SNAKE_KEBAB_IDENT_RE = re.compile(r"^[a-z0-9_-]+$")
 _UUID_TOKEN_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
+_HEX_CONTEXT_WORDS: frozenset[str] = frozenset(
+    {
+        "commit",
+        "commits",
+        "sha",
+        "sha1",
+        "sha256",
+        "sha384",
+        "sha512",
+        "md5",
+        "digest",
+        "checksum",
+        "hash",
+        "head",
+        "rev",
+        "revision",
+        "git",
+        "tag",
+        "ref",
+        "tree",
+        "blob",
+        "parent",
+        "merge",
+        "cherry",
+        "pick",
+        "picked",
+        "revert",
+        "reverted",
+        "etag",
+        "etags",
+        "integrity",
+        "fingerprint",
+        "body_sha256",
+        "manifest_hash",
+        "head_hash",
+    }
+)
+_SECRET_CONTEXT_WORDS: frozenset[str] = frozenset(
+    {
+        "secret",
+        "token",
+        "key",
+        "password",
+        "passwd",
+        "passphrase",
+        "credential",
+        "auth",
+        "bearer",
+        "hmac",
+        "salt",
+        "private",
+        "api",
+    }
+)
 _HIGH_ENTROPY_THRESHOLD = 3.5
+_HIGH_ENTROPY_SINGLE_CLASS_THRESHOLD = 4.0
 _HIGH_ENTROPY_MIN_LENGTH = 20
 
 _PYTHON_TRACEBACK_RE = re.compile(r"Traceback \(most recent call last\):")
@@ -314,34 +391,89 @@ def _shannon_entropy(token: str) -> float:
 def _is_high_entropy_candidate(token: str) -> bool:
     if len(token) < _HIGH_ENTROPY_MIN_LENGTH:
         return False
-    if _URL_TOKEN_RE.match(token) or _UUID_TOKEN_RE.match(token):
+    if (
+        _URL_TOKEN_RE.match(token)
+        or _UUID_TOKEN_RE.match(token)
+        or _DATA_URI_RE.match(token)
+        or _DIGEST_TOKEN_RE.match(token)
+        or _REL_FILE_PATH_RE.match(token)
+    ):
         return False
     has_lower = any("a" <= ch <= "z" for ch in token)
     has_upper = any("A" <= ch <= "Z" for ch in token)
     digits = sum(1 for ch in token if "0" <= ch <= "9")
     has_digit = digits > 0
     if int(has_lower) + int(has_upper) + int(has_digit) < 2:
-        return False
-    # Allow lowercase snake_case / kebab-case identifiers with minor version tags (e.g. *_v3_*).
-    if not has_upper and digits <= 2 and ("_" in token or "-" in token):
+        return (
+            len(token) >= 32
+            and "_" not in token
+            and "-" not in token
+            and _shannon_entropy(token) > _HIGH_ENTROPY_SINGLE_CLASS_THRESHOLD
+        )
+    # Allow bounded lowercase snake_case / kebab-case identifiers with minor version tags (e.g. *_v3_*).
+    if (
+        not has_upper
+        and digits <= 2
+        and len(token) <= 64
+        and ("_" in token or "-" in token)
+        and _SNAKE_KEBAB_IDENT_RE.fullmatch(token)
+    ):
         segments = [seg for seg in re.split(r"[_-]+", token) if seg]
-        if len(segments) >= 3:
+        if 3 <= len(segments) <= 8 and all(1 <= len(seg) <= 16 for seg in segments):
             return False
     return _shannon_entropy(token) > _HIGH_ENTROPY_THRESHOLD
 
 
+def _is_commit_or_digest_hex(token: str, context_words: list[str]) -> bool:
+    if not _HEX_TOKEN_RE.fullmatch(token):
+        return False
+    normalized_context: set[str] = set()
+    for word in context_words:
+        lowered = word.lower()
+        normalized_context.add(lowered)
+        for part in re.split(r"[^a-z0-9]+", lowered):
+            if part:
+                normalized_context.add(part)
+        for part in re.split(r"[:/=-]+", lowered):
+            if part:
+                normalized_context.add(part)
+    if normalized_context & _SECRET_CONTEXT_WORDS:
+        return False
+    return bool(normalized_context & _HEX_CONTEXT_WORDS)
+
+
 def _has_high_entropy_token(text: str) -> bool:
     strip_chars = ".,;!?'\"()[]{}`<>"
-    for raw_word in text.split():
+    words = text.split()
+    for idx, raw_word in enumerate(words):
         candidate = raw_word.strip(strip_chars)
-        if not candidate or _URL_TOKEN_RE.match(candidate):
+        if (
+            not candidate
+            or _URL_TOKEN_RE.match(candidate)
+            or _DATA_URI_RE.match(candidate)
+            or _DIGEST_TOKEN_RE.match(candidate)
+            or _REL_FILE_PATH_RE.match(candidate)
+        ):
             continue
-        if _is_high_entropy_candidate(candidate):
-            return True
+        prev_context = [w.strip(strip_chars) for w in words[max(0, idx - 2) : idx]]
         if "=" in candidate:
-            rhs = candidate.split("=", 1)[1].strip(strip_chars)
-            if rhs and not _URL_TOKEN_RE.match(rhs) and _is_high_entropy_candidate(rhs):
-                return True
+            lhs, rhs = candidate.split("=", 1)
+            rhs_clean = rhs.strip(strip_chars)
+            if rhs_clean.rstrip("=") and _CONFIG_KEY_RE.fullmatch(lhs):
+                if (
+                    not _URL_TOKEN_RE.match(rhs_clean)
+                    and not _DATA_URI_RE.match(rhs_clean)
+                    and not _DIGEST_TOKEN_RE.match(rhs_clean)
+                    and not _REL_FILE_PATH_RE.match(rhs_clean)
+                    and not _is_commit_or_digest_hex(rhs_clean, [*prev_context, lhs])
+                    and _is_high_entropy_candidate(rhs_clean)
+                ):
+                    return True
+                continue
+        if not _is_commit_or_digest_hex(
+            candidate, prev_context
+        ) and _is_high_entropy_candidate(candidate):
+            return True
     return False
 
 
@@ -350,10 +482,64 @@ _SPLIT_AWS_PREFIX_RE = re.compile(
 )
 _SPLIT_TOKEN_PREFIX_RE = re.compile(
     r"(?<![A-Za-z0-9])"
-    r"(sk-ant-(?:api\d+-)?|sk-proj-|sk-live-|sk-test-|gh[pousr]_|github_pat_|"
-    r"xox[a-zA-Z]-|AIza|hf_|pypi-|npm_)"
+    r"(sk-ant-(?:api\d+-)?|sk-proj-|sk-live-|sk-test-|(?:sk|rk)_(?:live|test)_|"
+    r"gh[pousr]_|github_pat_|xox[a-zA-Z]-|AIza|hf_|pypi-|npm_)"
     r"((?:\s+[A-Za-z0-9_-]{2,64}){1,8})"
 )
+_SPLIT_PROSE_STOPWORDS: frozenset[str] = frozenset(
+    {
+        "a",
+        "an",
+        "the",
+        "is",
+        "are",
+        "my",
+        "your",
+        "our",
+        "for",
+        "from",
+        "with",
+        "in",
+        "on",
+        "at",
+        "to",
+        "of",
+        "by",
+        "and",
+        "or",
+        "not",
+        "used",
+        "using",
+        "token",
+        "key",
+        "secret",
+        "prefix",
+        "format",
+        "note",
+        "docs",
+        "access",
+        "personal",
+        "naming",
+        "specification",
+        "placeholder",
+        "example",
+        "staging",
+        "prod",
+        "production",
+    }
+)
+
+
+def _provider_min_body_length(prefix: str) -> int:
+    if prefix.startswith("sk-ant-"):
+        return max(1, 20 - (len(prefix) - len("sk-ant-")))
+    if prefix.startswith(
+        ("sk_live_", "sk_test_", "rk_live_", "rk_test_", "hf_", "pypi-", "npm_")
+    ):
+        return 16
+    if prefix.startswith("xox"):
+        return 10
+    return 20
 
 
 def _collapse_split_provider_tokens(sanitized: str) -> str:
@@ -362,6 +548,10 @@ def _collapse_split_provider_tokens(sanitized: str) -> str:
         hint in sanitized
         for hint in (
             "sk-",
+            "sk_live_",
+            "sk_test_",
+            "rk_live_",
+            "rk_test_",
             "ghp_",
             "gho_",
             "ghu_",
@@ -388,26 +578,43 @@ def _collapse_split_provider_tokens(sanitized: str) -> str:
 
     def _join_provider(match: re.Match[str]) -> str:
         prefix = match.group(1)
-        raw_rest = match.group(2)
-        chunks = raw_rest.split()
-        collapsed = "".join(chunks)
-        if len(collapsed) < 10:
+        chunks = match.group(2).split()
+        token_chunks: list[str] = []
+        has_long_chunk = False
+        idx = 0
+        while idx < len(chunks):
+            chunk = chunks[idx]
+            lowered = chunk.lower()
+            has_digit = any("0" <= ch <= "9" for ch in chunk)
+            has_upper = any("A" <= ch <= "Z" for ch in chunk)
+            has_lower = any("a" <= ch <= "z" for ch in chunk)
+            is_definitely_token = (
+                has_digit
+                or (has_upper and has_lower)
+                or "_" in chunk
+                or "-" in chunk
+                or (has_upper and not has_lower and len(chunk) >= 6)
+                or (len(chunk) >= 12 and lowered not in _SPLIT_PROSE_STOPWORDS)
+            )
+            is_lowercase_alpha_token = (
+                lowered not in _SPLIT_PROSE_STOPWORDS
+                and not has_upper
+                and not has_digit
+                and (len(chunk) >= 8 or (has_long_chunk and len(chunk) >= 2))
+            )
+            if not (is_definitely_token or is_lowercase_alpha_token):
+                break
+            if len(chunk) >= 8:
+                has_long_chunk = True
+            token_chunks.append(chunk)
+            idx += 1
+
+        collapsed = "".join(token_chunks)
+        if len(collapsed) < _provider_min_body_length(prefix):
             return match.group(0)
-        has_digit = any("0" <= ch <= "9" for ch in collapsed)
-        has_upper = any("A" <= ch <= "Z" for ch in collapsed)
-        has_lower = any("a" <= ch <= "z" for ch in collapsed)
-        # Require non-prose token shape when collapsing multi-word gaps so phrases
-        # like "ghp_ my personal access token" do not false-positive.
-        if len(chunks) >= 2 and not (has_digit or (has_upper and has_lower)):
-            return match.group(0)
-        if len(chunks) == 1 and not (
-            has_digit
-            or (has_upper and has_lower)
-            or "_" in collapsed
-            or "-" in collapsed
-        ):
-            return match.group(0)
-        return f"{prefix}{collapsed}"
+        remaining = chunks[idx:]
+        suffix = f" {' '.join(remaining)}" if remaining else ""
+        return f"{prefix}{collapsed}{suffix}"
 
     collapsed = _SPLIT_AWS_PREFIX_RE.sub(_join_aws, sanitized)
     return _SPLIT_TOKEN_PREFIX_RE.sub(_join_provider, collapsed)
@@ -557,11 +764,17 @@ class AdmissionFilter:
             raise TypeError("text must be a str")
 
         stripped = text.strip()
+        if not stripped:
+            return AdmissionDecision(admitted=False, reason="empty_or_too_short")
+
+        if len(stripped) > self._config.max_length:
+            return AdmissionDecision(admitted=False, reason="exceeds_max_length")
+
         sanitized = _sanitize_for_secret_scan(stripped).strip()
         if not sanitized:
             return AdmissionDecision(admitted=False, reason="empty_or_too_short")
 
-        # Check secrets before length/chitchat so leaked tokens are always flagged accurately.
+        # Check secrets before min_length/chitchat so short leaked tokens are still flagged accurately.
         if self._config.reject_secrets:
             secret_kind = _detect_secret(sanitized)
             if secret_kind is not None:
@@ -574,9 +787,6 @@ class AdmissionFilter:
 
         if len(stripped) < self._config.min_length:
             return AdmissionDecision(admitted=False, reason="empty_or_too_short")
-
-        if len(stripped) > self._config.max_length:
-            return AdmissionDecision(admitted=False, reason="exceeds_max_length")
 
         if self._config.reject_stack_traces and _is_stack_trace(stripped):
             return AdmissionDecision(admitted=False, reason="stack_trace")

@@ -1,4 +1,13 @@
+import pytest
 from fastapi.testclient import TestClient
+
+from mnemocore.agent_memory import (
+    MemoryScope,
+    StorageError,
+    SyncAgentMemory,
+    ValidationError,
+)
+from mnemocore.agent_memory.models import MAX_CONTENT_LENGTH, MAX_IDENTIFIER_LENGTH
 
 
 class _HeaderScopeAuthorizer:
@@ -143,3 +152,121 @@ def test_v3_only_app_lifespan_does_not_initialize_legacy_haim(tmp_path):
     assert response.status_code == 201
     assert importlib.util.find_spec("mnemocore.core") is None
     assert "mnemocore.core" not in sys.modules
+
+
+@pytest.mark.parametrize(
+    "payload_overrides",
+    [
+        {"tenant_id": "   "},
+        {"user_id": "   "},
+        {"agent_id": "   "},
+        {"project_id": "   "},
+        {"session_id": "   "},
+        {"tenant_id": "bad\nid"},
+        {"tenant_id": "t" * (MAX_IDENTIFIER_LENGTH + 1)},
+        {"content": "   "},
+        {"content": "x" * (MAX_CONTENT_LENGTH + 1)},
+    ],
+)
+def test_v3_remember_rejects_blank_or_oversized_inputs_with_422(
+    tmp_path, payload_overrides
+):
+    class _AllowAllAuthorizer:
+        async def authorize(self, request, scope):
+            return True
+
+    client = _client(tmp_path / "v3.sqlite", authorizer=_AllowAllAuthorizer())
+    payload = {**_scope(), "content": "valid content", **payload_overrides}
+    response = client.post("/v3/memories", json=payload)
+
+    assert response.status_code == 422
+    assert "Internal Server Error" not in response.text
+
+
+def test_v3_recall_and_forget_validate_inputs_and_not_found(tmp_path):
+    client = _client(tmp_path / "v3.sqlite", authorizer=_HeaderScopeAuthorizer())
+    headers = {"X-Test-Subject": "user-a"}
+
+    blank_recall = client.post(
+        "/v3/memories/recall",
+        headers=headers,
+        json={**_scope(), "query": "   "},
+    )
+    assert blank_recall.status_code == 422
+    assert "Internal Server Error" not in blank_recall.text
+
+    blank_get_scope = client.get(
+        "/v3/memories/nonexistent-id",
+        headers=headers,
+        params={**_scope(), "tenant_id": "   "},
+    )
+    assert blank_get_scope.status_code == 422
+    assert "Internal Server Error" not in blank_get_scope.text
+
+    blank_reason = client.delete(
+        "/v3/memories/nonexistent-id",
+        headers=headers,
+        params={**_scope(), "reason": "   "},
+    )
+    assert blank_reason.status_code == 422
+    assert "Internal Server Error" not in blank_reason.text
+
+    missing_get = client.get(
+        "/v3/memories/nonexistent-id", headers=headers, params=_scope()
+    )
+    assert missing_get.status_code == 404
+
+    missing_del = client.delete(
+        "/v3/memories/nonexistent-id", headers=headers, params=_scope()
+    )
+    assert missing_del.status_code == 404
+
+
+def test_v3_delete_quarantined_memory_returns_409(tmp_path):
+    db_path = tmp_path / "v3.sqlite"
+    client = _client(db_path, authorizer=_HeaderScopeAuthorizer())
+    headers = {"X-Test-Subject": "user-a"}
+
+    create = client.post(
+        "/v3/memories",
+        headers=headers,
+        json={**_scope(), "content": "Quarantine conflict check."},
+    )
+    assert create.status_code == 201
+    memory_id = create.json()["memory"]["id"]
+
+    with SyncAgentMemory.open(db_path, scope=MemoryScope(**_scope())) as memory:
+        memory.quarantine(memory_id, reason="untrusted")
+
+    response = client.delete(
+        f"/v3/memories/{memory_id}", headers=headers, params=_scope()
+    )
+    assert response.status_code == 409
+    assert "Internal Server Error" not in response.text
+
+
+@pytest.mark.parametrize(
+    "raised_error, expected_status",
+    [
+        (ValidationError("domain validation failed"), 422),
+        (StorageError("sqlite unavailable"), 503),
+    ],
+)
+def test_v3_exception_handler_maps_domain_errors(
+    tmp_path, monkeypatch, raised_error, expected_status
+):
+    from mnemocore.hybrid import HybridMemoryRuntime
+
+    async def _failing_remember(self, *args, **kwargs):
+        raise raised_error
+
+    monkeypatch.setattr(HybridMemoryRuntime, "remember", _failing_remember)
+
+    client = _client(tmp_path / "v3.sqlite", authorizer=_HeaderScopeAuthorizer())
+    response = client.post(
+        "/v3/memories",
+        headers={"X-Test-Subject": "user-a"},
+        json={**_scope(), "content": "trigger domain error"},
+    )
+    assert response.status_code == expected_status
+    assert response.json()["detail"] == str(raised_error)

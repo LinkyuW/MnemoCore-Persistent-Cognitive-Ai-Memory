@@ -18,6 +18,7 @@ from .errors import (
     AgentMemoryError,
     ClosedStoreError,
     MemoryNotFoundError,
+    ScopeError,
     StorageError,
     ValidationError,
 )
@@ -724,21 +725,27 @@ class AgentMemory:
         """
         self._ensure_open()
         if session_id is None:
-            session_id = uuid4().hex
+            resolved_session_id = uuid4().hex
+        else:
+            if not isinstance(session_id, str) or not session_id.strip():
+                raise ScopeError("session_id must not be blank")
+            resolved_session_id = session_id.strip()
         child_scope = MemoryScope(
             tenant_id=self._scope.tenant_id,
             user_id=self._scope.user_id,
             agent_id=self._scope.agent_id,
             project_id=self._scope.project_id,
-            session_id=session_id,
+            session_id=resolved_session_id,
         )
         return MemorySession(self._store, child_scope, goal=goal)
 
     async def close(self) -> None:
         if self._closed:
             return
-        await self._store.close()
-        self._closed = True
+        try:
+            await self._store.close()
+        finally:
+            self._closed = True
 
     async def __aenter__(self) -> AgentMemory:
         self._ensure_open()

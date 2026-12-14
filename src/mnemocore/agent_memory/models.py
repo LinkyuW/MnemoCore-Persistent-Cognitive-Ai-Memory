@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass, field
@@ -16,6 +17,7 @@ from .errors import ScopeError, ValidationError
 
 MAX_IDENTIFIER_LENGTH = 256
 MAX_CONTENT_LENGTH = 100_000
+MEMORY_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
 
 
 def utc_now() -> datetime:
@@ -182,6 +184,8 @@ class MemoryRecord:
     previous_valid_to: Optional[datetime] = None
 
     def __post_init__(self) -> None:
+        if not isinstance(self.id, str) or not MEMORY_ID_PATTERN.fullmatch(self.id):
+            raise ValidationError("id must match ^[A-Za-z0-9_.:-]{1,64}$")
         if not isinstance(self.content, str) or not self.content.strip():
             raise ValidationError("content must not be blank")
         if len(self.content) > MAX_CONTENT_LENGTH:

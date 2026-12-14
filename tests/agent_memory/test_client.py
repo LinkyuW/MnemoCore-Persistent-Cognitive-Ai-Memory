@@ -18,6 +18,7 @@ from mnemocore.agent_memory import (
     MemorySession,
     MemoryStatus,
     MemoryWrite,
+    ScopeError,
     StorageError,
     SyncAgentMemory,
     SyncMemorySession,
@@ -781,3 +782,46 @@ asyncio.run(main())
 
     assert completed.stdout == "Truth timeline survives restart\n"
     assert completed.stderr == ""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("blank_session_id", ["", "   ", "\n\t"])
+async def test_async_start_session_rejects_blank_session_id(tmp_path, blank_session_id):
+    scope = MemoryScope(user_id="robin", agent_id="codex")
+    async with await AgentMemory.open(tmp_path / "memory.db", scope=scope) as memory:
+        with pytest.raises(ScopeError, match="session_id must not be blank"):
+            await memory.start_session(session_id=blank_session_id)
+        with pytest.raises(ValidationError):
+            await memory.start_session(session_id=blank_session_id)
+        assert await memory.list() == []
+
+
+@pytest.mark.parametrize("blank_session_id", ["", "   ", "\n\t"])
+def test_sync_start_session_rejects_blank_session_id(tmp_path, blank_session_id):
+    scope = MemoryScope(user_id="robin", agent_id="codex")
+    with SyncAgentMemory.open(tmp_path / "sync.db", scope=scope) as memory:
+        with pytest.raises(ScopeError, match="session_id must not be blank"):
+            memory.start_session(session_id=blank_session_id)
+        with pytest.raises(ValidationError):
+            memory.start_session(session_id=blank_session_id)
+        assert memory.list() == []
+
+
+@pytest.mark.asyncio
+async def test_close_fails_closed_when_store_close_raises(tmp_path, monkeypatch):
+    scope = MemoryScope(user_id="robin", agent_id="codex")
+    memory = await AgentMemory.open(tmp_path / "memory.db", scope=scope)
+
+    async def _boom():
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(memory._store, "close", _boom)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await memory.close()
+
+    with pytest.raises(ClosedStoreError):
+        await memory.remember("after failed close")
+
+    # Second close is a clean no-op once marked closed.
+    await memory.close()

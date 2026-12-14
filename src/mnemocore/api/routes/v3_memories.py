@@ -4,13 +4,15 @@ from __future__ import annotations
 
 import math
 import re
+import unicodedata
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
 from mnemocore.agent_memory import MemoryKind, MemoryNotFoundError, MemoryScope
+from mnemocore.agent_memory.models import MAX_CONTENT_LENGTH, MAX_IDENTIFIER_LENGTH
 from mnemocore.api.scope_authorization import ScopeAuthorizer
 from mnemocore.hybrid import RuntimeFactory
 
@@ -64,6 +66,21 @@ def _validate_metadata_key(key: Any, *, path: str) -> None:
         raise ValueError(f"Metadata key '{key}' is reserved for internal use")
 
 
+def _validate_scope_identifier(value: str | None, field_name: str) -> str | None:
+    if value is None:
+        return None
+    normalized = value.strip()
+    if not normalized:
+        raise ValueError(f"{field_name} must not be blank")
+    if len(normalized) > MAX_IDENTIFIER_LENGTH:
+        raise ValueError(
+            f"{field_name} must be at most {MAX_IDENTIFIER_LENGTH} characters"
+        )
+    if any(unicodedata.category(character) == "Cc" for character in normalized):
+        raise ValueError(f"{field_name} must not contain control characters")
+    return normalized
+
+
 class V3ScopeRequest(BaseModel):
     """Every v3 operation must provide an exact scope; no defaults exist."""
 
@@ -73,6 +90,13 @@ class V3ScopeRequest(BaseModel):
     agent_id: str = Field(min_length=1)
     project_id: str | None = Field(default=None, min_length=1)
     session_id: str | None = Field(default=None, min_length=1)
+
+    @field_validator("tenant_id", "user_id", "agent_id", "project_id", "session_id")
+    @classmethod
+    def validate_scope_identifiers(
+        cls, value: str | None, info: ValidationInfo
+    ) -> str | None:
+        return _validate_scope_identifier(value, str(info.field_name or "identifier"))
 
     def scope(self) -> MemoryScope:
         return MemoryScope(
@@ -85,10 +109,17 @@ class V3ScopeRequest(BaseModel):
 
 
 class V3RememberRequest(V3ScopeRequest):
-    content: str = Field(min_length=1)
+    content: str = Field(min_length=1, max_length=MAX_CONTENT_LENGTH)
     kind: MemoryKind = MemoryKind.OBSERVATION
     metadata: dict[str, Any] | None = None
     confidence: float = Field(default=1.0, ge=0.0, le=1.0)
+
+    @field_validator("content")
+    @classmethod
+    def validate_content_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("content must not be blank")
+        return value
 
     @field_validator("metadata")
     @classmethod
@@ -106,12 +137,26 @@ class V3RememberRequest(V3ScopeRequest):
 
 
 class V3RecallRequest(V3ScopeRequest):
-    query: str = Field(min_length=1)
+    query: str = Field(min_length=1, max_length=MAX_CONTENT_LENGTH)
     limit: int = Field(default=10, ge=1, le=100)
+
+    @field_validator("query")
+    @classmethod
+    def validate_query_not_blank(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("query must not be blank")
+        return value
 
 
 class V3ForgetRequest(V3ScopeRequest):
     reason: str | None = Field(default=None, min_length=1)
+
+    @field_validator("reason")
+    @classmethod
+    def validate_reason_not_blank(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("reason must not be blank")
+        return value
 
 
 def _sqlite_path(request: Request) -> Path:

@@ -506,3 +506,119 @@ class TestAdmitOrSkipIntegration:
         flt = AdmissionFilter()
         decision = flt.evaluate_content(benign_text)
         assert decision.admitted is True
+
+    @pytest.mark.parametrize(
+        "split_secret, expected_reason",
+        [
+            (
+                "credential " + "hf_" + " abcdefghijklmnopqrstuvwxyz",
+                "contains_secret:huggingface_token",
+            ),
+            (
+                "token is " + "ghp_" + " abcdefghijklmnopqrstuvwx",
+                "contains_secret:github_token",
+            ),
+            (
+                "token is " + "ghp_" + " abcdefghijklmnopqrstuvwx for prod",
+                "contains_secret:github_token",
+            ),
+        ],
+    )
+    def test_lowercase_whitespace_split_provider_secrets_rejected(
+        self, split_secret: str, expected_reason: str
+    ) -> None:
+        decision = AdmissionFilter().evaluate_content(split_secret)
+        assert decision.admitted is False
+        assert decision.reason == expected_reason
+
+    @pytest.mark.parametrize("chunk_size", [8, 16, 19, 20, 21])
+    def test_split_provider_token_chunk_sizes_rejected(self, chunk_size: int) -> None:
+        body = "abcdefghijklmnopqrstuvwxyz012345"[:24]
+        chunked = " ".join(
+            body[i : i + chunk_size] for i in range(0, len(body), chunk_size)
+        )
+        # Ensure all chunks have >= 2 chars when remainder is 1 char.
+        parts = chunked.split()
+        if len(parts) >= 2 and len(parts[-1]) < 2:
+            parts[-2] += parts[-1]
+            parts.pop()
+            chunked = " ".join(parts)
+
+        for prefix, expected in (
+            ("ghp_", "contains_secret:github_token"),
+            ("hf_", "contains_secret:huggingface_token"),
+        ):
+            decision = AdmissionFilter().evaluate_content(f"leaked {prefix} {chunked}")
+            assert decision.admitted is False
+            assert decision.reason == expected
+
+    def test_passphrase_and_entropy_escape_hatches_rejected(self) -> None:
+        flt = AdmissionFilter()
+
+        for text in (
+            "password=Correct Horse Battery Staple",
+            "passphrase: 'correct horse battery staple'",
+            "password = correct-horse-battery-staple",
+        ):
+            decision = flt.evaluate_content(text)
+            assert decision.admitted is False
+            assert decision.reason == "contains_secret:generic_credential"
+
+        single_case_secret = flt.evaluate_content(
+            "Rotated token xkmqzpwrvbnltjhgfdcsyauioeplmknj in prod"
+        )
+        assert single_case_secret.admitted is False
+        assert single_case_secret.reason == "high_entropy_token"
+
+        abusive_snake = flt.evaluate_content(
+            "Leaked secret aB1cD2eF_gH3iJ4kL_mN5oP6qR_sT7uV8wX"
+        )
+        assert abusive_snake.admitted is False
+
+        long_snake_secret = flt.evaluate_content(
+            "Token ab12cd34ef56gh78ij90_kl12mn34op56qr78st90_uv12wx34yz56"
+        )
+        assert long_snake_secret.admitted is False
+        assert long_snake_secret.reason == "high_entropy_token"
+
+    def test_max_length_checked_before_secret_scan_fast_path(self) -> None:
+        import time
+
+        flt = AdmissionFilter(AdmissionConfig(max_length=100))
+        oversized = ("http://example.com/" + "a:b:" * 40) * 10_000  # >1.7 MB
+        start = time.perf_counter()
+        decision = flt.evaluate_content(oversized)
+        elapsed = time.perf_counter() - start
+        assert decision.admitted is False
+        assert decision.reason == "exceeds_max_length"
+        assert elapsed < 0.05
+
+    @pytest.mark.parametrize(
+        "coding_agent_note",
+        [
+            "Reverted commit a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0 in main.",
+            "Verified artifact sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855.",
+            "SHA-256 checksum e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855 matched.",
+            "Set MNEMOCORE_CACHE_TTL=3600 for local development.",
+            "Configured LOG_OUTPUT_FORMAT=structured_json in staging.",
+            "Embedded icon data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk",
+            "Updated handler in src/mnemocore/api/routes/v3_memories.py yesterday.",
+        ],
+    )
+    def test_coding_agent_artifacts_admitted_without_false_positive(
+        self, coding_agent_note: str
+    ) -> None:
+        decision = AdmissionFilter().evaluate_content(coding_agent_note)
+        assert (
+            decision.admitted is True
+        ), f"Unexpected rejection ({decision.reason}) for: {coding_agent_note}"
+
+    def test_real_hex_and_config_secrets_still_rejected(self) -> None:
+        flt = AdmissionFilter()
+        for secret_note in (
+            "Hex secret 9f86d081884c7d659a2feaa0c55ad015 rotated.",
+            "Digest token 9f86d081884c7d659a2feaa0c55ad0159f86d081884c7d659a2feaa0c55ad015 leaked.",
+            "API_TOKEN=aB9kL2mP8qR4tV6xZ1wY3nC5pQ7rS9tU",
+        ):
+            decision = flt.evaluate_content(secret_note)
+            assert decision.admitted is False
