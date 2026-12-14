@@ -622,3 +622,301 @@ def test_hmac_keyed_audit_chain_rejects_unkeyed_and_forged_entries():
         assert forged.valid is False
         assert forged.broken_seq == 2
         assert forged.error is not None and "entry_hash mismatch" in forged.error
+
+
+# ---------------------------------------------------------------------------
+# P1-7: chain-strength audit — keyed reporting, trigger-presence PoC, anchors
+# ---------------------------------------------------------------------------
+
+
+def test_verify_chain_reports_keyed_flag_in_both_modes():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        append_journal_entry(
+            conn,
+            scope_key="scope-flag",
+            event_type="remembered",
+            memory_id="m1",
+            payload={"n": 1},
+        )
+        conn.commit()
+
+        unkeyed = verify_chain(conn, "scope-flag")
+        assert unkeyed.valid is True
+        assert unkeyed.keyed is False
+        assert unkeyed.truncated is False
+
+        # An unkeyed chain must NOT pass keyed verification, and must say keyed=True.
+        keyed_view = verify_chain(conn, "scope-flag", hmac_key=b"some-key")
+        assert keyed_view.valid is False
+        assert keyed_view.keyed is True
+
+
+def test_verify_chain_keyed_mode_reports_keyed_true_and_wrong_key_fails():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        append_journal_entry(
+            conn,
+            scope_key="scope-flag2",
+            event_type="remembered",
+            memory_id="m1",
+            payload={"n": 1},
+            hmac_key=b"secret-key",
+        )
+        conn.commit()
+
+        ok = verify_chain(conn, "scope-flag2", hmac_key=b"secret-key")
+        assert ok.valid is True
+        assert ok.keyed is True
+        assert ok.truncated is False
+
+        wrong = verify_chain(conn, "scope-flag2", hmac_key=b"wrong-key")
+        assert wrong.valid is False
+        assert wrong.keyed is True
+        assert wrong.broken_seq == 1
+
+
+def test_db_writer_rewrite_with_rehashed_rows_fails_trigger_check():
+    """P1-7 PoC: a DB-write attacker drops both immutability triggers, rewrites a
+    row, and re-hashes the chain so the rows alone verify — verify_chain() must
+    still fail because the required triggers are gone."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        e1 = append_journal_entry(
+            conn,
+            scope_key="scope-poc",
+            event_type="remembered",
+            memory_id="m1",
+            payload={"n": 1},
+        )
+        e2 = append_journal_entry(
+            conn,
+            scope_key="scope-poc",
+            event_type="remembered",
+            memory_id="m2",
+            payload={"n": 2},
+        )
+        e3 = append_journal_entry(
+            conn,
+            scope_key="scope-poc",
+            event_type="remembered",
+            memory_id="m3",
+            payload={"n": 3},
+        )
+        conn.commit()
+
+        # Attacker: drop both triggers, rewrite seq=2, re-chain hashes for seq 2..3.
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_update")
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_delete")
+        conn.execute(
+            "UPDATE audit_journal SET payload_json = '{\"n\":999}' "
+            "WHERE scope_key = 'scope-poc' AND seq = 2"
+        )
+        rehashed_h2 = compute_entry_hash(
+            scope_key="scope-poc",
+            seq=2,
+            entry_id=e2.entry_id,
+            event_type="remembered",
+            memory_id="m2",
+            commitment=None,
+            payload={"n": 999},
+            prev_hash=e1.entry_hash,
+            created_at=e2.created_at,
+        )
+        conn.execute(
+            "UPDATE audit_journal SET entry_hash = ? "
+            "WHERE scope_key = 'scope-poc' AND seq = 2",
+            (rehashed_h2,),
+        )
+        rehashed_h3 = compute_entry_hash(
+            scope_key="scope-poc",
+            seq=3,
+            entry_id=e3.entry_id,
+            event_type="remembered",
+            memory_id="m3",
+            commitment=None,
+            payload={"n": 3},
+            prev_hash=rehashed_h2,
+            created_at=e3.created_at,
+        )
+        conn.execute(
+            "UPDATE audit_journal SET prev_hash = ?, entry_hash = ? "
+            "WHERE scope_key = 'scope-poc' AND seq = 3",
+            (rehashed_h2, rehashed_h3),
+        )
+        conn.commit()
+
+        # The rows alone now form a perfectly valid unkeyed chain ...
+        assert verify_chain(conn, "scope-poc", verify_triggers=False).valid is True
+        # ... but default verification fails: the triggers were dropped.
+        result = verify_chain(conn, "scope-poc")
+        assert result.valid is False
+        assert result.keyed is False
+        assert result.error is not None
+        assert "trg_audit_journal_immutable_update" in result.error
+        assert "trg_audit_journal_immutable_delete" in result.error
+
+
+def test_keyed_chain_defeats_rehash_attack_even_without_trigger_check():
+    """P1-7 keyed PoC: an attacker without the HMAC key cannot re-hash a keyed
+    chain, so verification fails even when the trigger check is bypassed."""
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        key = b"chain-signing-key"
+        e1 = append_journal_entry(
+            conn,
+            scope_key="scope-poc-keyed",
+            event_type="remembered",
+            memory_id="m1",
+            payload={"n": 1},
+            hmac_key=key,
+        )
+        e2 = append_journal_entry(
+            conn,
+            scope_key="scope-poc-keyed",
+            event_type="remembered",
+            memory_id="m2",
+            payload={"n": 2},
+            hmac_key=key,
+        )
+        conn.commit()
+
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_update")
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_delete")
+        # Attacker recomputes with an UNKEYED sha256 (no key) — must not verify.
+        forged = compute_entry_hash(
+            scope_key="scope-poc-keyed",
+            seq=2,
+            entry_id=e2.entry_id,
+            event_type="remembered",
+            memory_id="m2",
+            commitment=None,
+            payload={"n": 999},
+            prev_hash=e1.entry_hash,
+            created_at=e2.created_at,
+        )
+        conn.execute(
+            "UPDATE audit_journal SET payload_json = '{\"n\":999}', entry_hash = ? "
+            "WHERE scope_key = 'scope-poc-keyed' AND seq = 2",
+            (forged,),
+        )
+        conn.commit()
+
+        res = verify_chain(conn, "scope-poc-keyed", hmac_key=key, verify_triggers=False)
+        assert res.valid is False
+        assert res.keyed is True
+        assert res.broken_seq == 2
+        assert res.error is not None and "entry_hash mismatch" in res.error
+        # And with the trigger check enabled it fails as well.
+        assert verify_chain(conn, "scope-poc-keyed", hmac_key=key).valid is False
+
+
+def test_verify_chain_tail_truncation_and_anchor_detection():
+    with closing(sqlite3.connect(":memory:")) as conn:
+        from mnemocore.agent_memory.schema import initialize_or_migrate
+
+        initialize_or_migrate(conn, Path(":memory:"))
+        for idx in range(1, 4):
+            append_journal_entry(
+                conn,
+                scope_key="scope-anchor",
+                event_type="remembered",
+                memory_id=f"m{idx}",
+                payload={"n": idx},
+            )
+        conn.commit()
+
+        intact = verify_chain(conn, "scope-anchor")
+        assert intact.valid is True
+        assert intact.entry_count == 3
+        assert intact.head_seq == 3
+        anchor_seq = intact.head_seq
+        anchor_hash = intact.head_hash
+
+        ok = verify_chain(
+            conn,
+            "scope-anchor",
+            expected_head_seq=anchor_seq,
+            expected_head_hash=anchor_hash,
+        )
+        assert ok.valid is True
+        assert ok.truncated is False
+        assert ok.keyed is False
+
+        # Appending beyond the anchor is flagged (but is not "truncation").
+        append_journal_entry(
+            conn,
+            scope_key="scope-anchor",
+            event_type="remembered",
+            memory_id="m4",
+            payload={"n": 4},
+        )
+        conn.commit()
+        extended = verify_chain(
+            conn, "scope-anchor", expected_head_seq=anchor_seq, verify_triggers=False
+        )
+        assert extended.valid is False
+        assert extended.truncated is False
+        assert extended.error is not None and "extends beyond" in extended.error
+
+        # Truncate the tail on a second scope.
+        for idx in range(1, 4):
+            append_journal_entry(
+                conn,
+                scope_key="scope-trunc",
+                event_type="remembered",
+                memory_id=f"m{idx}",
+                payload={"n": idx},
+            )
+        conn.commit()
+        head = verify_chain(conn, "scope-trunc")
+        conn.execute("DROP TRIGGER trg_audit_journal_immutable_delete")
+        conn.execute(
+            "DELETE FROM audit_journal WHERE scope_key = 'scope-trunc' AND seq = 3"
+        )
+        conn.commit()
+
+        # Without an anchor the truncated prefix still verifies (documented limit).
+        assert verify_chain(conn, "scope-trunc", verify_triggers=False).valid is True
+
+        truncated = verify_chain(
+            conn,
+            "scope-trunc",
+            expected_head_seq=head.head_seq,
+            expected_head_hash=head.head_hash,
+            verify_triggers=False,
+        )
+        assert truncated.valid is False
+        assert truncated.truncated is True
+        assert truncated.entry_count == 2
+        assert truncated.head_seq == 2
+        assert "truncation" in (truncated.error or "")
+
+        seq_only = verify_chain(
+            conn, "scope-trunc", expected_head_seq=head.head_seq, verify_triggers=False
+        )
+        assert seq_only.valid is False
+        assert seq_only.truncated is True
+
+        hash_only = verify_chain(
+            conn,
+            "scope-trunc",
+            expected_head_hash=head.head_hash,
+            verify_triggers=False,
+        )
+        assert hash_only.valid is False
+        assert hash_only.truncated is False
+        assert "head_hash mismatch" in (hash_only.error or "")
+
+        with pytest.raises(ValidationError, match="expected_head_seq"):
+            verify_chain(conn, "scope-trunc", expected_head_seq=-1)
+        with pytest.raises(ValidationError, match="expected_head_seq"):
+            verify_chain(conn, "scope-trunc", expected_head_seq=True)

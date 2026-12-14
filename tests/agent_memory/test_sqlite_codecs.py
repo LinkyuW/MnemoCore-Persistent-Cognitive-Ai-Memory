@@ -5,6 +5,7 @@ from pathlib import Path
 import pytest
 
 from mnemocore.agent_memory import (
+    AgentMemoryError,
     MemoryEventType,
     MemoryKind,
     MemoryScope,
@@ -23,7 +24,6 @@ from mnemocore.agent_memory.sqlite_codecs import (
     _timestamp_from_storage,
     _timestamp_to_storage,
 )
-
 
 PATH = Path("codec-test.db")
 STAMP = "2026-07-12T10:00:00.000000Z"
@@ -69,9 +69,12 @@ def test_timestamp_codecs_normalize_offsets_to_utc():
     assert _timestamp_from_input(None, "input_at") is None
 
 
-@pytest.mark.parametrize("value", [123, "2026-07-12T10:00:00"])
+@pytest.mark.parametrize("value", [123, "2026-07-12T10:00:00", "not-a-date"])
 def test_storage_timestamp_rejects_non_string_or_naive_values(value):
-    with pytest.raises((TypeError, ValueError)):
+    # Stored-value failures are domain errors, not raw TypeError/ValueError.
+    with pytest.raises(ValidationError):
+        _timestamp_from_storage(value, "stored_at")
+    with pytest.raises(AgentMemoryError):
         _timestamp_from_storage(value, "stored_at")
 
 
@@ -98,15 +101,42 @@ def test_scope_and_record_hydration_preserve_enums_metadata_and_utc():
     assert record.valid_from == datetime(2026, 6, 30, 22, tzinfo=timezone.utc)
 
 
-@pytest.mark.parametrize("metadata_json", ["{", json.dumps(["not", "a", "mapping"])])
-def test_record_hydration_wraps_malformed_or_non_mapping_json_with_exact_cause(metadata_json):
-    with pytest.raises(StorageError, match=r"^Failed to hydrate memory row from codec-test\.db:") as caught:
-        _row_to_record(PATH, _record_row(metadata_json=metadata_json))
+def test_record_hydration_wraps_malformed_json_with_storage_error_and_exact_cause():
+    with pytest.raises(
+        StorageError, match=r"^Failed to hydrate memory row from codec-test\.db:"
+    ) as caught:
+        _row_to_record(PATH, _record_row(metadata_json="{"))
 
-    if metadata_json == "{":
-        assert isinstance(caught.value.__cause__, json.JSONDecodeError)
-    else:
-        assert isinstance(caught.value.__cause__, ValidationError)
+    assert isinstance(caught.value.__cause__, json.JSONDecodeError)
+
+
+def test_record_hydration_keeps_validation_error_type_for_non_mapping_metadata():
+    # ValidationError must stay ValidationError (callers map it to 422) instead
+    # of being reclassified as StorageError.
+    with pytest.raises(
+        ValidationError, match="stored memory metadata must be a mapping"
+    ):
+        _row_to_record(
+            PATH, _record_row(metadata_json=json.dumps(["not", "a", "mapping"]))
+        )
+
+
+@pytest.mark.parametrize(
+    ("column", "value"),
+    [
+        ("kind", "not-a-kind"),
+        ("status", "not-a-status"),
+        ("observed_at", "not-a-timestamp"),
+        ("content", "   "),
+    ],
+    ids=["kind", "status", "timestamp", "content"],
+)
+def test_record_hydration_keeps_domain_errors_as_validation_error(column, value):
+    with pytest.raises(ValidationError) as caught:
+        _row_to_record(PATH, _record_row(**{column: value}))
+
+    assert isinstance(caught.value, AgentMemoryError)
+    assert not isinstance(caught.value, StorageError)
 
 
 def test_event_and_history_hydration_validate_enum_and_status():
@@ -139,12 +169,19 @@ def test_event_and_history_hydration_validate_enum_and_status():
     assert event.event_type is MemoryEventType.REMEMBERED
     assert history.action is MemoryEventType.REMEMBERED
     assert history.status is MemoryStatus.ACTIVE
-    with pytest.raises(StorageError) as caught:
-        _row_to_history(PATH, {**history.__dict__} if hasattr(history, "__dict__") else {
-            "id": "history-a", "memory_id": "memory-a", "event_id": "event-a",
-            "action": "remembered", "status": "unknown", "details_json": "{}",
-            "created_at": STAMP,
-        })
+    with pytest.raises(ValidationError, match="stored status must be one of") as caught:
+        _row_to_history(
+            PATH,
+            {
+                "id": "history-a",
+                "memory_id": "memory-a",
+                "event_id": "event-a",
+                "action": "remembered",
+                "status": "unknown",
+                "details_json": "{}",
+                "created_at": STAMP,
+            },
+        )
     assert isinstance(caught.value.__cause__, ValueError)
 
 

@@ -19,7 +19,6 @@ from mnemocore.agent_memory import (
 from mnemocore.agent_memory.sqlite_store import SQLiteMemoryStore
 from mnemocore.agent_memory.timeline import build_superseded_payload
 
-
 EFFECTIVE_AT = "2026-07-11T09:30:00.000001Z"
 SOURCE_VALID_FROM = "2026-07-01T00:00:00Z"
 SOURCE_VALID_TO = "2026-08-01T00:00:00Z"
@@ -54,7 +53,9 @@ async def _wait_until_after(timestamp):
 
 
 @pytest.mark.asyncio
-async def test_recall_combines_ancestors_bitemporal_scope_isolation_and_provenance(tmp_path):
+async def test_recall_combines_ancestors_bitemporal_scope_isolation_and_provenance(
+    tmp_path,
+):
     path = tmp_path / "ancestor-timeline.db"
     parent_scope = MemoryScope(
         tenant_id="tenant-a",
@@ -70,8 +71,12 @@ async def test_recall_combines_ancestors_bitemporal_scope_isolation_and_provenan
         session_id="session-a",
     )
     store = await SQLiteMemoryStore.open(path)
-    parent_source = await _remember_fact(store, parent_scope, content="Shared launch window")
-    child_source = await _remember_fact(store, child_scope, content="Shared launch window")
+    parent_source = await _remember_fact(
+        store, parent_scope, content="Shared launch window"
+    )
+    child_source = await _remember_fact(
+        store, child_scope, content="Shared launch window"
+    )
     known_before_supersessions = child_source.updated_at.isoformat(
         timespec="microseconds"
     ).replace("+00:00", "Z")
@@ -94,9 +99,7 @@ async def test_recall_combines_ancestors_bitemporal_scope_isolation_and_provenan
     )
     known_after_supersessions = child_replacement.updated_at.isoformat(
         timespec="microseconds"
-    ).replace(
-        "+00:00", "Z"
-    )
+    ).replace("+00:00", "Z")
     parent_history = await store.history(parent_scope, parent_source.id)
     child_history = await store.history(child_scope, child_source.id)
     parent_remembered_event = next(
@@ -193,7 +196,9 @@ def _database_snapshot(path):
 
 
 @pytest.mark.asyncio
-async def test_supersede_atomically_creates_full_event_and_all_projections(tmp_path, scope):
+async def test_supersede_atomically_creates_full_event_and_all_projections(
+    tmp_path, scope
+):
     path = tmp_path / "timeline.db"
     store = await SQLiteMemoryStore.open(path)
     source = await _remember_fact(store, scope)
@@ -245,12 +250,12 @@ async def test_supersede_atomically_creates_full_event_and_all_projections(tmp_p
             "observed_at": "2026-07-02T08:00:00.000000Z",
             "valid_from": "2026-07-01T00:00:00.000000Z",
             "valid_to": EFFECTIVE_AT,
-            "created_at": superseded.created_at.isoformat(timespec="microseconds").replace(
-                "+00:00", "Z"
-            ),
-            "updated_at": superseded.updated_at.isoformat(timespec="microseconds").replace(
-                "+00:00", "Z"
-            ),
+            "created_at": superseded.created_at.isoformat(
+                timespec="microseconds"
+            ).replace("+00:00", "Z"),
+            "updated_at": superseded.updated_at.isoformat(
+                timespec="microseconds"
+            ).replace("+00:00", "Z"),
         }
         assert payload["replacement"]["id"] == replacement.id
         assert payload["replacement"]["content"] == replacement.content
@@ -267,14 +272,18 @@ async def test_supersede_atomically_creates_full_event_and_all_projections(tmp_p
         ).fetchall()
         assert len(lifecycles) == 3
         old_active = next(
-            row for row in lifecycles if row["memory_id"] == source.id and row["status"] == "active"
+            row
+            for row in lifecycles
+            if row["memory_id"] == source.id and row["status"] == "active"
         )
         old_closed = next(
             row
             for row in lifecycles
             if row["memory_id"] == source.id and row["status"] == "superseded"
         )
-        new_active = next(row for row in lifecycles if row["memory_id"] == replacement.id)
+        new_active = next(
+            row for row in lifecycles if row["memory_id"] == replacement.id
+        )
         assert old_active["known_to"] == event["occurred_at"]
         assert old_closed["known_from"] == event["occurred_at"]
         assert old_closed["known_to"] is None
@@ -362,7 +371,9 @@ async def test_supersede_retry_lookup_precedes_new_payload_validation_and_return
 
 
 @pytest.mark.asyncio
-async def test_supersede_retry_returns_replacement_after_it_is_later_superseded(tmp_path, scope):
+async def test_supersede_retry_returns_replacement_after_it_is_later_superseded(
+    tmp_path, scope
+):
     path = tmp_path / "timeline.db"
     store = await SQLiteMemoryStore.open(path)
     source = await _remember_fact(store, scope)
@@ -397,10 +408,14 @@ async def test_supersede_retry_returns_replacement_after_it_is_later_superseded(
 
 
 @pytest.mark.asyncio
-async def test_supersede_rejects_foreign_id_as_not_found_without_mutation(tmp_path, scope):
+async def test_supersede_rejects_foreign_id_as_not_found_without_mutation(
+    tmp_path, scope
+):
     path = tmp_path / "timeline.db"
     store = await SQLiteMemoryStore.open(path)
-    foreign_scope = MemoryScope(user_id="user-b", agent_id="codex", project_id="timeline")
+    foreign_scope = MemoryScope(
+        user_id="user-b", agent_id="codex", project_id="timeline"
+    )
     foreign = await _remember_fact(store, foreign_scope)
     before = _database_snapshot(path)
 
@@ -417,14 +432,18 @@ async def test_supersede_rejects_foreign_id_as_not_found_without_mutation(tmp_pa
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("case", ["type", "status", "before", "at-start", "at-end", "after"])
+@pytest.mark.parametrize(
+    "case", ["type", "status", "before", "at-start", "at-end", "after"]
+)
 async def test_supersede_rejects_non_active_fact_or_invalid_effective_time_without_mutation(
     tmp_path, scope, case
 ):
     path = tmp_path / f"{case}.db"
     store = await SQLiteMemoryStore.open(path)
     if case == "type":
-        source = await store.remember(scope, "an observation", kind=MemoryKind.OBSERVATION)
+        source = await store.remember(
+            scope, "an observation", kind=MemoryKind.OBSERVATION
+        )
         effective_at = EFFECTIVE_AT
     else:
         source = await _remember_fact(store, scope)
@@ -470,7 +489,9 @@ async def test_supersede_rejects_non_active_fact_or_invalid_effective_time_witho
         {"idempotency_key": []},
     ],
 )
-async def test_supersede_validates_all_new_input_before_first_insert(tmp_path, scope, kwargs):
+async def test_supersede_validates_all_new_input_before_first_insert(
+    tmp_path, scope, kwargs
+):
     path = tmp_path / "timeline.db"
     store = await SQLiteMemoryStore.open(path)
     source = await _remember_fact(store, scope)
@@ -494,35 +515,63 @@ async def test_supersede_validates_all_new_input_before_first_insert(tmp_path, s
 
 ROLLBACK_TRIGGERS = [
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER INSERT ON memory_events WHEN NEW.event_type = 'superseded' BEGIN SELECT RAISE(ABORT, 'event'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER INSERT ON memory_events "
+            "WHEN NEW.event_type = 'superseded' BEGIN SELECT RAISE(ABORT, 'event'); END"
+        ),
         id="event",
     ),
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER UPDATE ON memories WHEN NEW.status = 'superseded' BEGIN SELECT RAISE(ABORT, 'source'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER UPDATE ON memories "
+            "WHEN NEW.status = 'superseded' BEGIN SELECT RAISE(ABORT, 'source'); END"
+        ),
         id="source-projection",
     ),
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER INSERT ON memories WHEN NEW.status = 'active' AND NEW.kind = 'fact' BEGIN SELECT RAISE(ABORT, 'replacement'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER INSERT ON memories "
+            "WHEN NEW.status = 'active' AND NEW.kind = 'fact' "
+            "BEGIN SELECT RAISE(ABORT, 'replacement'); END"
+        ),
         id="replacement-projection",
     ),
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER UPDATE ON memory_lifecycle WHEN NEW.known_to IS NOT NULL BEGIN SELECT RAISE(ABORT, 'lifecycle-close'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER UPDATE ON memory_lifecycle "
+            "WHEN NEW.known_to IS NOT NULL BEGIN SELECT RAISE(ABORT, 'lifecycle-close'); END"
+        ),
         id="lifecycle-close",
     ),
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER INSERT ON memory_lifecycle WHEN NEW.status = 'superseded' BEGIN SELECT RAISE(ABORT, 'source-lifecycle'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER INSERT ON memory_lifecycle "
+            "WHEN NEW.status = 'superseded' BEGIN SELECT RAISE(ABORT, 'source-lifecycle'); END"
+        ),
         id="source-lifecycle",
     ),
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER INSERT ON memory_lifecycle WHEN NEW.status = 'active' AND NEW.memory_id != (SELECT memory_id FROM memory_events WHERE event_type = 'remembered' ORDER BY created_at LIMIT 1) BEGIN SELECT RAISE(ABORT, 'replacement-lifecycle'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER INSERT ON memory_lifecycle "
+            "WHEN NEW.status = 'active' AND NEW.memory_id != "
+            "(SELECT memory_id FROM memory_events WHERE event_type = 'remembered' ORDER BY created_at LIMIT 1) "
+            "BEGIN SELECT RAISE(ABORT, 'replacement-lifecycle'); END"
+        ),
         id="replacement-lifecycle",
     ),
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER INSERT ON memory_history WHEN NEW.status = 'superseded' BEGIN SELECT RAISE(ABORT, 'source-history'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER INSERT ON memory_history "
+            "WHEN NEW.status = 'superseded' BEGIN SELECT RAISE(ABORT, 'source-history'); END"
+        ),
         id="source-history",
     ),
     pytest.param(
-        "CREATE TRIGGER fail_point AFTER INSERT ON memory_history WHEN NEW.status = 'active' AND NEW.action = 'superseded' BEGIN SELECT RAISE(ABORT, 'replacement-history'); END",
+        (
+            "CREATE TRIGGER fail_point AFTER INSERT ON memory_history "
+            "WHEN NEW.status = 'active' AND NEW.action = 'superseded' "
+            "BEGIN SELECT RAISE(ABORT, 'replacement-history'); END"
+        ),
         id="replacement-history",
     ),
     pytest.param(
@@ -539,7 +588,9 @@ ROLLBACK_TRIGGERS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("trigger", ROLLBACK_TRIGGERS)
-async def test_supersede_rolls_back_after_every_projection_boundary(tmp_path, scope, trigger):
+async def test_supersede_rolls_back_after_every_projection_boundary(
+    tmp_path, scope, trigger
+):
     path = tmp_path / "rollback.db"
     store = await SQLiteMemoryStore.open(path)
     source = await _remember_fact(store, scope)
@@ -549,14 +600,12 @@ async def test_supersede_rolls_back_after_every_projection_boundary(tmp_path, sc
                 "SELECT memory_id, content FROM memory_fts"
             ).fetchall()
             connection.execute("DROP TABLE memory_fts")
-            connection.execute(
-                """
+            connection.execute("""
                 CREATE TABLE memory_fts (
                     memory_id TEXT,
                     content TEXT CHECK(content != 'replacement')
                 )
-                """
-            )
+                """)
             connection.executemany(
                 "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
                 existing_fts,
@@ -580,7 +629,9 @@ async def test_supersede_rolls_back_after_every_projection_boundary(tmp_path, sc
 
 
 @pytest.mark.asyncio
-async def test_supersede_same_idempotency_key_race_yields_one_replacement(tmp_path, scope):
+async def test_supersede_same_idempotency_key_race_yields_one_replacement(
+    tmp_path, scope
+):
     path = tmp_path / "same-key.db"
     first_store = await SQLiteMemoryStore.open(path)
     second_store = await SQLiteMemoryStore.open(path)
@@ -658,7 +709,11 @@ async def test_supersede_different_idempotency_key_race_yields_success_and_confl
 
 
 def _canonical_timestamp(value):
-    return value.astimezone(timezone.utc).isoformat(timespec="microseconds").replace("+00:00", "Z")
+    return (
+        value.astimezone(timezone.utc)
+        .isoformat(timespec="microseconds")
+        .replace("+00:00", "Z")
+    )
 
 
 @pytest.mark.asyncio
@@ -721,7 +776,9 @@ async def test_recall_uses_independent_valid_and_known_time_boundaries(tmp_path,
     assert past_past.memory.valid_to.isoformat() == "2026-08-01T00:00:00+00:00"
     assert past_different_validity.memory.id == source.id
 
-    assert (await recalled_id(valid_at=valid_before, known_at=known_after)).memory.id == source.id
+    assert (
+        await recalled_id(valid_at=valid_before, known_at=known_after)
+    ).memory.id == source.id
     assert (
         await recalled_id(valid_at=valid_exact, known_at=known_after)
     ).memory.id == replacement.id
@@ -749,7 +806,54 @@ async def test_recall_uses_independent_valid_and_known_time_boundaries(tmp_path,
 
 
 @pytest.mark.asyncio
-async def test_recall_returns_complete_deduplicated_temporal_evidence_chain(tmp_path, scope):
+async def test_recall_known_at_only_defaults_valid_time_to_now_documented(
+    tmp_path, scope
+):
+    """P2-13 pinned semantics: known_at-only queries mean "known by known_at AND
+    valid at now" (valid-time defaults to now, not to known_at); when both are
+    given the axes intersect and an unsatisfiable combination is empty, not an
+    error."""
+    path = tmp_path / "known-at-only.db"
+    store = await SQLiteMemoryStore.open(path)
+    open_fact = await store.remember(scope, "zebraopen fact", kind=MemoryKind.FACT)
+    bounded = await _remember_fact(store, scope, content="zebrabounded fact")
+    await _wait_until_after(bounded.updated_at)
+    known_after = _canonical_timestamp(bounded.updated_at + timedelta(microseconds=1))
+    known_before = _canonical_timestamp(
+        open_fact.created_at - timedelta(microseconds=1)
+    )
+
+    # known_at-only, known_at after creation: open fact is known and valid at
+    # now -> returned; the bounded fact (valid_to 2026-08-01, already past at
+    # real now) is NOT valid at now -> excluded. This pins "valid defaults to
+    # now" at the store level.
+    hits = await store.recall(scope, "zebraopen", known_at=known_after)
+    assert [r.memory.id for r in hits] == [open_fact.id]
+    assert await store.recall(scope, "zebrabounded", known_at=known_after) == []
+
+    # known_at before creation: nothing was known then -> documented empty.
+    assert await store.recall(scope, "zebraopen", known_at=known_before) == []
+
+    # known_at < as_of is allowed and intersects both axes: as_of beyond the
+    # bounded fact's valid_to -> empty (documented, no error); as_of inside
+    # its valid window -> returned.
+    assert (
+        await store.recall(
+            scope, "zebrabounded", as_of="2026-09-01T00:00:00Z", known_at=known_after
+        )
+        == []
+    )
+    hits2 = await store.recall(
+        scope, "zebrabounded", as_of="2026-07-15T00:00:00Z", known_at=known_after
+    )
+    assert [r.memory.id for r in hits2] == [bounded.id]
+    await store.close()
+
+
+@pytest.mark.asyncio
+async def test_recall_returns_complete_deduplicated_temporal_evidence_chain(
+    tmp_path, scope
+):
     path = tmp_path / "timeline.db"
     store = await SQLiteMemoryStore.open(path)
     source = await _remember_fact(
@@ -815,12 +919,16 @@ async def test_recall_returns_complete_deduplicated_temporal_evidence_chain(tmp_
         superseded_event_id,
     )
     assert historical_source_result.evidence_ids == (remembered_event_id,)
-    assert len(replacement_result.evidence_ids) == len(set(replacement_result.evidence_ids))
+    assert len(replacement_result.evidence_ids) == len(
+        set(replacement_result.evidence_ids)
+    )
     await store.close()
 
 
 @pytest.mark.asyncio
-async def test_explain_returns_deterministic_same_scope_supersession_receipt(tmp_path, scope):
+async def test_explain_returns_deterministic_same_scope_supersession_receipt(
+    tmp_path, scope
+):
     path = tmp_path / "timeline.db"
     store = await SQLiteMemoryStore.open(path)
     source = await _remember_fact(
@@ -908,7 +1016,9 @@ async def test_explain_returns_deterministic_same_scope_supersession_receipt(tmp
 @pytest.mark.asyncio
 async def test_explain_hides_foreign_scope_ids_like_missing_ids(tmp_path, scope):
     store = await SQLiteMemoryStore.open(tmp_path / "timeline.db")
-    foreign_scope = MemoryScope(user_id="user-b", agent_id="codex", project_id="timeline")
+    foreign_scope = MemoryScope(
+        user_id="user-b", agent_id="codex", project_id="timeline"
+    )
     foreign = await _remember_fact(store, foreign_scope)
 
     errors = []
@@ -925,7 +1035,9 @@ async def test_explain_hides_foreign_scope_ids_like_missing_ids(tmp_path, scope)
 
 
 @pytest.mark.asyncio
-async def test_historical_receipt_ignores_relation_created_after_known_at(tmp_path, scope):
+async def test_historical_receipt_ignores_relation_created_after_known_at(
+    tmp_path, scope
+):
     store = await SQLiteMemoryStore.open(tmp_path / "timeline.db")
     source = await _remember_fact(
         store,
@@ -1044,7 +1156,9 @@ async def test_explain_traverses_complete_upstream_evidence_dag(tmp_path, scope)
     assert receipt.memory == final
     assert receipt.evidence_memory_ids == (source.id, middle.id)
     assert receipt.evidence_event_ids == tuple(event["id"] for event in events)
-    assert [(relation.source_id, relation.target_id) for relation in receipt.relations] == [
+    assert [
+        (relation.source_id, relation.target_id) for relation in receipt.relations
+    ] == [
         (middle.id, source.id),
         (final.id, middle.id),
     ]
@@ -1143,9 +1257,13 @@ async def test_payload_valid_reverse_cycle_respects_known_at_then_fails_closed(
         path,
         scope,
     )
-    latest_event_time = datetime.fromisoformat(events[-1]["occurred_at"].replace("Z", "+00:00"))
+    latest_event_time = datetime.fromisoformat(
+        events[-1]["occurred_at"].replace("Z", "+00:00")
+    )
     reverse_event_time = latest_event_time + timedelta(microseconds=10)
-    before_reverse_event = _canonical_timestamp(reverse_event_time - timedelta(microseconds=1))
+    before_reverse_event = _canonical_timestamp(
+        reverse_event_time - timedelta(microseconds=1)
+    )
     valid_at = "2026-07-11T09:30:00.000002Z"
     expected_recall = await store.recall(
         scope,
@@ -1211,7 +1329,9 @@ async def test_payload_valid_reverse_cycle_respects_known_at_then_fails_closed(
 def _corrupt_evidence_dag(path, scope, final, events, corruption):
     with closing(sqlite3.connect(path)) as connection:
         connection.execute("DROP TRIGGER trg_memory_evidence_scope_insert")
-        source_memory_id = "missing-upstream-memory" if corruption == "missing" else corruption
+        source_memory_id = (
+            "missing-upstream-memory" if corruption == "missing" else corruption
+        )
         connection.execute(
             """
             INSERT INTO memory_evidence (
@@ -1376,7 +1496,9 @@ async def _superseded_rebuild_fixture(path, scope):
 
 
 @pytest.mark.asyncio
-async def test_rebuild_superseded_stream_restores_every_projection_and_query(tmp_path, scope):
+async def test_rebuild_superseded_stream_restores_every_projection_and_query(
+    tmp_path, scope
+):
     path = tmp_path / "superseded-rebuild.db"
     (
         store,
@@ -1392,7 +1514,9 @@ async def test_rebuild_superseded_stream_restores_every_projection_and_query(tmp
     before_recall = await store.recall(
         scope, "launch rebuild", limit=10, valid_at=valid_after_supersession
     )
-    before_receipt = await store.explain(scope, replacement.id, valid_at=valid_after_supersession)
+    before_receipt = await store.explain(
+        scope, replacement.id, valid_at=valid_after_supersession
+    )
     before_source = await store.get(scope, source.id, include_forgotten=True)
 
     _delete_scope_projections(path, scope)
@@ -1400,7 +1524,9 @@ async def test_rebuild_superseded_stream_restores_every_projection_and_query(tmp
     assert await store.rebuild(scope) == 3
     assert _database_snapshot(path) == before_database
     assert (
-        await store.recall(scope, "launch rebuild", limit=10, valid_at=valid_after_supersession)
+        await store.recall(
+            scope, "launch rebuild", limit=10, valid_at=valid_after_supersession
+        )
         == before_recall
     )
     assert (
@@ -1450,7 +1576,9 @@ async def test_rebuild_preflights_superseded_payload_before_cleanup(
 
 
 @pytest.mark.asyncio
-async def test_rebuild_preflights_superseded_event_order_before_cleanup(tmp_path, scope):
+async def test_rebuild_preflights_superseded_event_order_before_cleanup(
+    tmp_path, scope
+):
     path = tmp_path / "preflight-event-order.db"
     store, source, _, _, _ = await _superseded_rebuild_fixture(path, scope)
     with closing(sqlite3.connect(path)) as connection:
@@ -1489,15 +1617,13 @@ async def test_rebuild_orders_events_chronologically_across_offsets(tmp_path, sc
             "UPDATE memory_events SET occurred_at = ? WHERE event_type = 'forgotten'",
             ("2025-12-31T23:00:00Z",),
         )
-        connection.execute(
-            """
+        connection.execute("""
             CREATE TRIGGER trg_memory_events_immutable_update
             BEFORE UPDATE ON memory_events
             BEGIN
                 SELECT RAISE(ABORT, 'memory_events is immutable');
             END
-            """
-        )
+            """)
         connection.commit()
 
     assert await store.rebuild(scope) == 1
@@ -1524,13 +1650,11 @@ async def test_rebuild_preflights_duplicate_supersession_replacement(tmp_path, s
         effective_at=EFFECTIVE_AT,
     )
     with closing(sqlite3.connect(path)) as connection:
-        event_id, payload_json = connection.execute(
-            """
+        event_id, payload_json = connection.execute("""
             SELECT id, payload_json FROM memory_events
             WHERE event_type = 'superseded'
             ORDER BY occurred_at DESC, created_at DESC, id DESC LIMIT 1
-            """
-        ).fetchone()
+            """).fetchone()
         payload = json.loads(payload_json)
         payload["replacement_memory_id"] = source.id
         payload["replacement"]["id"] = source.id
@@ -1552,9 +1676,13 @@ async def test_rebuild_preflights_duplicate_supersession_replacement(tmp_path, s
 
 
 @pytest.mark.asyncio
-async def test_rebuild_preflights_foreign_projection_owner_for_replacement(tmp_path, scope):
+async def test_rebuild_preflights_foreign_projection_owner_for_replacement(
+    tmp_path, scope
+):
     path = tmp_path / "preflight-foreign-projection.db"
-    store, _, replacement, foreign_scope, _ = await _superseded_rebuild_fixture(path, scope)
+    store, _, replacement, foreign_scope, _ = await _superseded_rebuild_fixture(
+        path, scope
+    )
     with closing(sqlite3.connect(path)) as connection:
         connection.execute(
             """
@@ -1584,9 +1712,13 @@ async def test_rebuild_preflights_foreign_projection_owner_for_replacement(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_rebuild_preflights_foreign_ledger_only_owner_for_replacement(tmp_path, scope):
+async def test_rebuild_preflights_foreign_ledger_only_owner_for_replacement(
+    tmp_path, scope
+):
     path = tmp_path / "preflight-foreign-ledger.db"
-    store, _, replacement, foreign_scope, foreign = await _superseded_rebuild_fixture(path, scope)
+    store, _, replacement, foreign_scope, foreign = await _superseded_rebuild_fixture(
+        path, scope
+    )
     with closing(sqlite3.connect(path)) as connection:
         connection.row_factory = sqlite3.Row
         template = connection.execute(
@@ -1618,17 +1750,17 @@ async def test_rebuild_preflights_foreign_ledger_only_owner_for_replacement(tmp_
 
 
 @pytest.mark.asyncio
-async def test_rebuild_rolls_back_cleanup_when_late_relation_write_fails(tmp_path, scope):
+async def test_rebuild_rolls_back_cleanup_when_late_relation_write_fails(
+    tmp_path, scope
+):
     path = tmp_path / "rebuild-late-write.db"
     store, _, _, _, _ = await _superseded_rebuild_fixture(path, scope)
     with closing(sqlite3.connect(path)) as connection:
-        connection.execute(
-            """
+        connection.execute("""
             CREATE TRIGGER fail_late_rebuild_relation
             BEFORE INSERT ON memory_relations
             BEGIN SELECT RAISE(ABORT, 'late relation write'); END
-            """
-        )
+            """)
         connection.commit()
     before = _database_snapshot(path)
 
@@ -1661,7 +1793,9 @@ async def test_rebuild_rejects_foreign_supersession_payload_claims_without_proje
         agent_id="codex",
         project_id="timeline",
     )
-    foreign_source = await _remember_fact(store, foreign_scope, content="Foreign source")
+    foreign_source = await _remember_fact(
+        store, foreign_scope, content="Foreign source"
+    )
     await store.supersede(
         foreign_scope,
         foreign_source.id,
@@ -1727,7 +1861,9 @@ async def test_rebuild_fails_closed_on_corrupt_foreign_supersession_payload(
         agent_id="codex",
         project_id="timeline",
     )
-    foreign_source = await _remember_fact(store, foreign_scope, content="Foreign source")
+    foreign_source = await _remember_fact(
+        store, foreign_scope, content="Foreign source"
+    )
     await store.supersede(
         foreign_scope,
         foreign_source.id,
@@ -1761,3 +1897,27 @@ async def test_rebuild_fails_closed_on_corrupt_foreign_supersession_payload(
     assert isinstance(caught.value.__cause__, ValidationError)
     assert _database_snapshot(path) == before
     await store.close()
+
+
+@pytest.mark.asyncio
+async def test_store_open_rejects_memory_db_path_early(tmp_path):
+    """P2-15: ':memory:' is rejected up front with a clear ValidationError instead
+    of failing later on a CWD-relative ':memory:.lock' sidecar file."""
+    from pathlib import Path
+
+    from mnemocore.agent_memory import AgentMemory
+
+    for bad in (":memory:", Path(":memory:")):
+        with pytest.raises(ValidationError, match=":memory:"):
+            await SQLiteMemoryStore.open(bad)
+
+    scope = MemoryScope(
+        tenant_id="tenant-a", user_id="user-a", agent_id="codex", project_id="p"
+    )
+    with pytest.raises(ValidationError, match="persistent filesystem path"):
+        await AgentMemory.open(":memory:", scope=scope)
+
+    # No stray lock/db files are created in the CWD.
+    assert not Path(":memory:.lock").exists()
+    assert not Path(":memory:").exists()
+    assert list(tmp_path.iterdir()) == []

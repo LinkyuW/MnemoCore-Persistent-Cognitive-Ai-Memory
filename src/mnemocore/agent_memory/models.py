@@ -11,13 +11,17 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Optional
+from typing import Any, Optional, TypeVar
 
 from .errors import ScopeError, ValidationError
 
 MAX_IDENTIFIER_LENGTH = 256
 MAX_CONTENT_LENGTH = 100_000
 MEMORY_ID_PATTERN = re.compile(r"\A[A-Za-z0-9_.:-]{1,64}\Z")
+# Bound on nested JSON values accepted by ``_freeze_json_value``. The HTTP API
+# layers a stricter policy on top (metadata depth 3); this cap only guards the
+# model layer against pathological nesting and cyclic structures.
+MAX_JSON_NESTING_DEPTH = 100
 
 
 def utc_now() -> datetime:
@@ -70,16 +74,33 @@ def _normalize_datetime(
         ) from error
 
 
-def _freeze_json_value(value: Any, name: str) -> Any:
+def _freeze_json_value(
+    value: Any,
+    name: str,
+    _depth: int = 0,
+    _ancestors: frozenset[int] = frozenset(),
+) -> Any:
+    if _depth > MAX_JSON_NESTING_DEPTH:
+        raise ValidationError(
+            f"{name} exceeds the maximum nesting depth of {MAX_JSON_NESTING_DEPTH}"
+        )
+    if isinstance(value, (Mapping, list, tuple)):
+        if id(value) in _ancestors:
+            raise ValidationError(f"{name} contains a cyclic reference")
+        _ancestors = _ancestors | {id(value)}
     if isinstance(value, Mapping):
         frozen: dict[str, Any] = {}
         for key, item in value.items():
             if not isinstance(key, str):
                 raise ValidationError(f"{name} keys must be strings")
-            frozen[key] = _freeze_json_value(item, f"{name}.{key}")
+            frozen[key] = _freeze_json_value(
+                item, f"{name}.{key}", _depth + 1, _ancestors
+            )
         return MappingProxyType(frozen)
     if isinstance(value, (list, tuple)):
-        return tuple(_freeze_json_value(item, name) for item in value)
+        return tuple(
+            _freeze_json_value(item, name, _depth + 1, _ancestors) for item in value
+        )
     if isinstance(value, float) and not math.isfinite(value):
         raise ValidationError(f"{name} must not contain non-finite floats")
     if value is None or isinstance(value, (str, int, float, bool)):
@@ -127,6 +148,27 @@ class MemoryEventType(str, Enum):
     QUARANTINED = "quarantined"
     FORGOTTEN = "forgotten"
     RESTORED = "restored"
+
+
+_EnumT = TypeVar("_EnumT", bound=Enum)
+
+
+def _coerce_enum(value: Any, enum_cls: type[_EnumT], name: str) -> _EnumT:
+    """Coerce a raw string value to *enum_cls*, rejecting anything invalid."""
+    if isinstance(value, enum_cls):
+        return value
+    if isinstance(value, str):
+        try:
+            return enum_cls(value)
+        except ValueError as error:
+            allowed = ", ".join(repr(item.value) for item in enum_cls)
+            raise ValidationError(
+                f"{name} must be one of {allowed}, got {value!r}"
+            ) from error
+    raise ValidationError(
+        f"{name} must be a {enum_cls.__name__} member or its string value, "
+        f"got {type(value).__name__}"
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -186,6 +228,10 @@ class MemoryRecord:
     def __post_init__(self) -> None:
         if not isinstance(self.id, str) or not MEMORY_ID_PATTERN.fullmatch(self.id):
             raise ValidationError("id must match ^[A-Za-z0-9_.:-]{1,64}$")
+        object.__setattr__(self, "kind", _coerce_enum(self.kind, MemoryKind, "kind"))
+        object.__setattr__(
+            self, "status", _coerce_enum(self.status, MemoryStatus, "status")
+        )
         if not isinstance(self.content, str) or not self.content.strip():
             raise ValidationError("content must not be blank")
         if len(self.content) > MAX_CONTENT_LENGTH:
@@ -216,6 +262,65 @@ class MemoryRecord:
             and self.valid_to <= self.valid_from
         ):
             raise ValidationError("valid_to must be after valid_from")
+        _validate_supersession_fields(self)
+
+    def __hash__(self) -> int:
+        # ``metadata`` is a (possibly nested) immutable mapping and therefore
+        # unhashable, so it is excluded from the hash. This stays consistent
+        # with ``__eq__``: equal records always hash equal.
+        return hash(
+            (
+                self.id,
+                self.scope,
+                self.kind,
+                self.content,
+                self.status,
+                self.confidence,
+                self.observed_at,
+                self.valid_from,
+                self.valid_to,
+                self.created_at,
+                self.updated_at,
+                self.superseded_at,
+                self.previous_valid_to,
+            )
+        )
+
+
+def _validate_supersession_fields(record: MemoryRecord) -> None:
+    """Enforce the documented supersession invariants on one record.
+
+    1. ``previous_valid_to`` requires ``superseded_at``: a missing
+       supersession timestamp means the prior interval is unknown.
+    2. ``superseded_at`` must not be set on an active record.
+    3. ``superseded_at`` must not predate ``created_at`` (knowledge-time order).
+    4. ``previous_valid_to`` must not be after ``superseded_at``.
+    5. ``previous_valid_to`` must leave a non-empty prior interval when
+       ``valid_from`` is known (``previous_valid_to=None`` means open-ended).
+    """
+    if record.previous_valid_to is not None and record.superseded_at is None:
+        raise ValidationError(
+            "previous_valid_to requires superseded_at; without a supersession "
+            "timestamp the prior interval is unknown"
+        )
+    if record.superseded_at is not None:
+        if record.status is MemoryStatus.ACTIVE:
+            raise ValidationError(
+                "superseded_at must not be set while status is active"
+            )
+        if record.superseded_at < record.created_at:
+            raise ValidationError("superseded_at must not be before created_at")
+        if (
+            record.previous_valid_to is not None
+            and record.previous_valid_to > record.superseded_at
+        ):
+            raise ValidationError("previous_valid_to must not be after superseded_at")
+    if (
+        record.previous_valid_to is not None
+        and record.valid_from is not None
+        and record.previous_valid_to <= record.valid_from
+    ):
+        raise ValidationError("previous_valid_to must be after valid_from")
 
 
 @dataclass(frozen=True, slots=True)

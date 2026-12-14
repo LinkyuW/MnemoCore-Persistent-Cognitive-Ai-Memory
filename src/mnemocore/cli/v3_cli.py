@@ -309,6 +309,10 @@ def build_parser() -> argparse.ArgumentParser:
 
 def _resolve_common(args: argparse.Namespace) -> tuple[str, MemoryScope, bool]:
     db_path = args.db if args.db is not None else DEFAULT_DB_PATH
+    if db_path == ":memory:":
+        raise ValueError(
+            "--db ':memory:' is not supported; provide a persistent SQLite file path"
+        )
     tenant = args.tenant if args.tenant is not None else "local"
     user = args.user if args.user is not None else "default"
     agent = args.agent if args.agent is not None else "default"

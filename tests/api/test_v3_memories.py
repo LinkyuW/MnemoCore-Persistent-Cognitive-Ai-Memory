@@ -270,3 +270,105 @@ def test_v3_exception_handler_maps_domain_errors(
     )
     assert response.status_code == expected_status
     assert response.json()["detail"] == str(raised_error)
+
+
+def _counting_initialize_or_migrate(monkeypatch):
+    """Monkeypatch counter for schema initialise/migrate invocations."""
+    import mnemocore.agent_memory.sqlite_writes as sqlite_writes
+
+    calls = {"n": 0}
+    original = sqlite_writes.initialize_or_migrate
+
+    def counting(connection, path):
+        calls["n"] += 1
+        return original(connection, path)
+
+    monkeypatch.setattr(sqlite_writes, "initialize_or_migrate", counting)
+    return calls
+
+
+def test_v3_lifespan_preinitializes_and_sequential_requests_skip_migrations(
+    tmp_path, monkeypatch
+):
+    from mnemocore.api.v3_app import create_v3_app
+
+    calls = _counting_initialize_or_migrate(monkeypatch)
+    headers = {"X-Test-Subject": "user-a"}
+    with TestClient(
+        create_v3_app(tmp_path / "v3.sqlite", scope_authorizer=_HeaderScopeAuthorizer())
+    ) as client:
+        # Startup lifespan runs schema init exactly once.
+        assert calls["n"] == 1
+        for i in range(5):
+            created = client.post(
+                "/v3/memories",
+                headers=headers,
+                json={**_scope(), "content": f"note number {i}"},
+            )
+            assert created.status_code == 201
+            recalled = client.post(
+                "/v3/memories/recall",
+                headers=headers,
+                json={**_scope(), "query": "note", "limit": 5},
+            )
+            assert recalled.status_code == 200
+            fetched = client.get(
+                f"/v3/memories/{created.json()['memory']['id']}",
+                headers=headers,
+                params=_scope(),
+            )
+            assert fetched.status_code == 200
+        # 15 sequential requests re-ran zero migrations.
+        assert calls["n"] == 1
+
+
+def test_v3_first_request_initializes_once_without_lifespan(tmp_path, monkeypatch):
+    calls = _counting_initialize_or_migrate(monkeypatch)
+    client = _client(tmp_path / "v3.sqlite", authorizer=_HeaderScopeAuthorizer())
+    headers = {"X-Test-Subject": "user-a"}
+    for i in range(4):
+        response = client.post(
+            "/v3/memories",
+            headers=headers,
+            json={**_scope(), "content": f"lazy note {i}"},
+        )
+        assert response.status_code == 201
+    assert calls["n"] == 1
+
+
+def test_v3_preinitialized_path_still_rejects_incompatible_schema_version(
+    tmp_path,
+):
+    import sqlite3
+
+    from mnemocore.api.v3_app import create_v3_app
+
+    db_path = tmp_path / "v3.sqlite"
+    headers = {"X-Test-Subject": "user-a"}
+    with TestClient(
+        create_v3_app(db_path, scope_authorizer=_HeaderScopeAuthorizer())
+    ) as client:
+        created = client.post(
+            "/v3/memories",
+            headers=headers,
+            json={**_scope(), "content": "before swap"},
+        )
+        assert created.status_code == 201
+
+        # Swap in a database file at an unsupported schema version.
+        for suffix in ("", "-wal", "-shm"):
+            sidecar = db_path.parent / f"{db_path.name}{suffix}"
+            if sidecar.exists():
+                sidecar.unlink()
+        connection = sqlite3.connect(db_path)
+        connection.execute("PRAGMA user_version=99")
+        connection.commit()
+        connection.close()
+
+        response = client.post(
+            "/v3/memories/recall",
+            headers=headers,
+            json={**_scope(), "query": "before swap"},
+        )
+        assert response.status_code == 503
+        assert "unsupported schema version 99" in response.json()["detail"]

@@ -165,7 +165,12 @@ _SENTENCE_BOUNDARY_RE = re.compile(r"(?:^|[.!?\n:]\s*)$")
 _URL_RE = re.compile(r"https?://\S+")
 
 _FOLLOWS_CONFIDENCE = 0.85
-_MAX_EFFECTIVE_ENTITY_DF = 500
+# Total co_entity pair-generation budget: rare entities are processed first
+# (ascending df), so once the corpus-scaled budget is exhausted the remaining
+# entities are the most expensive hubs and are dropped instead of letting
+# O(df^2) pair generation blow up at scale.
+_PAIR_BUDGET_BASE = 100_000
+_PAIR_BUDGET_PER_DOC = 64
 
 
 def _is_title_word(word: str) -> bool:
@@ -396,7 +401,7 @@ def infer_associative_edges(
     max_edges_per_node: int = 8,
     min_shared_entities: int = 1,
     max_entity_df: int = 50,
-    max_entity_df_ratio: float = 0.15,
+    max_entity_df_ratio: float = 0.5,
     max_hdv_candidates: int = 256,
 ) -> tuple[RelationEdge, ...]:
     """Infer bounded, exact-scope associative :class:`RelationEdge` links.
@@ -404,7 +409,10 @@ def infer_associative_edges(
     Emits:
     - ``co_entity`` edges weighted by per-scope entity IDF overlap (skipping
       high-frequency hub entities above
-      ``min(500, max(max_entity_df, int(n_docs * max_entity_df_ratio)))``).
+      ``max(max_entity_df, ceil(n_docs * max_entity_df_ratio))``; the df cap
+      scales with the corpus instead of freezing, and total pair generation
+      is bounded by a corpus-scaled budget processed rarest-entity-first so
+      edges survive corpora of thousands of records).
     - ``follows`` edges linking chronological records within the same
       ``session_id`` (from ``record.metadata["session_id"]`` or
       ``record.scope.session_id``).
@@ -476,15 +484,30 @@ def infer_associative_edges(
             rid: sum(idf[e] for e in ents) for rid, ents in rec_entities.items()
         }
 
-        effective_max_df = min(
-            _MAX_EFFECTIVE_ENTITY_DF,
-            max(max_entity_df, int(n_docs * max_entity_df_ratio)),
+        # Scale the hub-entity df cap with the corpus size (no fixed ceiling):
+        # an entity shared by more than ``max_entity_df_ratio`` of the scope
+        # (default: half) is a hub and skipped.
+        effective_max_df = max(
+            max_entity_df,
+            math.ceil(n_docs * max_entity_df_ratio),
         )
+        # Bound O(df^2) pair generation: walk entities rarest-first and stop
+        # once the corpus-scaled budget is exhausted; later entities are the
+        # costliest hubs, so edges from rare/medium entities always survive.
+        pair_budget = _PAIR_BUDGET_BASE + _PAIR_BUDGET_PER_DOC * n_docs
+        pair_cost = 0
 
         pair_shared: dict[tuple[str, str], set[str]] = defaultdict(set)
-        for ent, doc_ids in entity_to_ids.items():
-            if len(doc_ids) < 2 or len(doc_ids) > effective_max_df:
+        for ent, doc_ids in sorted(
+            entity_to_ids.items(), key=lambda item: (len(item[1]), item[0])
+        ):
+            df = len(doc_ids)
+            if df < 2 or df > effective_max_df:
                 continue
+            cost = df * (df - 1) // 2
+            if pair_cost + cost > pair_budget:
+                break
+            pair_cost += cost
             for idx_i in range(len(doc_ids)):
                 left_id = doc_ids[idx_i]
                 for idx_j in range(idx_i + 1, len(doc_ids)):
@@ -589,8 +612,10 @@ def infer_associative_edges(
                     _evaluate_hdv_pair(idx_i, idx_j)
         else:
             # Prefilter candidate pairs by shared 4-char token prefixes (skipping
-            # hub prefixes with df > max_entity_df) and cap comparisons per node
-            # so large scopes avoid O(n^2) BinaryHDV blowups.
+            # hub prefixes; a prefix shared by more than max_hdv_candidates docs
+            # cannot help pick <= max_hdv_candidates candidates per node) and
+            # cap comparisons per node so large scopes avoid O(n^2) BinaryHDV
+            # blowups.
             prefix_postings: dict[str, list[int]] = defaultdict(list)
             doc_prefixes: list[tuple[str, ...]] = []
             for idx, rec in enumerate(scope_records):
@@ -602,11 +627,12 @@ def infer_associative_edges(
                 for pref in prefixes:
                     prefix_postings[pref].append(idx)
 
+            prefix_df_cap = min(effective_max_df, max_hdv_candidates)
             for idx_i in range(n_docs):
                 peer_overlap: dict[int, int] = defaultdict(int)
                 for pref in doc_prefixes[idx_i]:
                     posting = prefix_postings[pref]
-                    if len(posting) < 2 or len(posting) > effective_max_df:
+                    if len(posting) < 2 or len(posting) > prefix_df_cap:
                         continue
                     for idx_j in posting:
                         if idx_j > idx_i:

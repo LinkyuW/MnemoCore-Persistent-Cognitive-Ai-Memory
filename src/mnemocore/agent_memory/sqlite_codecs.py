@@ -7,10 +7,11 @@ import sqlite3
 from collections.abc import Mapping
 from dataclasses import replace
 from datetime import datetime, timezone
+from enum import Enum
 from pathlib import Path
-from typing import Optional
+from typing import Any, Optional, TypeVar
 
-from .errors import StorageError, ValidationError
+from .errors import AgentMemoryError, StorageError, ValidationError
 from .models import (
     MemoryEvent,
     MemoryEventType,
@@ -21,6 +22,8 @@ from .models import (
     MemoryScope,
     MemoryStatus,
 )
+
+_EnumT = TypeVar("_EnumT", bound=Enum)
 
 
 def _timestamp_to_storage(value: datetime) -> str:
@@ -33,11 +36,31 @@ def _timestamp_to_storage(value: datetime) -> str:
 
 def _timestamp_from_storage(value: str, name: str) -> datetime:
     if not isinstance(value, str):
-        raise TypeError(f"stored {name} must be a string")
-    parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        raise ValidationError(f"stored {name} must be a string")
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except (ValueError, OverflowError) as error:
+        raise ValidationError(
+            f"stored {name} must be a valid ISO-8601 string"
+        ) from error
     if parsed.tzinfo is None or parsed.utcoffset() is None:
-        raise ValueError(f"stored {name} is not timezone-aware")
-    return parsed.astimezone(timezone.utc)
+        raise ValidationError(f"stored {name} is not timezone-aware")
+    try:
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError) as error:
+        raise ValidationError(
+            f"stored {name} must be a valid timezone-aware datetime"
+        ) from error
+
+
+def _enum_from_storage(value: Any, enum_cls: type[_EnumT], name: str) -> _EnumT:
+    try:
+        return enum_cls(value)
+    except ValueError as error:
+        allowed = ", ".join(repr(item.value) for item in enum_cls)
+        raise ValidationError(
+            f"stored {name} must be one of {allowed}, got {value!r}"
+        ) from error
 
 
 def _timestamp_from_input(value: Optional[str], name: str) -> Optional[datetime]:
@@ -74,10 +97,10 @@ def _row_to_record(path: Path, row: sqlite3.Row) -> MemoryRecord:
         return MemoryRecord(
             id=row["id"],
             scope=_scope_from_row(row),
-            kind=MemoryKind(row["kind"]),
+            kind=_enum_from_storage(row["kind"], MemoryKind, "kind"),
             content=row["content"],
             metadata=dict(metadata),
-            status=MemoryStatus(row["status"]),
+            status=_enum_from_storage(row["status"], MemoryStatus, "status"),
             confidence=row["confidence"],
             observed_at=_timestamp_from_storage(row["observed_at"], "observed_at"),
             valid_from=(
@@ -104,6 +127,10 @@ def _row_to_record(path: Path, row: sqlite3.Row) -> MemoryRecord:
                 else None
             ),
         )
+    except AgentMemoryError:
+        # Domain errors (e.g. ValidationError) keep their type so callers can
+        # map them to the right status code instead of a storage failure.
+        raise
     except Exception as error:
         raise StorageError(
             f"Failed to hydrate memory row from {path}: {error}"
@@ -116,13 +143,17 @@ def _row_to_event(path: Path, row: sqlite3.Row) -> MemoryEvent:
         return MemoryEvent(
             id=row["id"],
             scope=_scope_from_row(row),
-            event_type=MemoryEventType(row["event_type"]),
+            event_type=_enum_from_storage(
+                row["event_type"], MemoryEventType, "event_type"
+            ),
             payload=payload,
             occurred_at=_timestamp_from_storage(row["occurred_at"], "occurred_at"),
             created_at=_timestamp_from_storage(row["created_at"], "created_at"),
             memory_id=row["memory_id"],
             idempotency_key=row["idempotency_key"],
         )
+    except AgentMemoryError:
+        raise
     except Exception as error:
         raise StorageError(
             f"Failed to hydrate memory event from {path}: {error}"
@@ -138,11 +169,13 @@ def _row_to_history(path: Path, row: sqlite3.Row) -> MemoryHistoryEntry:
             id=row["id"],
             memory_id=row["memory_id"],
             event_id=row["event_id"],
-            action=MemoryEventType(row["action"]),
-            status=MemoryStatus(row["status"]),
+            action=_enum_from_storage(row["action"], MemoryEventType, "action"),
+            status=_enum_from_storage(row["status"], MemoryStatus, "status"),
             details=dict(details),
             created_at=_timestamp_from_storage(row["created_at"], "created_at"),
         )
+    except AgentMemoryError:
+        raise
     except Exception as error:
         raise StorageError(
             f"Failed to hydrate memory history from {path}: {error}"
@@ -171,6 +204,8 @@ def _row_to_relation(
             event_id=row["event_id"],
             created_at=_timestamp_from_storage(row["created_at"], "created_at"),
         )
+    except AgentMemoryError:
+        raise
     except Exception as error:
         raise StorageError(
             f"Failed to hydrate memory relation from {path}: {error}"
@@ -181,7 +216,9 @@ def _row_to_lifecycle_record(path: Path, row: sqlite3.Row) -> MemoryRecord:
     try:
         return replace(
             _row_to_record(path, row),
-            status=MemoryStatus(row["lifecycle_status"]),
+            status=_enum_from_storage(
+                row["lifecycle_status"], MemoryStatus, "lifecycle_status"
+            ),
             valid_from=(
                 _timestamp_from_storage(row["lifecycle_valid_from"], "valid_from")
                 if row["lifecycle_valid_from"] is not None
@@ -193,9 +230,10 @@ def _row_to_lifecycle_record(path: Path, row: sqlite3.Row) -> MemoryRecord:
                 else None
             ),
         )
+    except AgentMemoryError:
+        # StorageError and ValidationError both keep their original type.
+        raise
     except Exception as error:
-        if isinstance(error, StorageError):
-            raise
         raise StorageError(
             f"Failed to hydrate memory lifecycle from {path}: {error}"
         ) from error

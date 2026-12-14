@@ -121,7 +121,23 @@ def normalize_timeline_query(
     known_at: Optional[str],
     now: datetime,
 ) -> tuple[str, str]:
-    """Return canonical UTC valid-time and knowledge-time query boundaries."""
+    """Return canonical UTC valid-time and knowledge-time query boundaries.
+
+    Semantics (both returned values are canonical UTC microsecond strings):
+
+    - ``as_of`` is an alias for ``valid_at``; supplying both raises
+      ``ValidationError``.
+    - ``valid_at``/``as_of`` defaults to ``now``; ``known_at`` defaults to
+      ``now``.
+    - ``known_at``-only (no ``as_of``/``valid_at``): the valid-time boundary
+      still defaults to ``now``, i.e. the query means "records known by
+      ``known_at`` AND valid at ``now``" — it is NOT a full time-travel query.
+    - When both are supplied, a record must satisfy BOTH half-open memberships
+      (knowledge time ``known_at`` and valid time ``as_of``/``valid_at``).
+      ``known_at < as_of`` is allowed and simply intersects the two axes;
+      if no record was both known by ``known_at`` and valid at ``as_of`` the
+      result is legitimately empty (documented, not an error).
+    """
     if as_of is not None and valid_at is not None:
         raise ValidationError("as_of and valid_at cannot both be supplied")
     normalized_now = _normalize_now(now)
@@ -141,15 +157,6 @@ def normalize_timeline_query(
     return _canonical_timestamp(normalized_valid), _canonical_timestamp(
         normalized_known
     )
-
-
-def _contains_half_open(
-    instant: datetime,
-    start: Optional[datetime],
-    end: Optional[datetime],
-) -> bool:
-    """Return whether an instant lies in the half-open interval [start, end)."""
-    return (start is None or start <= instant) and (end is None or instant < end)
 
 
 def _normalize_reason(reason: Any) -> Optional[str]:

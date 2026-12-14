@@ -1,4 +1,8 @@
-# MnemoCore platform status — updated 2026-07-13
+# MnemoCore platform status — updated 2026-07-13 (superseded)
+
+> **Superseded:** this entry describes the pre-v5 single-node prototype
+> baseline. The current status entry is
+> [2026-12-14-v6.1.0-status.md](2026-12-14-v6.1.0-status.md).
 
 This is the public status source for the PR #35 production-readiness work. The
 repository now provides a functioning single-node prototype. It does not yet

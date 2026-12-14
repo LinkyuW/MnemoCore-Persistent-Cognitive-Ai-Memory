@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import hashlib
 import os
+import random
 import sqlite3
 import time
 from contextlib import closing, contextmanager
@@ -62,32 +63,46 @@ def _sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
-_LOCK_MAX_RETRIES = 6
-_LOCK_BASE_BACKOFF_SECONDS = 0.02
-_LOCK_MAX_BACKOFF_SECONDS = 0.5
+_LOCK_MAX_RETRIES = 10
+_LOCK_BASE_BACKOFF_SECONDS = 0.05
+_LOCK_MAX_BACKOFF_SECONDS = 2.0
+_LOCK_JITTER_FRACTION = 0.5
+
+
+def _msvcrt_lock_byte(file_descriptor: int) -> None:
+    """Perform one Windows byte-range lock attempt (msvcrt imported lazily)."""
+    import msvcrt
+
+    msvcrt.locking(  # type: ignore[attr-defined]
+        file_descriptor,
+        msvcrt.LK_LOCK,  # type: ignore[attr-defined]
+        1,
+    )
 
 
 def _acquire_windows_lock(handle: BinaryIO) -> None:
-    """Acquire an exclusive Windows byte-range lock with bounded EDEADLK retry."""
-    import msvcrt
+    """Acquire an exclusive Windows byte-range lock with bounded EDEADLK retry.
 
+    Windows can surface EDEADLK ("Resource deadlock avoided") on rapid
+    sequential lock acquisitions (observed roughly once per ~1500 ops). The
+    acquisition is therefore retried with exponential backoff starting at
+    50 ms, capped at 2 s, plus uniform jitter of up to 50% of the backoff,
+    for a bounded number of attempts before the error is re-raised. The
+    POSIX path (fcntl.flock) is unaffected.
+    """
     for attempt in range(_LOCK_MAX_RETRIES):
         handle.seek(0)
         try:
-            msvcrt.locking(  # type: ignore[attr-defined]
-                handle.fileno(),
-                msvcrt.LK_LOCK,  # type: ignore[attr-defined]
-                1,
-            )
+            _msvcrt_lock_byte(handle.fileno())
             return
         except OSError as error:
             if error.errno != errno.EDEADLK or attempt + 1 >= _LOCK_MAX_RETRIES:
                 raise
-            delay = min(
+            backoff = min(
                 _LOCK_MAX_BACKOFF_SECONDS,
                 _LOCK_BASE_BACKOFF_SECONDS * (2**attempt),
             )
-            time.sleep(delay)
+            time.sleep(backoff * (1.0 + random.uniform(0.0, _LOCK_JITTER_FRACTION)))
 
 
 def _table_exists(connection: sqlite3.Connection, table_name: str) -> bool:
@@ -201,7 +216,15 @@ def physically_erase(
     Pinned core memory blocks (``memory_blocks``) and block ownership entries
     (``memory_block_owners``) are scope-wide directives rather than per-memory
     records and are NOT deleted unless ``erase_blocks=True`` is passed (or
-    blocks are removed explicitly via ``delete_block()``).
+    blocks are removed explicitly via ``delete_block()``). Per-memory
+    ``erase()`` therefore never redacts block content; blocks are shared
+    scope-level prompt blocks outside the per-memory erasure contract.
+
+    The replacement database is rebuilt (FTS5 index rebuilt + optimized),
+    VACUUMed, integrity/foreign-key checked, fsynced, and atomically moved
+    over the original with stale ``-wal``/``-shm`` sidecars removed, so
+    erased content is absent from the raw bytes of the resulting file
+    (pinned by regression tests that scan the file bytes before/after).
     """
 
     requested = tuple(dict.fromkeys(memory_ids))

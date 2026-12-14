@@ -165,7 +165,7 @@ class ReviewBudget:
             "max_output_tokens": self.max_output_tokens,
             "max_reviews_per_session": self.max_reviews_per_session,
             "batch_ttl_seconds": self.batch_ttl_seconds,
-            "token_estimation": "conservative_char_div_4",
+            "token_estimation": "conservative_ascii_div4_plus_non_ascii_surcharge",
         }
 
 
@@ -366,7 +366,7 @@ class ReviewBatch:
             "estimated_input_tokens": self.estimated_input_tokens,
             "output_token_budget": self.output_token_budget,
             "truncated": self.truncated,
-            "token_estimation": "conservative_char_div_4",
+            "token_estimation": "conservative_ascii_div4_plus_non_ascii_surcharge",
         }
 
 

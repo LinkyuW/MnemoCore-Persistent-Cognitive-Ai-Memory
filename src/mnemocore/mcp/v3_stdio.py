@@ -923,7 +923,11 @@ class V3StdioMCPServer:
             raise ValueError(
                 "--memory-review assisted requires an explicit non-empty --workspace"
             )
-        if str(db_path) != ":memory:" and Path(db_path).is_dir():
+        if str(db_path) == ":memory:":
+            raise ValueError(
+                "--db ':memory:' is not supported; provide a persistent SQLite file path"
+            )
+        if Path(db_path).is_dir():
             raise ValueError(
                 f"--db path points to a directory, expected a SQLite database file: {db_path}"
             )

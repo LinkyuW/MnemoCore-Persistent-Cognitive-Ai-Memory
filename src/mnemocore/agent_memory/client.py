@@ -38,7 +38,6 @@ from .provenance import (
     DownstreamBlastRadius,
     SourceTrust,
     compute_blast_radius,
-    derive_provenance,
 )
 from .sqlite_store import SQLiteMemoryStore, _with_conn
 from .store import MemoryStore, MemoryWrite
@@ -49,6 +48,22 @@ if TYPE_CHECKING:
     from .portable import ImportReport
 
 _T = TypeVar("_T")
+
+
+def _reject_caller_supplied_provenance(
+    metadata: Optional[Mapping[str, Any]], *, operation: str
+) -> None:
+    """Fail closed on caller-asserted provenance (OWASP ASI06, backlog P1-1).
+
+    ``metadata['provenance']`` may only be minted server-side by
+    ``remember_derived()`` or by a signing-key-verified bundle import.
+    """
+    if metadata is not None and "provenance" in metadata:
+        raise ValidationError(
+            f"{operation}: caller-supplied metadata['provenance'] is not allowed; "
+            "provenance is minted only via remember_derived() or a "
+            "signing-key-verified bundle import"
+        )
 
 
 async def _compile_context(
@@ -113,6 +128,7 @@ class AgentMemory:
         valid_to: Optional[str] = None,
     ) -> MemoryRecord:
         self._ensure_open()
+        _reject_caller_supplied_provenance(metadata, operation="remember")
         return await self._store.remember(
             self._scope,
             content,
@@ -130,6 +146,10 @@ class AgentMemory:
     ) -> builtins.list[MemoryRecord]:
         """Atomically persist a non-empty sequence of remember-only writes."""
         self._ensure_open()
+        for write in writes:
+            _reject_caller_supplied_provenance(
+                write.metadata, operation="remember_many"
+            )
         return await self._store.remember_many(self._scope, writes)
 
     async def remember_many_with_active_sources(
@@ -144,6 +164,10 @@ class AgentMemory:
         a check-then-write fallback that could violate cognitive provenance.
         """
         self._ensure_open()
+        for write in writes:
+            _reject_caller_supplied_provenance(
+                write.metadata, operation="remember_many_with_active_sources"
+            )
         operation = getattr(self._store, "remember_many_with_active_sources", None)
         if not callable(operation):
             raise StorageError(
@@ -193,6 +217,7 @@ class AgentMemory:
         idempotency_key: Optional[str] = None,
     ) -> MemoryRecord:
         self._ensure_open()
+        _reject_caller_supplied_provenance(metadata, operation="supersede")
         return await self._store.supersede(
             self._scope,
             memory_id,
@@ -337,6 +362,7 @@ class AgentMemory:
     ) -> MemoryRecord:
         """Persist a derived memory with monotonic provenance and source caveats."""
         self._ensure_open()
+        _reject_caller_supplied_provenance(metadata, operation="remember_derived")
         operation = getattr(self._store, "remember_derived", None)
         if callable(operation):
             result: MemoryRecord = await operation(
@@ -353,39 +379,12 @@ class AgentMemory:
             )
             return result
 
-        if isinstance(source_memory_ids, (str, bytes)) or not isinstance(
-            source_memory_ids, Sequence
-        ):
-            raise ValidationError("source_memory_ids must be a sequence of memory IDs")
-        unique_sources = tuple(dict.fromkeys(source_memory_ids))
-        if not unique_sources or any(
-            not isinstance(sid, str) or not sid.strip() for sid in unique_sources
-        ):
-            raise ValidationError(
-                "source_memory_ids must be a non-empty sequence of non-blank strings"
-            )
-        sources: builtins.list[MemoryRecord] = []
-        for source_id in unique_sources:
-            src = await self.get(source_id)
-            if src.status is not MemoryStatus.ACTIVE:
-                raise ValidationError(
-                    f"Derived source {source_id!r} must be active, found {src.status.value!r}"
-                )
-            sources.append(src)
-        prov = derive_provenance(
-            sources,
-            requested_trust=requested_trust,
-            origin=origin,
-            extra_caveats=caveats,
-        )
-        merged_meta: dict[str, Any] = dict(metadata) if metadata is not None else {}
-        merged_meta["provenance"] = prov.to_dict()
-        return await self.remember(
-            content,
-            kind=kind,
-            metadata=merged_meta,
-            confidence=confidence,
-            idempotency_key=idempotency_key,
+        # Fail closed: remember() rejects caller-supplied provenance, so a
+        # check-then-write fallback here could not mint derived provenance and
+        # is rejected instead of silently weakening trust.
+        raise StorageError(
+            "memory store does not support remember_derived; derived provenance "
+            "cannot be minted through remember()"
         )
 
     async def trace_downstream(self, memory_id: str) -> DownstreamBlastRadius:
@@ -405,6 +404,10 @@ class AgentMemory:
                 if len(batch) < 1000:
                     break
                 offset += len(batch)
+        if not any(rec.id == memory_id for rec in all_records):
+            raise MemoryNotFoundError(
+                f"Memory {memory_id!r} was not found in this scope"
+            )
         return compute_blast_radius(memory_id, all_records)
 
     async def rebuild(self) -> int:

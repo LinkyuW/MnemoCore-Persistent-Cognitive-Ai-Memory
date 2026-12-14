@@ -70,7 +70,7 @@ def _normalize_label(label: str) -> str:
 
 def _validate_scope(scope: MemoryScope) -> MemoryScope:
     if not isinstance(scope, MemoryScope):
-        raise TypeError("scope must be a MemoryScope")
+        raise ValidationError("scope must be a MemoryScope")
     return scope
 
 
@@ -676,7 +676,9 @@ def delete_block(
         return cur.rowcount == 1
 
 
-_CLOSING_BLOCK_TAG_RE = re.compile(r"<\s*/\s*memory_block(\s*>)", re.IGNORECASE)
+# Closing-tag escape must tolerate case, whitespace and stray "/" variants
+# (HTML5 tokenizers treat ``</memory_block />`` as an end tag too).
+_CLOSING_BLOCK_TAG_RE = re.compile(r"<\s*/\s*memory_block((?:\s|/)*>)", re.IGNORECASE)
 
 
 def _escape_block_content(text: str) -> str:
@@ -686,7 +688,9 @@ def _escape_block_content(text: str) -> str:
 
 
 def _escape_block_description(text: str) -> str:
-    return _escape_block_content(text).replace("-->", "--\\>")
+    # Neutralize both HTML comment terminators so a description cannot break
+    # out of its <!-- ... --> frame.
+    return _escape_block_content(text).replace("-->", "--\\>").replace("--!>", "--!\\>")
 
 
 def render_blocks_prompt(

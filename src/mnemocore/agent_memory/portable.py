@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import getpass
 import hashlib
 import hmac
 import json
 import math
+import os
 import sqlite3
+import subprocess
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
@@ -34,11 +38,17 @@ from .models import (
     MemoryStatus,
     utc_now,
 )
+from .provenance import Provenance, SourceTrust
 from .sqlite_codecs import _timestamp_from_storage, _timestamp_to_storage
 from .sqlite_writes import _canonical_json, _record_observation_payload
 from .utility import UtilityLedger
 
 BUNDLE_FORMAT = "mnemocore.portable/1"
+
+# Caveat appended to every provenance mapping imported from a bundle that no
+# signing key verified (P1-1): unsigned imports can never raise trust above
+# DERIVED_SUMMARY and are always marked as imported-untrusted.
+IMPORTED_UNTRUSTED_CAVEAT = "imported-untrusted"
 
 _MILLI_SENTINEL = "__mnemocore_milli__"
 _EXCLUDED_EXPORT_STATUSES = (
@@ -77,6 +87,17 @@ class ImportReport:
     blocks_imported: int
     body_sha256: str
     journal_head: str | None
+    utility_skipped_count: int = 0
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "imported": self.imported,
+            "skipped_existing": self.skipped_existing,
+            "blocks_imported": self.blocks_imported,
+            "body_sha256": self.body_sha256,
+            "journal_head": self.journal_head,
+            "utility_skipped_count": self.utility_skipped_count,
+        }
 
 
 def _float_to_milli(value: float, field_name: str) -> int:
@@ -643,13 +664,13 @@ def export_bundle(
         "utility_context": utility_context,
         "model_decisions": model_decisions,
     }
-    _assert_no_floats(body)
     try:
+        _assert_no_floats(body)
         digest = canonical_sha256(body)
         signature = (
             _compute_bundle_hmac(body, signing_key) if signing_key is not None else None
         )
-    except ValidationError as error:
+    except (ValidationError, RecursionError) as error:
         raise BundleError(f"failed to hash bundle body: {error}") from error
     envelope: dict[str, Any] = {
         "format": BUNDLE_FORMAT,
@@ -690,7 +711,10 @@ def verify_bundle(
     if not isinstance(body, Mapping):
         raise BundleError("bundle body must be a mapping")
 
-    _assert_no_floats(body)
+    try:
+        _assert_no_floats(body)
+    except RecursionError as error:
+        raise BundleError(f"bundle nesting depth exceeded: {error}") from error
     for required_list_key in ("memories", "relations", "blocks"):
         if not isinstance(body.get(required_list_key), list):
             raise BundleError(f"bundle body.{required_list_key} must be a list")
@@ -702,7 +726,7 @@ def verify_bundle(
 
     try:
         recomputed = canonical_sha256(body)
-    except ValidationError as error:
+    except (ValidationError, RecursionError) as error:
         raise BundleError(
             f"bundle body is not valid canonical JSON: {error}"
         ) from error
@@ -731,12 +755,38 @@ def verify_bundle(
     return dict(body)
 
 
+def _normalize_imported_provenance(raw: Any, *, bundle_attested: bool) -> Provenance:
+    """Canonicalize bundle-carried provenance, failing closed when unsigned.
+
+    - The mapping shape is validated with ``Provenance.from_mapping``, which
+      fails closed to ``EXTERNAL_UNTRUSTED`` on malformed input.
+    - Without a verified ``signing_key`` (``bundle_attested=False``), trust above
+      ``DERIVED_SUMMARY`` is downgraded to ``DERIVED_SUMMARY``, ``attested`` is
+      forced to ``False``, and the ``imported-untrusted`` caveat is appended.
+    - With a verified ``signing_key``, trust is kept and the record is marked
+      ``attested=True``.
+    """
+    prov = Provenance.from_mapping(raw if isinstance(raw, Mapping) else {})
+    if bundle_attested:
+        return replace(prov, attested=True)
+    if prov.source_trust.rank > SourceTrust.DERIVED_SUMMARY.rank:
+        prov = replace(prov, source_trust=SourceTrust.DERIVED_SUMMARY)
+    return Provenance(
+        source_trust=prov.source_trust,
+        derived_from=prov.derived_from,
+        origin=prov.origin,
+        caveats=(*prov.caveats, IMPORTED_UNTRUSTED_CAVEAT),
+        attested=False,
+    )
+
+
 def _validate_and_prepare_memories(
     raw_memories: Sequence[Any],
     scope: MemoryScope,
     admission_filter: AdmissionFilter | None,
     *,
     allow_secrets: bool = False,
+    bundle_attested: bool = False,
 ) -> list[
     tuple[MemoryRecord, dict[str, Any], str, str, str | None, str | None, str, str]
 ]:
@@ -800,6 +850,15 @@ def _validate_and_prepare_memories(
             raise BundleError(f"{loc}.metadata must decode to a dict")
         if not allow_secrets:
             _scan_secrets_recursive(decoded_metadata, f"{loc}.metadata")
+
+        # Bundle-carried provenance is never trusted verbatim: it is parsed
+        # fail-closed and, for unsigned bundles, capped at DERIVED_SUMMARY with an
+        # "imported-untrusted" caveat (P1-1). Signed bundles keep trust and are
+        # marked attested.
+        if "provenance" in decoded_metadata:
+            decoded_metadata["provenance"] = _normalize_imported_provenance(
+                decoded_metadata["provenance"], bundle_attested=bundle_attested
+            ).to_dict()
 
         confidence = _milli_to_float(
             entry.get("confidence_milli"), f"{loc}.confidence_milli"
@@ -1162,6 +1221,12 @@ def import_bundle(
     only). Validation and secret scanning run across every memory, metadata
     entry, relation, and block before any database write occurs.
 
+    Provenance mappings inside the bundle are never trusted verbatim: without a
+    verified ``signing_key`` their trust is capped at ``DERIVED_SUMMARY`` and
+    marked with the ``imported-untrusted`` caveat; with a verified
+    ``signing_key`` trust is kept and the imported records are marked
+    ``attested``.
+
     Utility aggregates, context rows, and content-free per-model decisions are
     ignored unless ``trust_ledger=True``. For legacy bundles that include
     ``utility_context`` without ``model_decisions``, ``UtilityLedger.hidden_for``
@@ -1172,6 +1237,10 @@ def import_bundle(
 
     verified_body = verify_bundle(bundle, signing_key=signing_key)
     verified_sha256 = str(bundle["body_sha256"])
+
+    # verify_bundle() already raised if the HMAC was required and invalid, so a
+    # supplied signing_key means the bundle is authentic and attested.
+    bundle_attested = signing_key is not None
 
     expected_scope = _scope_payload(scope)
     bundle_scope = dict(verified_body["scope"])
@@ -1186,6 +1255,7 @@ def import_bundle(
         scope,
         admission_filter,
         allow_secrets=allow_secrets,
+        bundle_attested=bundle_attested,
     )
     prepared_relations = _validate_and_prepare_relations(
         verified_body["relations"],
@@ -1206,8 +1276,14 @@ def import_bundle(
             verified_body.get("model_decisions", []),
             allow_secrets=allow_secrets,
         )
+        utility_skipped_count = 0
     else:
         prepared_utility, prepared_context, prepared_decisions = [], [], []
+        utility_skipped_count = (
+            len(verified_body.get("utility", []))
+            + len(verified_body.get("utility_context", []))
+            + len(verified_body.get("model_decisions", []))
+        )
 
     # Pre-check cross-scope ID conflicts and target references before mutating DB.
     bundle_memory_ids = {rec.id for rec, *_ in prepared_memories}
@@ -1647,7 +1723,49 @@ def import_bundle(
         blocks_imported=blocks_imported,
         body_sha256=verified_sha256,
         journal_head=journal_head_hash,
+        utility_skipped_count=utility_skipped_count,
     )
+
+
+def restrict_bundle_file_permissions(path: Path) -> None:
+    """Restrict an exported bundle file to the current user only.
+
+    On POSIX this applies owner-only ``0o600`` (best-effort, matching
+    ``erasure._restrict_file_permissions``). On Windows (``os.name == "nt"``),
+    where ``chmod`` is a no-op and a freshly written bundle would otherwise keep
+    inherited, potentially world-readable ACLs (0o666-equivalent), this uses
+    ``icacls`` to remove inherited permissions and grant only the current user
+    full control::
+
+        icacls <path> /inheritance:r /grant:r <current-user>:F
+
+    On Windows the call fails closed with :class:`BundleError` if the ACL cannot
+    be applied, so an unrestricted export never passes silently. POSIX keeps the
+    historical best-effort behavior (``OSError`` from ``chmod`` is swallowed on
+    exotic mounts).
+    """
+    if os.name == "nt":
+        user = getpass.getuser()
+        result = subprocess.run(
+            ["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:F"],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=False,
+        )
+        if result.returncode != 0:
+            detail = (result.stderr or result.stdout or "").strip()
+            raise BundleError(
+                f"failed to restrict bundle file ACLs on Windows for {path}: "
+                f"{detail or 'icacls exited with code ' + str(result.returncode)}"
+            )
+        return
+    try:
+        if path.exists():
+            os.chmod(path, 0o600)
+    except OSError:
+        # Best-effort on filesystems or mounts that reject chmod.
+        pass
 
 
 __all__ = [
@@ -1656,5 +1774,6 @@ __all__ = [
     "ImportReport",
     "export_bundle",
     "import_bundle",
+    "restrict_bundle_file_permissions",
     "verify_bundle",
 ]

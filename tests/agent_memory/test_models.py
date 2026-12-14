@@ -614,3 +614,222 @@ def test_context_item_preserves_a_valid_receipt():
 
     assert item.receipt.memory_id == "memory-1"
     assert item.receipt.scope == scope
+
+
+# ---------------------------------------------------------------------------
+# P2-1: kind/status coercion, id validation, and hashability of MemoryRecord
+# ---------------------------------------------------------------------------
+
+
+def test_memory_record_coerces_raw_string_kind_and_status():
+    record = make_record(kind="fact", status="superseded")
+
+    assert record.kind is MemoryKind.FACT
+    assert record.kind.value == "fact"
+    assert record.status is MemoryStatus.SUPERSEDED
+    assert record.status.value == "superseded"
+    # str-enum equality with raw strings keeps working after coercion
+    assert record.kind == "fact"
+    assert record.status == "superseded"
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("kind", "not-a-kind"),
+        ("kind", 7),
+        ("kind", None),
+        ("status", "not-a-status"),
+        ("status", 3.5),
+        ("status", None),
+    ],
+    ids=[
+        "kind-unknown",
+        "kind-int",
+        "kind-none",
+        "status-unknown",
+        "status-float",
+        "status-none",
+    ],
+)
+def test_memory_record_rejects_invalid_kind_and_status(field, value):
+    with pytest.raises(ValidationError):
+        make_record(**{field: value})
+    # a single except AgentMemoryError catches the domain error
+    with pytest.raises(AgentMemoryError):
+        make_record(**{field: value})
+
+
+def test_memory_record_rejects_blank_id():
+    with pytest.raises(ValidationError, match="id must match"):
+        make_record(id="")
+
+
+def test_memory_record_is_hashable_and_equal_records_hash_equal():
+    first = make_record(metadata={"nested": {"items": [1, 2, {"x": "y"}]}})
+    second = make_record(metadata={"nested": {"items": [1, 2, {"x": "y"}]}})
+    different_metadata = make_record(metadata={"nested": {"items": [1, 2, {"x": "z"}]}})
+
+    assert hash(first) == hash(second)
+    assert first == second
+    assert first != different_metadata
+
+    # usable as dict keys / set members despite the mapping metadata
+    assert len({first, second, different_metadata}) == 2
+    assert {first: "ok"}[second] == "ok"
+
+
+# ---------------------------------------------------------------------------
+# P2-2: supersession invariants enforced in __post_init__
+# ---------------------------------------------------------------------------
+
+_NOW = datetime(2026, 7, 10, tzinfo=timezone.utc)
+
+
+def test_supersession_rule_superseded_at_requires_non_active_status():
+    with pytest.raises(ValidationError, match="status is active"):
+        make_record(status=MemoryStatus.ACTIVE, superseded_at=_NOW)
+    with pytest.raises(AgentMemoryError):
+        make_record(status="active", superseded_at=_NOW)
+
+
+def test_supersession_rule_previous_valid_to_requires_superseded_at():
+    with pytest.raises(
+        ValidationError, match="previous_valid_to requires superseded_at"
+    ):
+        make_record(previous_valid_to=_NOW)
+
+
+def test_supersession_rule_previous_valid_to_must_not_exceed_superseded_at():
+    with pytest.raises(
+        ValidationError, match="previous_valid_to must not be after superseded_at"
+    ):
+        make_record(
+            status=MemoryStatus.SUPERSEDED,
+            superseded_at=_NOW,
+            previous_valid_to=_NOW + timedelta(days=1),
+            valid_from=_NOW - timedelta(days=10),
+            valid_to=_NOW - timedelta(days=1),
+            created_at=_NOW - timedelta(days=10),
+        )
+
+
+def test_supersession_rule_superseded_at_must_not_precede_created_at():
+    with pytest.raises(
+        ValidationError, match="superseded_at must not be before created_at"
+    ):
+        make_record(
+            status=MemoryStatus.SUPERSEDED,
+            superseded_at=_NOW - timedelta(days=5),
+            valid_from=_NOW - timedelta(days=10),
+            valid_to=_NOW - timedelta(days=1),
+            created_at=_NOW,
+        )
+
+
+def test_supersession_rule_previous_valid_to_must_after_valid_from():
+    with pytest.raises(
+        ValidationError, match="previous_valid_to must be after valid_from"
+    ):
+        make_record(
+            status=MemoryStatus.SUPERSEDED,
+            superseded_at=_NOW + timedelta(days=2),
+            previous_valid_to=_NOW,
+            valid_from=_NOW,
+            valid_to=_NOW + timedelta(days=1),
+            created_at=_NOW - timedelta(days=10),
+        )
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        pytest.param({}, id="plain-active"),
+        pytest.param(
+            {"status": MemoryStatus.SUPERSEDED}, id="superseded-no-timestamps"
+        ),
+        pytest.param(
+            {
+                "status": MemoryStatus.SUPERSEDED,
+                "superseded_at": _NOW,
+                "previous_valid_to": _NOW,
+                "valid_from": _NOW - timedelta(days=10),
+                "valid_to": _NOW - timedelta(days=1),
+                "created_at": _NOW - timedelta(days=10),
+            },
+            id="superseded-closed-prior-interval",
+        ),
+        pytest.param(
+            {
+                "status": MemoryStatus.SUPERSEDED,
+                "superseded_at": _NOW,
+                "previous_valid_to": None,
+                "valid_from": _NOW - timedelta(days=10),
+                "valid_to": _NOW - timedelta(days=1),
+                "created_at": _NOW - timedelta(days=10),
+            },
+            id="superseded-open-ended-prior-interval",
+        ),
+    ],
+)
+def test_supersession_valid_combinations_still_accepted(overrides):
+    record = make_record(**overrides)
+    assert (
+        record.status is MemoryStatus.SUPERSEDED or record.status is MemoryStatus.ACTIVE
+    )
+
+
+# ---------------------------------------------------------------------------
+# P2-3: cyclic or pathologically nested metadata raises ValidationError
+# ---------------------------------------------------------------------------
+
+
+def test_cyclic_dict_metadata_raises_validation_error_not_recursion_error():
+    cyclic: dict = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(ValidationError, match="cyclic reference"):
+        make_record(metadata=cyclic)
+
+
+def test_cyclic_list_metadata_raises_validation_error_not_recursion_error():
+    cyclic_list: list = []
+    cyclic_list.append(cyclic_list)
+
+    with pytest.raises(ValidationError, match="cyclic reference"):
+        make_record(metadata={"items": cyclic_list})
+
+
+def test_mutually_cyclic_metadata_raises_validation_error():
+    a: dict = {}
+    b: dict = {"a": a}
+    a["b"] = b
+
+    with pytest.raises(ValidationError, match="cyclic reference"):
+        make_record(metadata={"root": a})
+
+
+def test_excessively_nested_metadata_raises_validation_error_not_recursion_error():
+    deep: dict = {}
+    cursor = deep
+    for _ in range(200):
+        cursor["next"] = {}
+        cursor = cursor["next"]
+
+    with pytest.raises(ValidationError, match="maximum nesting depth"):
+        make_record(metadata=deep)
+
+
+def test_shared_but_acyclic_metadata_is_accepted():
+    shared = {"x": 1}
+    record = make_record(metadata={"a": shared, "b": shared})
+
+    assert record.metadata["a"] == record.metadata["b"] == {"x": 1}
+
+
+def test_cyclic_event_payload_raises_validation_error():
+    cyclic: dict = {}
+    cyclic["self"] = cyclic
+
+    with pytest.raises(ValidationError, match="cyclic reference"):
+        make_event(payload=cyclic)

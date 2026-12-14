@@ -927,3 +927,34 @@ async def test_scope_guards_reject_cross_scope_updates(tmp_path, guarded_table):
                     f"UPDATE {guarded_table} SET {column} = ? WHERE {where}",
                     (value, *where_values),
                 )
+
+
+def test_v3_audit_immutability_triggers_match_hashchain_contract():
+    """P1-7: the audit_journal immutability triggers required by verify_chain()
+    must be exactly the ones schema v3 creates — one source of truth."""
+    from pathlib import Path
+
+    from mnemocore.agent_memory.hashchain import REQUIRED_AUDIT_TRIGGERS, verify_chain
+    from mnemocore.agent_memory.schema import (
+        _IMMUTABLE_TRIGGER_SQL_V3,
+        initialize_or_migrate,
+    )
+
+    assert set(REQUIRED_AUDIT_TRIGGERS) <= set(_IMMUTABLE_TRIGGER_SQL_V3)
+    assert len(REQUIRED_AUDIT_TRIGGERS) == 2
+
+    with closing(sqlite3.connect(":memory:")) as connection:
+        initialize_or_migrate(connection, Path(":memory:"))
+        present = {
+            str(row[0])
+            for row in connection.execute(
+                "SELECT name FROM sqlite_master "
+                "WHERE type = 'trigger' AND tbl_name = 'audit_journal'"
+            )
+        }
+        assert set(REQUIRED_AUDIT_TRIGGERS) <= present
+        # An empty chain with all triggers present verifies (unkeyed, not truncated).
+        result = verify_chain(connection, "any-scope")
+        assert result.valid is True
+        assert result.keyed is False
+        assert result.truncated is False

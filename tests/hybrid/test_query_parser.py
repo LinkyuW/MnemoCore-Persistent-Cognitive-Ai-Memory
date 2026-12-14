@@ -183,6 +183,62 @@ class TestParseTemporalQuery:
         assert q_multi.cleaned_query == "Outages"
         assert len(q_multi.matched_phrases) == 2
 
+    def test_since_before_same_date_keeps_clamped_non_empty_window(self) -> None:
+        # "since X before X" intersects to the degenerate point X: the upper
+        # bound is explicitly clamped to X + 1us so window_start < window_end
+        # and valid_at stays inside the half-open [start, end) window.
+        q = parse_temporal_query(
+            "Outages since 2026-06-01 before 2026-06-01", reference_time=_REF
+        )
+        assert q.window_start == datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+        assert q.window_end == datetime(2026, 6, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
+        assert q.window_start < q.window_end
+        assert q.valid_at == q.window_start
+        assert q.window_start <= q.valid_at < q.window_end
+        assert q.cleaned_query == "Outages"
+        assert q.matched_phrases == (
+            "since 2026-06-01",
+            "before 2026-06-01",
+        )
+
+        # Order does not matter: the before-phrase first yields the same clamp.
+        q_rev = parse_temporal_query(
+            "Outages before 2026-06-01 since 2026-06-01", reference_time=_REF
+        )
+        assert q_rev.window_start == datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+        assert q_rev.window_end == datetime(2026, 6, 1, 0, 0, 0, 1, tzinfo=timezone.utc)
+        assert q_rev.window_start < q_rev.window_end
+
+    def test_all_relative_phrases_intersect_and_valid_at_stays_in_window(
+        self,
+    ) -> None:
+        # Three bounded phrases: all are applied (intersection), not just one.
+        q_three = parse_temporal_query(
+            "Alerts since 2026-01-01 before 2026-06-01 and after 2026-02-01",
+            reference_time=_REF,
+        )
+        assert q_three.window_start == datetime(2026, 2, 2, 0, 0, tzinfo=timezone.utc)
+        assert q_three.window_end == datetime(2026, 6, 1, 0, 0, tzinfo=timezone.utc)
+        assert q_three.window_start < q_three.window_end
+        assert len(q_three.matched_phrases) == 3
+        assert q_three.window_start <= q_three.valid_at < q_three.window_end
+
+        # Relative + bounded phrases intersect too (last 7 days within before).
+        q_rel = parse_temporal_query(
+            "Alerts last 7 days before 2026-06-10", reference_time=_REF
+        )
+        assert q_rel.window_start == datetime(2026, 6, 8, 14, 30, tzinfo=timezone.utc)
+        assert q_rel.window_end == datetime(2026, 6, 10, 0, 0, tzinfo=timezone.utc)
+        assert q_rel.window_start < q_rel.window_end
+        assert q_rel.window_start <= q_rel.valid_at < q_rel.window_end
+
+        # Boundary point from two named periods clamps to a non-empty window.
+        q_point = parse_temporal_query("Events yesterday today", reference_time=_REF)
+        assert q_point.window_start == datetime(2026, 6, 15, 0, 0, tzinfo=timezone.utc)
+        assert q_point.window_end is not None
+        assert q_point.window_start < q_point.window_end
+        assert q_point.window_start <= q_point.valid_at < q_point.window_end
+
     def test_equal_between_and_disjoint_multi_phrase_never_produce_empty_window(
         self,
     ) -> None:

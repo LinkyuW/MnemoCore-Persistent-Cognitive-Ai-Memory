@@ -255,10 +255,10 @@ Measured deterministically on Windows (Python 3.12.10) across the 66-record synt
 
 | Mode | Recall@1 | Recall@5 | MRR | Scope Isolation | Abstention Acc | Cold Build (ms) | Warm p50 (ms) | Warm p95 (ms) | Cache Hit | Peak RAM (MB) |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `lexical` | 93.8% | 100.0% | 0.969 | 100.0% | 100.0% | - | 0.68 | 0.91 | - | 0.004 |
-| `hdv` | 93.8% | 96.9% | 0.969 | 100.0% | 75.0% | 276.88 | 2.82 | 3.86 | 100.0% | 0.007 |
-| `hybrid` | 100.0% | 100.0% | 1.000 | 100.0% | 75.0% | - | 12.66 | 14.14 | - | 0.114 |
-| `hybrid_fts5` | 100.0% | 100.0% | 1.000 | 100.0% | 100.0% | 233.20 | 3.96 | 5.48 | 100.0% | 0.014 |
+| `lexical` | 93.8% | 100.0% | 0.969 | 100.0% | 100.0% | - | 0.68 | 0.85 | - | 0.004 |
+| `hdv` | 93.8% | 96.9% | 0.969 | 100.0% | 75.0% | 13.66 | 0.18 | 0.22 | 100.0% | 0.003 |
+| `hybrid` | 100.0% | 100.0% | 1.000 | 100.0% | 75.0% | - | 10.14 | 15.81 | - | 0.115 |
+| `hybrid_fts5` | 100.0% | 100.0% | 1.000 | 100.0% | 100.0% | 12.17 | 1.64 | 1.82 | 100.0% | 0.014 |
 
 Packing retention (`hybrid_fts5` + `pack_context` with IDF term weights at 256 and 512 token budgets): **100.0%** pre-pack and post-pack all-evidence recall (**100.0%** conditional retention across 16 positive queries; avg 192.9 tokens / 9.3 items at budget 256, and 210.4 tokens / 10.1 items at budget 512).
 
@@ -298,7 +298,7 @@ PYTHONPATH=src python benchmarks/consequence_eval.py
 - **Event Ledger & Audit Journal**: [docs/EVENTS.md](docs/EVENTS.md)
 - **Performance & Benchmarks**: [docs/PERFORMANCE.md](docs/PERFORMANCE.md)
 - **Deployment Guide**: [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md)
-- **Integrations (MCP, Claude Code, Codex, FastAPI)**: [docs/AGENT_MEMORY_INTEGRATIONS.md](docs/AGENT_MEMORY_INTEGRATIONS.md)
+- **Integrations (MCP, CLI, framework adapters, FastAPI)**: [integrations/README.md](integrations/README.md) and [docs/AGENT_MEMORY_INTEGRATIONS.md](docs/AGENT_MEMORY_INTEGRATIONS.md) — live adapters ship in `src/mnemocore/integrations/` (`mnemocore.integrations`) and `mnemocore.mcp`, not in the top-level `integrations/` directory, which only holds client templates
 - **Roadmap**: [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Test Lanes & CI**: [docs/TEST_LANES.md](docs/TEST_LANES.md)
 - **Glossary**: [docs/GLOSSARY.md](docs/GLOSSARY.md)

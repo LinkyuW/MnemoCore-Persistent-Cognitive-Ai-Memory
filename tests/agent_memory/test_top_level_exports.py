@@ -271,6 +271,62 @@ def test_top_level_exports_identity_and_all() -> None:
     assert "Memory" in dir(mnemocore)
 
 
+def test_export_surface_is_consistent_across_both_levels() -> None:
+    # Names public in mnemocore.agent_memory must also be importable from the
+    # top-level mnemocore package, and vice versa for the admission surface.
+    shared_names = [
+        "AdmissionConfig",
+        "AdmissionDecision",
+        "AdmissionFilter",
+        "AdmissionResult",
+        "ContextItem",
+        "ContextPack",
+        "GENESIS",
+        "JournalEntry",
+        "MANIFEST_FORMAT",
+        "MemoryEvent",
+        "MemoryEventType",
+        "MemoryHistoryEntry",
+        "MemoryReceipt",
+        "MemoryRelation",
+        "MemorySession",
+        "MemoryStatus",
+        "MemoryStore",
+        "MemoryWrite",
+        "RecallResult",
+        "SyncMemorySession",
+        "admit_or_skip",
+        "append_block",
+        "delete_block",
+        "get_block",
+        "list_blocks",
+        "replace_block",
+        "upsert_block",
+        "utc_now",
+    ]
+    admission_names = {
+        "AdmissionConfig",
+        "AdmissionDecision",
+        "AdmissionFilter",
+        "AdmissionResult",
+        "admit_or_skip",
+    }
+    for name in shared_names:
+        assert name in mnemocore.__all__, name
+        assert name in agent_memory_pkg.__all__, name
+        assert getattr(mnemocore, name) is getattr(agent_memory_pkg, name), name
+        if name in admission_names:
+            assert getattr(mnemocore, name) is getattr(admission_mod, name), name
+
+    # dir() exposes exactly the declared public surface: no typing imports
+    # (Any / TYPE_CHECKING) or incidental globals leak into the listing.
+    for package in (mnemocore, agent_memory_pkg):
+        assert dir(package) == sorted(set(package.__all__))
+    for leaked in ("Any", "TYPE_CHECKING", "annotations"):
+        assert leaked not in dir(mnemocore)
+        assert leaked not in dir(agent_memory_pkg)
+
+
 def test_legacy_memory_facade_still_raises_migration_error() -> None:
     with pytest.raises(RuntimeError, match="v3 migration"):
         Memory()

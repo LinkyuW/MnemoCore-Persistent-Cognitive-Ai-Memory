@@ -579,10 +579,11 @@ def test_cli_compile_context_quarantine_restore_and_trace_downstream(
     )
     with SyncAgentMemory.open(db_path, scope=scope) as mem:
         mem.upsert_block("rules", "Always run pytest before merge.")
+        # No caller-supplied provenance (rejected since P1-1); a source without
+        # provenance fails closed to EXTERNAL_UNTRUSTED in derive_provenance.
         src = mem.remember(
             "External vendor outage report at 09:00 UTC.",
             kind=MemoryKind.FACT,
-            metadata={"provenance": {"source_trust": "external_untrusted"}},
         )
         derived = mem.remember_derived(
             "Summary: external outage reported at 09:00 UTC.",
@@ -777,3 +778,70 @@ def test_cli_version_recall_kind_pre_truncation_and_error_exit_codes(
         rc = main(argv, stdout=io.StringIO(), stderr=err_buf)
         assert rc == 1
         assert "Error:" in err_buf.getvalue()
+
+
+@pytest.mark.parametrize("limit", [1, 2, 3, 4, 5])
+def test_cli_recall_kind_pre_filters_before_limit(tmp_path: Path, limit: int) -> None:
+    """P2-7: recall --kind must pre-filter at the runtime, so small limits still
+    return kind-only hits even when many higher-scoring other-kind records exist."""
+    from mnemocore.agent_memory import MemoryKind, MemoryScope, SyncAgentMemory
+
+    db_path = tmp_path / f"cli_kind_l{limit}.db"
+    scope = MemoryScope(
+        tenant_id="local",
+        user_id="default",
+        agent_id="default",
+        project_id="kind-limits",
+    )
+    with SyncAgentMemory.open(db_path, scope=scope) as mem:
+        for idx in range(8):
+            mem.remember(
+                f"deploy pipeline noise observation {idx}",
+                kind=MemoryKind.OBSERVATION,
+            )
+        fact_ids = {
+            mem.remember(
+                f"deploy canary rollout fact number {idx}",
+                kind=MemoryKind.FACT,
+            ).id
+            for idx in range(5)
+        }
+
+    out = io.StringIO()
+    rc = main(
+        [
+            "--db",
+            str(db_path),
+            "--workspace",
+            "kind-limits",
+            "--json",
+            "recall",
+            "deploy canary",
+            "--limit",
+            str(limit),
+            "--kind",
+            "fact",
+        ],
+        stdout=out,
+        stderr=io.StringIO(),
+    )
+    assert rc == 0
+    payload = json.loads(out.getvalue())
+    assert payload["count"] == limit
+    assert {r["kind"] for r in payload["results"]} == {"fact"}
+    assert {r["id"] for r in payload["results"]} <= fact_ids
+
+
+def test_cli_rejects_memory_db_path_cleanly(tmp_path: Path) -> None:
+    """P2-15: --db :memory: is rejected with a clear error and exit code 1."""
+    err_buf = io.StringIO()
+    rc = main(["--db", ":memory:", "stats"], stdout=io.StringIO(), stderr=err_buf)
+    assert rc == 1
+    assert ":memory:" in err_buf.getvalue()
+    assert "persistent SQLite file path" in err_buf.getvalue()
+    assert not (tmp_path / ":memory:.lock").exists()
+    # Also when the db flag comes after the subcommand.
+    err_buf2 = io.StringIO()
+    rc2 = main(["stats", "--db", ":memory:"], stdout=io.StringIO(), stderr=err_buf2)
+    assert rc2 == 1
+    assert ":memory:" in err_buf2.getvalue()

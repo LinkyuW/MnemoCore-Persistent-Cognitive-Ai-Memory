@@ -225,6 +225,15 @@ def parse_temporal_query(
     so ordinary words (such as ``"may"`` or ``"we"``) never trigger
     false-positive windows. Matched temporal phrases are stripped into
     :attr:`cleaned_query`.
+
+    When several temporal phrases match (e.g. ``"since 2026-01-01 before
+    2026-06-01"``), ALL of them are applied: their windows are intersected
+    (max of lower bounds, min of upper bounds) so the result is the documented
+    half-open window ``[window_start, window_end)`` with ``valid_at`` clamped
+    into it. A degenerate point intersection (``since X before X``) is
+    explicitly clamped to ``[X, X + 1 microsecond)`` so ``window_start <
+    window_end`` always holds; strictly disjoint phrases leave the primary
+    window untouched instead of producing an empty or inverted range.
     """
     if not isinstance(query, str):
         raise TypeError("query must be a string")
@@ -488,11 +497,17 @@ def parse_temporal_query(
             continue
         accepted.append(cand)
 
-    # Combine compatible bounds from multiple non-overlapping phrases (e.g.
-    # "since 2026-01-01 before 2026-06-01"), anchoring on the highest-priority,
-    # highest-confidence match (breaking ties left-to-right in the query).
-    # When additional phrases are disjoint (intersection would be empty), keep
-    # the primary valid window intact so window_start < window_end always holds.
+    # Combine compatible bounds from ALL accepted phrases by intersecting their
+    # windows (e.g. "since 2026-01-01 before 2026-06-01"), anchoring on the
+    # highest-priority, highest-confidence match (breaking ties left-to-right
+    # in the query). When the intersection of two phrases is strictly disjoint
+    # (start > end), the extra phrase is skipped so the primary window stays
+    # intact. When the intersection degenerates to a single point
+    # (start == end, e.g. "since X before X"), the upper bound is explicitly
+    # clamped one microsecond past the lower bound so the half-open window
+    # [window_start, window_end) is never empty, mirroring the equal-timestamp
+    # "between" handling above. After combining, valid_at is clamped into
+    # [window_start, window_end) whenever both bounds exist.
     accepted.sort(key=lambda item: (-item[0], -item[1], item[2][0]))
     primary = accepted[0]
     _prio, conf, _span, _phrase, valid_at, win_start, win_end = primary
@@ -508,9 +523,15 @@ def parse_temporal_query(
             if win_end is None
             else (min(win_end, e_end) if e_end is not None else win_end)
         )
-        if cand_start is not None and cand_end is not None and cand_start >= cand_end:
-            # Disjoint phrase: skip narrowing so we never return an empty range.
-            continue
+        if cand_start is not None and cand_end is not None:
+            if cand_start > cand_end:
+                # Strictly disjoint phrase: skip narrowing so the primary valid
+                # window stays intact (never empty or inverted).
+                continue
+            if cand_start == cand_end:
+                # Degenerate point intersection: clamp the upper bound one
+                # microsecond up so window_start < window_end always holds.
+                cand_end = cand_start + timedelta(microseconds=1)
         if (
             win_end is None
             and e_end is not None
@@ -519,6 +540,15 @@ def parse_temporal_query(
         ):
             valid_at = e_valid
         win_start, win_end = cand_start, cand_end
+
+    if (
+        win_start is not None
+        and win_end is not None
+        and valid_at is not None
+        and win_start < win_end
+    ):
+        # Keep the anchor point inside the half-open valid window.
+        valid_at = min(max(valid_at, win_start), win_end - timedelta(microseconds=1))
 
     accepted_by_pos = sorted(accepted, key=lambda item: item[2][0])
     spans = [item[2] for item in accepted_by_pos]

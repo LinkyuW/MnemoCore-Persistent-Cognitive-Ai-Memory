@@ -423,3 +423,49 @@ class TestInferAssociativeEdges:
 
         with pytest.raises(ValueError, match="max_entity_df_ratio"):
             infer_associative_edges([], max_entity_df_ratio=1.5)
+
+    def test_edges_do_not_collapse_at_multi_thousand_record_corpus(self) -> None:
+        # Regression test (P3-4): with a fixed df cap, hub entities shared by a
+        # large fraction of a 2k+ corpus were all dropped and the associative
+        # graph collapsed to 0 edges. The df cap now scales with corpus size.
+        scope = _scope()
+        topics = ["TopicAlpha", "TopicBeta", "TopicGamma", "TopicDelta", "TopicEpsilon"]
+        filler = [
+            "quixotic",
+            "bramble",
+            "cinder",
+            "drift",
+            "ember",
+            "fathom",
+            "glint",
+            "harbor",
+            "isotope",
+            "jasper",
+            "kestrel",
+            "lumen",
+        ]
+        n = 2000
+        records = [
+            _rec(
+                f"m-{i:05d}",
+                f"Project MnemoCore note {i} "
+                f"{' '.join(filler[(i * 7 + j * 3) % len(filler)] for j in range(4))} "
+                f"refers to {topics[i % len(topics)]} "
+                f"in src/mnemocore/hybrid/retrieval.py.",
+                scope=scope,
+                valid_from=_T0,
+            )
+            for i in range(n)
+        ]
+
+        edges = infer_associative_edges(records)
+        co_edges = [e for e in edges if e.relation_type == "co_entity"]
+
+        # The graph must not collapse: topic entities (df = n/5 = 400) stay
+        # below the scaled cap ceil(2000 * 0.5) = 1000 and keep producing edges.
+        assert len(edges) > 0
+        assert len(co_edges) > 0
+        # Corpus-wide hubs (df = n) are still filtered out: no edge may be
+        # justified solely by the shared repo path or project name.
+        hub_only = {(e.source_id, e.target_id) for e in co_edges if e.confidence >= 0.9}
+        assert not hub_only

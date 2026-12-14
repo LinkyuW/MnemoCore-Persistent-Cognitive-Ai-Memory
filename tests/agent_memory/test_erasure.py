@@ -316,3 +316,188 @@ def test_windows_lock_retries_transient_edeadlk_and_fails_on_exhaustion(
             with pytest.raises(OSError) as exc_info:
                 _acquire_windows_lock(handle)
             assert exc_info.value.errno == errno.EDEADLK
+
+
+@pytest.mark.asyncio
+async def test_erase_raw_bytes_marker_present_before_absent_after_vacuum(tmp_path):
+    """P1-8 pin (incl. the REFUTED FTS5-shadow item): a unique marker is present
+    in the raw DB bytes before erase() and absent after erase() + VACUUM —
+    FTS5 shadow tables do not leak erased content after the rebuild."""
+    path = tmp_path / "raw-bytes-pin.db"
+    scope = MemoryScope(user_id="local", agent_id="codex")
+    canary = "canaryrawbytespin31337"
+    store = await SQLiteMemoryStore.open(path)
+    for idx in range(8):
+        await store.remember(scope, f"corpus entry {idx} about release planning")
+    victim = await store.remember(scope, f"Sensitive note {canary} to erase")
+    await store.close()
+
+    raw_before = path.read_bytes()
+    assert canary.encode("utf-8") in raw_before
+
+    store = await SQLiteMemoryStore.open(path)
+    receipt = await store.erase(scope, [victim.id])
+    await store.close()
+    assert receipt.erased_count == 1
+
+    raw_after = path.read_bytes()
+    assert canary.encode("utf-8") not in raw_after
+    assert not os.path.exists(f"{path}-wal")
+    assert not os.path.exists(f"{path}-shm")
+    with closing(sqlite3.connect(path)) as conn:
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM memory_fts WHERE memory_fts MATCH 'canaryrawbytespin31337'"
+            ).fetchone()[0]
+            == 0
+        )
+        assert conn.execute("PRAGMA integrity_check").fetchone()[0] == "ok"
+        assert (
+            conn.execute(
+                "SELECT count(*) FROM memories WHERE scope_key = ? AND content LIKE ?",
+                (scope.scope_key, f"%{canary}%"),
+            ).fetchone()[0]
+            == 0
+        )
+
+
+@pytest.mark.asyncio
+async def test_erase_does_not_redact_scope_blocks_by_default_pin(tmp_path):
+    """P2-14 pin (documented semantics): per-memory erase() never redacts
+    scope-level memory blocks; they survive unless erase_blocks=True."""
+    path = tmp_path / "blocks-default-pin.db"
+    local = MemoryScope(user_id="local", agent_id="codex")
+    store = await SQLiteMemoryStore.open(path)
+    rec = await store.remember(local, "erase me canarymemorydefault5150")
+    await store.close()
+
+    block_secret = "canaryblocksecret6060"
+    with closing(sqlite3.connect(path, isolation_level=None)) as conn:
+        upsert_block(
+            conn,
+            local,
+            "directives",
+            f"Private directive {block_secret}",
+            owner_agent_id="codex",
+        )
+
+    store = await SQLiteMemoryStore.open(path)
+    await store.erase(local, [rec.id])
+    await store.close()
+
+    with closing(sqlite3.connect(path)) as conn:
+        blocks = list_blocks(conn, local)
+        assert [b.label for b in blocks] == ["directives"]
+        assert block_secret in blocks[0].value
+
+    raw = path.read_bytes()
+    assert b"canarymemorydefault5150" not in raw  # memory content erased ...
+    assert block_secret.encode("utf-8") in raw  # ... but block is retained by design
+
+
+class _FakeLockHandle:
+    def __init__(self):
+        self.seeks = 0
+
+    def seek(self, *args):
+        self.seeks += 1
+        return 0
+
+    def fileno(self):
+        return 0
+
+
+def test_windows_lock_retries_edeadlk_with_backoff_jitter_then_succeeds(monkeypatch):
+    """P2-19: the sidecar lock op failing N times with EDEADLK is retried with
+    50 ms-2 s exponential backoff + jitter and eventually succeeds, bounded."""
+    import mnemocore.agent_memory.erasure as erasure_module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def fake_lock_op(fd):
+        attempts["count"] += 1
+        if attempts["count"] <= 5:
+            raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+
+    monkeypatch.setattr(erasure_module, "_msvcrt_lock_byte", fake_lock_op)
+    monkeypatch.setattr("mnemocore.agent_memory.erasure.time.sleep", sleeps.append)
+    # Deterministic jitter (0) to assert the exact exponential schedule.
+    monkeypatch.setattr(
+        erasure_module.random, "uniform", lambda a, b: 0.0, raising=True
+    )
+
+    erasure_module._acquire_windows_lock(_FakeLockHandle())
+
+    assert attempts["count"] == 6
+    assert attempts["count"] <= erasure_module._LOCK_MAX_RETRIES
+    assert sleeps == [0.05, 0.1, 0.2, 0.4, 0.8]
+
+
+def test_windows_lock_backoff_stays_within_50ms_2s_plus_jitter_bounds(monkeypatch):
+    import mnemocore.agent_memory.erasure as erasure_module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def fake_lock_op(fd):
+        attempts["count"] += 1
+        if attempts["count"] <= 7:
+            raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+
+    monkeypatch.setattr(erasure_module, "_msvcrt_lock_byte", fake_lock_op)
+    monkeypatch.setattr("mnemocore.agent_memory.erasure.time.sleep", sleeps.append)
+
+    erasure_module._acquire_windows_lock(_FakeLockHandle())
+
+    assert attempts["count"] == 8
+    assert len(sleeps) == 7
+    for idx, delay in enumerate(sleeps):
+        backoff = min(
+            erasure_module._LOCK_MAX_BACKOFF_SECONDS,
+            erasure_module._LOCK_BASE_BACKOFF_SECONDS * (2**idx),
+        )
+        # exponential backoff capped at 2 s, plus jitter of up to +50%
+        assert (
+            backoff <= delay <= backoff * (1.0 + erasure_module._LOCK_JITTER_FRACTION)
+        )
+    assert erasure_module._LOCK_BASE_BACKOFF_SECONDS == 0.05
+    assert erasure_module._LOCK_MAX_BACKOFF_SECONDS == 2.0
+
+
+def test_windows_lock_exhaustion_raises_after_bounded_attempts(monkeypatch):
+    import mnemocore.agent_memory.erasure as erasure_module
+
+    attempts = {"count": 0}
+
+    def always_deadlock(fd):
+        attempts["count"] += 1
+        raise OSError(errno.EDEADLK, "Resource deadlock avoided")
+
+    monkeypatch.setattr(erasure_module, "_msvcrt_lock_byte", always_deadlock)
+    monkeypatch.setattr("mnemocore.agent_memory.erasure.time.sleep", lambda _s: None)
+
+    with pytest.raises(OSError) as exc_info:
+        erasure_module._acquire_windows_lock(_FakeLockHandle())
+    assert exc_info.value.errno == errno.EDEADLK
+    assert attempts["count"] == erasure_module._LOCK_MAX_RETRIES
+
+
+def test_windows_lock_non_edeadlk_error_surfaces_immediately(monkeypatch):
+    import mnemocore.agent_memory.erasure as erasure_module
+
+    attempts = {"count": 0}
+    sleeps = []
+
+    def denied(fd):
+        attempts["count"] += 1
+        raise OSError(errno.EACCES, "permission denied")
+
+    monkeypatch.setattr(erasure_module, "_msvcrt_lock_byte", denied)
+    monkeypatch.setattr("mnemocore.agent_memory.erasure.time.sleep", sleeps.append)
+
+    with pytest.raises(OSError) as exc_info:
+        erasure_module._acquire_windows_lock(_FakeLockHandle())
+    assert exc_info.value.errno == errno.EACCES
+    assert attempts["count"] == 1
+    assert sleeps == []

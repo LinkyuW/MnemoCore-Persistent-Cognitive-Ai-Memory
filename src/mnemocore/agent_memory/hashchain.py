@@ -17,10 +17,15 @@ from .models import utc_now
 
 GENESIS = "0" * 64
 _COMMITMENT_PREFIX = "mnemocore:commit:v1:"
-_REQUIRED_AUDIT_TRIGGERS = (
+# Immutability triggers that must exist on audit_journal for the chain to be
+# enforceable. schema.py builds these triggers under exactly these names, and
+# verify_chain() fails when any of them is missing (they are droppable by a
+# DB writer, so their presence must be re-checked at verification time).
+REQUIRED_AUDIT_TRIGGERS = (
     "trg_audit_journal_immutable_update",
     "trg_audit_journal_immutable_delete",
 )
+_REQUIRED_AUDIT_TRIGGERS = REQUIRED_AUDIT_TRIGGERS
 
 
 def _normalize_hmac_key(hmac_key: bytes | str | None) -> bytes | None:
@@ -55,7 +60,16 @@ class JournalEntry:
 
 @dataclass(frozen=True, slots=True)
 class ChainVerificationResult:
-    """Outcome of verifying a scope's append-only audit journal."""
+    """Outcome of verifying a scope's append-only audit journal.
+
+    ``keyed`` reports whether verification ran with an HMAC chain key
+    (``keyed=True``) or as a plain unkeyed SHA-256 hash chain
+    (``keyed=False``); an unkeyed chain is only tamper-evident against
+    accidents, not against an attacker who can write to the database.
+    ``truncated`` is True when an external head anchor (``expected_head_seq``)
+    shows that tail entries are missing from an otherwise valid prefix; the
+    chain alone cannot detect tail truncation without such an anchor.
+    """
 
     scope_key: str
     valid: bool
@@ -64,6 +78,8 @@ class ChainVerificationResult:
     head_hash: str
     error: str | None = None
     broken_seq: int | None = None
+    keyed: bool = False
+    truncated: bool = False
 
 
 def generate_salt() -> str:
@@ -165,6 +181,12 @@ def append_journal_entry(
     """Append one content-free hash-chained entry for *scope_key*.
 
     Callers are responsible for holding an active SQLite write transaction.
+
+    Pass ``hmac_key`` to sign the entry with HMAC-SHA256
+    (``HMAC-SHA256(key, canonical(entry))``) so the chain stays verifiable
+    against database writers who lack the key; omit it for the
+    backward-compatible unkeyed SHA-256 chain (reported as ``keyed=False``
+    by :func:`verify_chain`).
     """
     if not isinstance(scope_key, str) or not scope_key:
         raise ValidationError("scope_key must be a non-empty string")
@@ -234,10 +256,43 @@ def verify_chain(
     *,
     hmac_key: bytes | str | None = None,
     expected_head_hash: str | None = None,
+    expected_head_seq: int | None = None,
     verify_triggers: bool = True,
 ) -> ChainVerificationResult:
-    """Verify contiguity, hash linkage, triggers, and head anchor for *scope_key*."""
+    """Verify contiguity, hash linkage, triggers, and head anchor for *scope_key*.
+
+    Unkeyed (default, backward compatible): each entry's ``entry_hash`` is
+    ``SHA-256(canonical(entry))``. This is tamper-evident against accidents and
+    corruption outside the database file, but NOT against an attacker who can
+    write to the database (they can drop triggers and recompute the chain).
+    The result reports ``keyed=False`` so callers can tell.
+
+    Keyed (``hmac_key=...``): each entry's ``entry_hash`` is
+    ``HMAC-SHA256(key, canonical(entry))`` (see :func:`append_journal_entry`),
+    which stays tamper-evident against DB writers who lack the key; the
+    result reports ``keyed=True``.
+
+    ``verify_triggers`` (default True) additionally fails verification when
+    any trigger in :data:`REQUIRED_AUDIT_TRIGGERS` is missing from
+    ``sqlite_master`` — those triggers are droppable by a DB writer, so a
+    rewritten history must not pass just because the rows were re-hashed.
+
+    Tail truncation cannot be detected from the chain alone (a truncated
+    prefix is still internally valid). Pass an external anchor —
+    ``expected_head_hash`` and/or ``expected_head_seq`` recorded when the
+    chain was last known-good — and the result flags ``truncated=True`` when
+    ``expected_head_seq`` exceeds the verified entry count.
+    """
     key_bytes = _normalize_hmac_key(hmac_key)
+    keyed = key_bytes is not None
+    if expected_head_seq is not None and (
+        not isinstance(expected_head_seq, int)
+        or isinstance(expected_head_seq, bool)
+        or expected_head_seq < 0
+    ):
+        raise ValidationError(
+            "expected_head_seq must be a non-negative integer or None"
+        )
     rows = conn.execute(
         """
         SELECT seq, entry_id, event_type, memory_id, commitment,
@@ -273,6 +328,7 @@ def verify_chain(
                 head_hash=expected_prev_hash,
                 error=f"sequence gap or reorder: expected seq {expected_seq}, found {seq}",
                 broken_seq=seq,
+                keyed=keyed,
             )
         if not _is_valid_hex_digest(prev_hash) or not hmac.compare_digest(
             prev_hash, expected_prev_hash
@@ -285,6 +341,7 @@ def verify_chain(
                 head_hash=expected_prev_hash,
                 error=f"prev_hash mismatch at seq {seq}",
                 broken_seq=seq,
+                keyed=keyed,
             )
         try:
             payload = canonical_loads(payload_json)
@@ -311,6 +368,7 @@ def verify_chain(
                 head_hash=expected_prev_hash,
                 error=f"invalid payload at seq {seq}: {error}",
                 broken_seq=seq,
+                keyed=keyed,
             )
 
         if not _is_valid_hex_digest(entry_hash) or not hmac.compare_digest(
@@ -324,6 +382,7 @@ def verify_chain(
                 head_hash=expected_prev_hash,
                 error=f"entry_hash mismatch at seq {seq}",
                 broken_seq=seq,
+                keyed=keyed,
             )
 
         expected_prev_hash = entry_hash
@@ -353,7 +412,39 @@ def verify_chain(
                     f"{', '.join(missing_triggers)}"
                 ),
                 broken_seq=None,
+                keyed=keyed,
             )
+
+    if expected_head_seq is not None and expected_head_seq > count:
+        return ChainVerificationResult(
+            scope_key=scope_key,
+            valid=False,
+            entry_count=count,
+            head_seq=count,
+            head_hash=expected_prev_hash,
+            error=(
+                f"tail truncation detected: verified {count} contiguous entries "
+                f"but the external anchor expects head seq {expected_head_seq}"
+            ),
+            broken_seq=count + 1,
+            keyed=keyed,
+            truncated=True,
+        )
+
+    if expected_head_seq is not None and expected_head_seq < count:
+        return ChainVerificationResult(
+            scope_key=scope_key,
+            valid=False,
+            entry_count=count,
+            head_seq=count,
+            head_hash=expected_prev_hash,
+            error=(
+                f"chain extends beyond the external anchor: verified {count} "
+                f"entries but the anchor expects head seq {expected_head_seq}"
+            ),
+            broken_seq=expected_head_seq + 1,
+            keyed=keyed,
+        )
 
     if expected_head_hash is not None:
         if not _is_valid_hex_digest(expected_head_hash) or not hmac.compare_digest(
@@ -370,6 +461,7 @@ def verify_chain(
                     f"found {expected_prev_hash!r}"
                 ),
                 broken_seq=count if count > 0 else None,
+                keyed=keyed,
             )
 
     return ChainVerificationResult(
@@ -378,10 +470,13 @@ def verify_chain(
         entry_count=count,
         head_seq=count,
         head_hash=expected_prev_hash,
+        keyed=keyed,
+        truncated=False,
     )
 
 
 __all__ = [
+    "REQUIRED_AUDIT_TRIGGERS",
     "ChainVerificationResult",
     "GENESIS",
     "JournalEntry",

@@ -442,3 +442,77 @@ def test_sync_agent_memory_concurrent_threads_are_safe(tmp_path):
         stored_ids = {rec.id for rec in memory.list(limit=100)}
         assert set(written_ids).issubset(stored_ids)
         assert len(session.list(limit=100)) == 4
+
+
+# ---------------------------------------------------------------------------
+# P2-18: exported bundle file permissions are real on Windows (ACL), not a
+# no-op; POSIX keeps the best-effort 0o600 behavior.
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.skipif(os.name != "nt", reason="runs the real icacls path on Windows")
+def test_restrict_bundle_file_permissions_applies_user_only_acl_on_windows(tmp_path):
+    import getpass
+    import subprocess
+
+    from mnemocore.agent_memory.portable import restrict_bundle_file_permissions
+
+    target = tmp_path / "bundle.json"
+    target.write_text("{}", encoding="utf-8")
+
+    restrict_bundle_file_permissions(target)
+
+    listing = subprocess.run(
+        ["icacls", str(target)],
+        capture_output=True,
+        text=True,
+        errors="replace",
+        check=True,
+    ).stdout
+    # Inherited ACEs are gone ...
+    assert "(I)" not in listing
+    # ... and only the current user holds an explicit full-control grant.
+    user = getpass.getuser()
+    assert user in listing
+    assert "(F)" in listing
+
+
+def test_restrict_bundle_file_permissions_posix_0600_and_nt_failure_is_loud(
+    tmp_path, monkeypatch
+):
+    from mnemocore.agent_memory import portable as portable_mod
+    from mnemocore.agent_memory.portable import (
+        BundleError,
+        restrict_bundle_file_permissions,
+    )
+
+    target = tmp_path / "bundle.json"
+    target.write_text("{}", encoding="utf-8")
+
+    chmod_calls: list[tuple[str, int]] = []
+    monkeypatch.setattr(portable_mod.os, "name", "posix")
+    monkeypatch.setattr(
+        portable_mod.os, "chmod", lambda p, m: chmod_calls.append((str(p), m))
+    )
+    restrict_bundle_file_permissions(target)
+    assert chmod_calls == [(str(target), 0o600)]
+
+    # POSIX stays best-effort: chmod OSError never crashes the caller.
+    def fail_chmod(_p, _m):
+        raise OSError("chmod unsupported on mount")
+
+    monkeypatch.setattr(portable_mod.os, "chmod", fail_chmod)
+    restrict_bundle_file_permissions(target)
+
+    # On Windows a failed ACL restriction fails closed instead of silently
+    # leaving a world-readable bundle.
+    monkeypatch.setattr(portable_mod.os, "name", "nt")
+
+    class _FailedRun:
+        returncode = 1
+        stdout = ""
+        stderr = "icacls is not recognized"
+
+    monkeypatch.setattr(portable_mod.subprocess, "run", lambda *a, **k: _FailedRun())
+    with pytest.raises(BundleError, match="ACL"):
+        restrict_bundle_file_permissions(target)

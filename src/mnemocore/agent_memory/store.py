@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Optional, Protocol, runtime_checkable
 
 from .erasure import ErasureReceipt
+from .errors import ValidationError
 from .models import (
     MemoryHistoryEntry,
     MemoryKind,
@@ -16,6 +17,7 @@ from .models import (
     MemoryScope,
     MemoryStatus,
     RecallResult,
+    _coerce_enum,
 )
 
 if TYPE_CHECKING:
@@ -38,17 +40,16 @@ class MemoryWrite:
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not self.content.strip():
-            raise ValueError("content must not be blank")
-        if not isinstance(self.kind, MemoryKind):
-            raise TypeError("kind must be a MemoryKind")
+            raise ValidationError("content must not be blank")
+        object.__setattr__(self, "kind", _coerce_enum(self.kind, MemoryKind, "kind"))
         if (
             isinstance(self.confidence, bool)
             or not isinstance(self.confidence, (int, float))
             or not 0.0 <= self.confidence <= 1.0
         ):
-            raise ValueError("confidence must be between 0 and 1")
+            raise ValidationError("confidence must be between 0 and 1")
         if self.metadata is not None and not isinstance(self.metadata, Mapping):
-            raise TypeError("metadata must be a mapping")
+            raise ValidationError("metadata must be a mapping")
 
 
 @runtime_checkable

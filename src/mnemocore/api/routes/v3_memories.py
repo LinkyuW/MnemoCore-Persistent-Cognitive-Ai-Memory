@@ -4,17 +4,27 @@ from __future__ import annotations
 
 import math
 import re
+import sqlite3
 import unicodedata
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
-from mnemocore.agent_memory import MemoryKind, MemoryNotFoundError, MemoryScope
+from mnemocore.agent_memory import (
+    AgentMemory,
+    MemoryKind,
+    MemoryNotFoundError,
+    MemoryScope,
+    StorageError,
+)
 from mnemocore.agent_memory.models import MAX_CONTENT_LENGTH, MAX_IDENTIFIER_LENGTH
+from mnemocore.agent_memory.schema import SCHEMA_VERSION
+from mnemocore.agent_memory.sqlite_store import SQLiteMemoryStore
 from mnemocore.api.scope_authorization import ScopeAuthorizer
-from mnemocore.hybrid import RuntimeFactory
+from mnemocore.hybrid import HybridMemoryRuntime, RuntimeFactory
 
 router = APIRouter(prefix="/v3/memories", tags=["v3 memories"])
 
@@ -195,9 +205,45 @@ def _memory(record: Any) -> dict[str, Any]:
     }
 
 
+def _validate_ready_schema(path: Path) -> None:
+    """Cheap read-only schema-version check for pre-initialised DB paths.
+
+    Runs a single ``PRAGMA user_version`` read (no ``BEGIN IMMEDIATE`` write
+    lock, no full fingerprint scan) so a swapped or incompatible database
+    file is still rejected on every request.
+    """
+    try:
+        with closing(sqlite3.connect(path, timeout=10)) as connection:
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+    except sqlite3.Error as error:
+        raise StorageError(f"schema check failed for {path}: {error}") from error
+    if version != SCHEMA_VERSION:
+        raise StorageError(
+            f"unsupported schema version {version}; expected {SCHEMA_VERSION}"
+        )
+
+
 async def _open(request: Request, scope: MemoryScope):
-    factory = RuntimeFactory(_sqlite_path(request))
-    return factory, await factory.open(scope=scope)
+    """Open a scope-bound runtime, skipping re-migration for ready DB paths.
+
+    Paths initialised once at app lifespan (or by a previous request) skip
+    the per-request ``BEGIN IMMEDIATE`` schema initialisation/migration while
+    still validating the schema version cheaply; unknown or missing paths
+    fall back to the full ``RuntimeFactory.open`` initialise-or-migrate path.
+    """
+    path = _sqlite_path(request)
+    cache = getattr(request.app.state, "v3_sqlite_init_cache", None)
+    resolved = path.expanduser().resolve()
+    if cache is not None and cache.is_ready(resolved) and resolved.exists():
+        _validate_ready_schema(resolved)
+        store = SQLiteMemoryStore(resolved)
+        runtime = HybridMemoryRuntime(AgentMemory(store, scope), scope=scope)
+        return runtime, runtime
+    factory = RuntimeFactory(path)
+    runtime = await factory.open(scope=scope)
+    if cache is not None:
+        cache.mark_ready(resolved)
+    return factory, runtime
 
 
 @router.post("", status_code=status.HTTP_201_CREATED)

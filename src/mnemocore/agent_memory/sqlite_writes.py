@@ -4,14 +4,20 @@ from __future__ import annotations
 
 import builtins
 import json
+import os
 import sqlite3
+import stat
+import threading
 from collections.abc import Mapping, Sequence
 from contextlib import closing
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Optional
+from typing import TYPE_CHECKING, Any, Optional
 from uuid import uuid4
+
+if TYPE_CHECKING:
+    from .provenance import Provenance
 
 from .erasure import _restrict_file_permissions, database_operation_lock
 from .errors import (
@@ -42,18 +48,107 @@ from .sqlite_codecs import (
 from .store import MemoryWrite
 from .timeline import build_superseded_payload, parse_superseded_payload
 
+# Process-wide caches keyed by file identity (st_dev, st_ino[, st_mode]) to avoid
+# redundant `PRAGMA journal_mode=WAL` header checks and `chmod 0o600` syscalls on
+# every short-lived connection. Safe across `erase()` because `physically_erase()`
+# atomically replaces the DB file via `os.replace()` (changing `st_ino`) and
+# `SQLiteMemoryStore.erase()` / `open()` also explicitly invalidate this cache.
+_CACHE_LOCK = threading.Lock()
+_MAX_PATH_CACHE_ENTRIES = 4096
+_WAL_VERIFIED_FILES: dict[str, tuple[int, int]] = {}
+_RESTRICTED_FILE_CACHE: dict[str, tuple[int, int, int]] = {}
 
-def _restrict_database_files(path: Path) -> None:
+
+def _canonical_path_key(path: Path) -> str:
+    return os.path.abspath(os.fspath(path))
+
+
+def _stat_identity(path: Path) -> tuple[int, int] | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    if st.st_ino == 0:
+        return None
+    return (st.st_dev, st.st_ino)
+
+
+def _invalidate_connection_caches(path: Path) -> None:
+    """Drop cached WAL and permission state for *path* and its WAL/SHM sidecars."""
     if str(path) == ":memory:":
         return
+    keys = (
+        _canonical_path_key(path),
+        _canonical_path_key(Path(f"{path}-wal")),
+        _canonical_path_key(Path(f"{path}-shm")),
+    )
+    with _CACHE_LOCK:
+        _WAL_VERIFIED_FILES.pop(keys[0], None)
+        for key in keys:
+            _RESTRICTED_FILE_CACHE.pop(key, None)
+
+
+def _restrict_database_files(path: Path) -> None:
+    """Apply owner-only 0o600 on POSIX, caching verified `(st_dev, st_ino, 0o600)`."""
+    if str(path) == ":memory:" or os.name == "nt":
+        return
     for candidate in (path, Path(f"{path}-wal"), Path(f"{path}-shm")):
+        try:
+            st = os.stat(candidate)
+        except OSError:
+            continue
+        mode = stat.S_IMODE(st.st_mode)
+        cache_key = _canonical_path_key(candidate)
+        identity = (st.st_dev, st.st_ino, mode) if st.st_ino != 0 else None
+        if identity is not None and mode == 0o600:
+            with _CACHE_LOCK:
+                if _RESTRICTED_FILE_CACHE.get(cache_key) == identity:
+                    continue
         _restrict_file_permissions(candidate)
+        try:
+            after = os.stat(candidate)
+        except OSError:
+            continue
+        after_mode = stat.S_IMODE(after.st_mode)
+        if after.st_ino != 0 and after_mode == 0o600:
+            with _CACHE_LOCK:
+                if len(_RESTRICTED_FILE_CACHE) >= _MAX_PATH_CACHE_ENTRIES:
+                    _RESTRICTED_FILE_CACHE.clear()
+                _RESTRICTED_FILE_CACHE[cache_key] = (
+                    after.st_dev,
+                    after.st_ino,
+                    after_mode,
+                )
 
 
 def _connect(path: Path) -> sqlite3.Connection:
+    is_memory = str(path) == ":memory:"
+    path_key: str | None = None
+    needs_wal = True
+    if not is_memory:
+        path_key = _canonical_path_key(path)
+        identity = _stat_identity(path)
+        if identity is not None:
+            with _CACHE_LOCK:
+                if _WAL_VERIFIED_FILES.get(path_key) == identity:
+                    needs_wal = False
+
     connection = sqlite3.connect(path, timeout=10)
     try:
-        connection.execute("PRAGMA journal_mode=WAL")
+        if needs_wal:
+            row = connection.execute("PRAGMA journal_mode=WAL").fetchone()
+            if (
+                not is_memory
+                and path_key is not None
+                and row is not None
+                and str(row[0]).lower() == "wal"
+            ):
+                post_identity = _stat_identity(path)
+                if post_identity is not None:
+                    with _CACHE_LOCK:
+                        if len(_WAL_VERIFIED_FILES) >= _MAX_PATH_CACHE_ENTRIES:
+                            _WAL_VERIFIED_FILES.clear()
+                        _WAL_VERIFIED_FILES[path_key] = post_identity
         connection.execute("PRAGMA foreign_keys=ON")
         connection.execute("PRAGMA busy_timeout=10000")
     except sqlite3.Error:
@@ -165,6 +260,235 @@ def _initialize_schema(path: Path) -> None:
         ) from error
 
 
+def _reject_caller_provenance(metadata: Optional[Mapping[str, Any]]) -> None:
+    """Fail closed when a caller tries to assert provenance via metadata.
+
+    Provenance is minted only by ``remember_derived()`` (through the internal
+    ``minted_provenance`` parameter) or by a signing-key-verified bundle import.
+    """
+    if metadata is not None and "provenance" in metadata:
+        raise ValidationError(
+            "caller-supplied metadata['provenance'] is rejected; provenance is "
+            "minted only via remember_derived() or a verified signed bundle import"
+        )
+
+
+def _remember_on_conn(
+    connection: sqlite3.Connection,
+    path: Path,
+    scope: MemoryScope,
+    content: str,
+    *,
+    kind: MemoryKind,
+    metadata: Optional[Mapping[str, Any]],
+    idempotency_key: Optional[str],
+    confidence: float,
+    observed_at: Optional[str],
+    valid_from: Optional[str],
+    valid_to: Optional[str],
+    minted_provenance: Optional[Mapping[str, Any]] = None,
+) -> MemoryRecord:
+    """Insert one REMEMBERED event and its projections on an open transaction.
+
+    The caller owns ``BEGIN``/``COMMIT``/``ROLLBACK`` so multi-step writers can
+    stay atomic. Caller-supplied ``metadata['provenance']`` is always rejected;
+    server-minted provenance passed via ``minted_provenance`` is re-validated
+    fail-closed with ``Provenance.from_mapping`` before persistence.
+    """
+    _reject_caller_provenance(metadata)
+    metadata_dict: dict[str, Any] = dict(metadata) if metadata is not None else {}
+    if minted_provenance is not None:
+        # Lazy import: the provenance module imports this module at load time.
+        from .provenance import Provenance
+
+        metadata_dict["provenance"] = Provenance.from_mapping(
+            minted_provenance
+        ).to_dict()
+
+    connection.row_factory = sqlite3.Row
+    if idempotency_key is not None:
+        existing = connection.execute(
+            """
+            SELECT memory_id
+            FROM memory_events
+            WHERE scope_key = ? AND idempotency_key = ?
+            """,
+            (scope.scope_key, idempotency_key),
+        ).fetchone()
+        if existing is not None:
+            existing_record = connection.execute(
+                "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                (scope.scope_key, existing["memory_id"]),
+            ).fetchone()
+            if existing_record is None:
+                raise StorageError(
+                    "Idempotency event refers to a missing memory projection"
+                )
+            return _row_to_record(path, existing_record)
+
+    try:
+        normalized_kind = MemoryKind(kind)
+    except (TypeError, ValueError) as error:
+        raise ValidationError("kind must be a valid MemoryKind") from error
+
+    now = utc_now()
+    memory_id = uuid4().hex
+    metadata_json = _canonical_json(metadata_dict)
+    record = MemoryRecord(
+        id=memory_id,
+        scope=scope,
+        kind=normalized_kind,
+        content=content,
+        metadata=json.loads(metadata_json),
+        confidence=confidence,
+        observed_at=_timestamp_from_input(observed_at, "observed_at") or now,
+        valid_from=_timestamp_from_input(valid_from, "valid_from"),
+        valid_to=_timestamp_from_input(valid_to, "valid_to"),
+        created_at=now,
+        updated_at=now,
+    )
+    event = MemoryEvent(
+        id=uuid4().hex,
+        memory_id=memory_id,
+        scope=scope,
+        event_type=MemoryEventType.REMEMBERED,
+        payload=_record_observation_payload(record),
+        idempotency_key=idempotency_key,
+        occurred_at=now,
+        created_at=now,
+    )
+    history_id = f"{event.id}:history"
+    payload_json = _canonical_json(event.payload)
+    details_json = _canonical_json({})
+    timestamp = _timestamp_to_storage(now)
+    observed_timestamp = _timestamp_to_storage(record.observed_at)
+    valid_from_timestamp = (
+        _timestamp_to_storage(record.valid_from)
+        if record.valid_from is not None
+        else None
+    )
+    valid_to_timestamp = (
+        _timestamp_to_storage(record.valid_to) if record.valid_to is not None else None
+    )
+
+    connection.execute(
+        """
+        INSERT INTO memory_events (
+            id, memory_id, scope_key, tenant_id, user_id, agent_id,
+            project_id, session_id, event_type, payload_json,
+            idempotency_key, occurred_at, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            event.id,
+            memory_id,
+            scope.scope_key,
+            scope.tenant_id,
+            scope.user_id,
+            scope.agent_id,
+            scope.project_id,
+            scope.session_id,
+            event.event_type.value,
+            payload_json,
+            idempotency_key,
+            timestamp,
+            timestamp,
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO memories (
+            id, scope_key, tenant_id, user_id, agent_id, project_id,
+            session_id, kind, content, metadata_json, status,
+            confidence, observed_at, valid_from, valid_to, created_at,
+            updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            memory_id,
+            scope.scope_key,
+            scope.tenant_id,
+            scope.user_id,
+            scope.agent_id,
+            scope.project_id,
+            scope.session_id,
+            record.kind.value,
+            record.content,
+            metadata_json,
+            record.status.value,
+            record.confidence,
+            observed_timestamp,
+            valid_from_timestamp,
+            valid_to_timestamp,
+            timestamp,
+            timestamp,
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO memory_lifecycle (
+            memory_id, scope_key, status, known_from, known_to,
+            valid_from, valid_to, event_id, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            memory_id,
+            scope.scope_key,
+            MemoryStatus.ACTIVE.value,
+            timestamp,
+            None,
+            valid_from_timestamp,
+            valid_to_timestamp,
+            event.id,
+            timestamp,
+        ),
+    )
+    connection.execute(
+        """
+        INSERT INTO memory_history (
+            id, memory_id, event_id, action, status, details_json,
+            created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            history_id,
+            memory_id,
+            event.id,
+            event.event_type.value,
+            record.status.value,
+            details_json,
+            timestamp,
+        ),
+    )
+    connection.execute(
+        "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
+        (memory_id, record.content),
+    )
+    content_hash, metadata_hash = _record_commitment(
+        connection,
+        memory_id=memory_id,
+        scope_key=scope.scope_key,
+        content=record.content,
+        metadata_json=metadata_json,
+        timestamp=timestamp,
+    )
+    append_journal_entry(
+        connection,
+        scope_key=scope.scope_key,
+        event_type=MemoryEventType.REMEMBERED.value,
+        memory_id=memory_id,
+        commitment=content_hash,
+        payload={
+            "event_id": event.id,
+            "kind": record.kind.value,
+            "metadata_hash": metadata_hash,
+            "status": record.status.value,
+        },
+        created_at=timestamp,
+    )
+    return record
+
+
 def _remember(
     path: Path,
     scope: MemoryScope,
@@ -180,193 +504,20 @@ def _remember(
 ) -> MemoryRecord:
     try:
         with closing(_connect(path)) as connection:
-            connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
-                if idempotency_key is not None:
-                    existing = connection.execute(
-                        """
-                        SELECT memory_id
-                        FROM memory_events
-                        WHERE scope_key = ? AND idempotency_key = ?
-                        """,
-                        (scope.scope_key, idempotency_key),
-                    ).fetchone()
-                    if existing is not None:
-                        existing_record = connection.execute(
-                            "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
-                            (scope.scope_key, existing["memory_id"]),
-                        ).fetchone()
-                        if existing_record is None:
-                            raise StorageError(
-                                "Idempotency event refers to a missing memory projection"
-                            )
-                        record = _row_to_record(path, existing_record)
-                        connection.commit()
-                        return record
-
-                try:
-                    normalized_kind = MemoryKind(kind)
-                except (TypeError, ValueError) as error:
-                    raise ValidationError("kind must be a valid MemoryKind") from error
-
-                now = utc_now()
-                memory_id = uuid4().hex
-                metadata_json = _canonical_json({} if metadata is None else metadata)
-                record = MemoryRecord(
-                    id=memory_id,
-                    scope=scope,
-                    kind=normalized_kind,
-                    content=content,
-                    metadata=json.loads(metadata_json),
-                    confidence=confidence,
-                    observed_at=_timestamp_from_input(observed_at, "observed_at")
-                    or now,
-                    valid_from=_timestamp_from_input(valid_from, "valid_from"),
-                    valid_to=_timestamp_from_input(valid_to, "valid_to"),
-                    created_at=now,
-                    updated_at=now,
-                )
-                event = MemoryEvent(
-                    id=uuid4().hex,
-                    memory_id=memory_id,
-                    scope=scope,
-                    event_type=MemoryEventType.REMEMBERED,
-                    payload=_record_observation_payload(record),
+                record = _remember_on_conn(
+                    connection,
+                    path,
+                    scope,
+                    content,
+                    kind=kind,
+                    metadata=metadata,
                     idempotency_key=idempotency_key,
-                    occurred_at=now,
-                    created_at=now,
-                )
-                history_id = f"{event.id}:history"
-                payload_json = _canonical_json(event.payload)
-                details_json = _canonical_json({})
-                timestamp = _timestamp_to_storage(now)
-                observed_timestamp = _timestamp_to_storage(record.observed_at)
-                valid_from_timestamp = (
-                    _timestamp_to_storage(record.valid_from)
-                    if record.valid_from is not None
-                    else None
-                )
-                valid_to_timestamp = (
-                    _timestamp_to_storage(record.valid_to)
-                    if record.valid_to is not None
-                    else None
-                )
-
-                connection.execute(
-                    """
-                    INSERT INTO memory_events (
-                        id, memory_id, scope_key, tenant_id, user_id, agent_id,
-                        project_id, session_id, event_type, payload_json,
-                        idempotency_key, occurred_at, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        event.id,
-                        memory_id,
-                        scope.scope_key,
-                        scope.tenant_id,
-                        scope.user_id,
-                        scope.agent_id,
-                        scope.project_id,
-                        scope.session_id,
-                        event.event_type.value,
-                        payload_json,
-                        idempotency_key,
-                        timestamp,
-                        timestamp,
-                    ),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO memories (
-                        id, scope_key, tenant_id, user_id, agent_id, project_id,
-                        session_id, kind, content, metadata_json, status,
-                        confidence, observed_at, valid_from, valid_to, created_at,
-                        updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        memory_id,
-                        scope.scope_key,
-                        scope.tenant_id,
-                        scope.user_id,
-                        scope.agent_id,
-                        scope.project_id,
-                        scope.session_id,
-                        record.kind.value,
-                        record.content,
-                        metadata_json,
-                        record.status.value,
-                        record.confidence,
-                        observed_timestamp,
-                        valid_from_timestamp,
-                        valid_to_timestamp,
-                        timestamp,
-                        timestamp,
-                    ),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO memory_lifecycle (
-                        memory_id, scope_key, status, known_from, known_to,
-                        valid_from, valid_to, event_id, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        memory_id,
-                        scope.scope_key,
-                        MemoryStatus.ACTIVE.value,
-                        timestamp,
-                        None,
-                        valid_from_timestamp,
-                        valid_to_timestamp,
-                        event.id,
-                        timestamp,
-                    ),
-                )
-                connection.execute(
-                    """
-                    INSERT INTO memory_history (
-                        id, memory_id, event_id, action, status, details_json,
-                        created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    (
-                        history_id,
-                        memory_id,
-                        event.id,
-                        event.event_type.value,
-                        record.status.value,
-                        details_json,
-                        timestamp,
-                    ),
-                )
-                connection.execute(
-                    "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
-                    (memory_id, record.content),
-                )
-                content_hash, metadata_hash = _record_commitment(
-                    connection,
-                    memory_id=memory_id,
-                    scope_key=scope.scope_key,
-                    content=record.content,
-                    metadata_json=metadata_json,
-                    timestamp=timestamp,
-                )
-                append_journal_entry(
-                    connection,
-                    scope_key=scope.scope_key,
-                    event_type=MemoryEventType.REMEMBERED.value,
-                    memory_id=memory_id,
-                    commitment=content_hash,
-                    payload={
-                        "event_id": event.id,
-                        "kind": record.kind.value,
-                        "metadata_hash": metadata_hash,
-                        "status": record.status.value,
-                    },
-                    created_at=timestamp,
+                    confidence=confidence,
+                    observed_at=observed_at,
+                    valid_from=valid_from,
+                    valid_to=valid_to,
                 )
                 connection.commit()
                 return record
@@ -389,6 +540,8 @@ def _remember_many(
         raise ValidationError("writes must not be empty")
     if any(not isinstance(write, MemoryWrite) for write in writes):
         raise ValidationError("writes must contain only MemoryWrite")
+    for write in writes:
+        _reject_caller_provenance(write.metadata)
     source_ids = tuple(dict.fromkeys(active_source_ids))
     if any(
         not isinstance(memory_id, str) or not memory_id.strip()
@@ -736,9 +889,23 @@ def _forget(
                         timestamp,
                     ),
                 )
+                # memory_fts has no scope_key column (SCHEMA_VERSION 3 is frozen),
+                # so gate the delete on this exact scope and on cross-scope id
+                # uniqueness (defense-in-depth).
                 connection.execute(
-                    "DELETE FROM memory_fts WHERE memory_id = ?",
-                    (memory_id,),
+                    """
+                    DELETE FROM memory_fts
+                    WHERE memory_id = ?
+                      AND EXISTS (
+                        SELECT 1 FROM memories AS m
+                        WHERE m.scope_key = ? AND m.id = memory_fts.memory_id
+                      )
+                      AND (
+                        SELECT COUNT(DISTINCT m2.scope_key) FROM memories AS m2
+                        WHERE m2.id = memory_fts.memory_id
+                      ) = 1
+                    """,
+                    (memory_id, scope.scope_key),
                 )
                 commitment_row = connection.execute(
                     "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
@@ -789,6 +956,29 @@ def _validate_supersede_idempotency_key(value: Any) -> Optional[str]:
     if normalized != value:
         raise ValidationError("idempotency_key must be normalized")
     return normalized
+
+
+def _derive_supersede_provenance(source: MemoryRecord) -> "Provenance":
+    """Mint replacement provenance from the superseded source record.
+
+    The replacement inherits the source's trust level as the ceiling
+    (monotonic, never raised), records ``derived_from=(source.id,)``, carries
+    the source caveats, and propagates ``attested`` only when the source
+    provenance was itself attested. Caller-asserted provenance never reaches
+    this path: ``_reject_caller_provenance`` runs first in ``_supersede``.
+    """
+    # Lazy import: the provenance module imports this module at load time.
+    from .provenance import SourceTrust, derive_provenance, extract_provenance
+
+    source_prov = extract_provenance(source)
+    requested = (
+        source_prov.source_trust
+        if source_prov is not None
+        else SourceTrust.EXTERNAL_UNTRUSTED
+    )
+    provenance = derive_provenance([source], requested_trust=requested)
+    attested = bool(source_prov.attested) if source_prov is not None else False
+    return replace(provenance, attested=attested)
 
 
 def _supersede(
@@ -897,7 +1087,16 @@ def _supersede(
                     valid_to=boundary,
                     updated_at=now,
                 )
-                metadata_json = _canonical_json({} if metadata is None else metadata)
+                # The replacement can never launder trust: its provenance is
+                # derived from the superseded source, not from caller metadata.
+                _reject_caller_provenance(metadata)
+                replacement_metadata: dict[str, Any] = (
+                    dict(metadata) if metadata is not None else {}
+                )
+                replacement_metadata["provenance"] = _derive_supersede_provenance(
+                    source_before
+                ).to_dict()
+                metadata_json = _canonical_json(replacement_metadata)
                 replacement = MemoryRecord(
                     id=replacement_id,
                     scope=scope,

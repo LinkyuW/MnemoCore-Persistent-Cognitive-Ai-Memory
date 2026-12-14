@@ -1,6 +1,8 @@
 import asyncio
 import json
+import os
 import sqlite3
+import stat
 from contextlib import closing
 from datetime import timezone
 from types import MappingProxyType
@@ -8,6 +10,7 @@ from types import MappingProxyType
 import pytest
 
 from mnemocore.agent_memory import (
+    AgentMemoryError,
     MemoryKind,
     MemoryNotFoundError,
     MemoryScope,
@@ -953,13 +956,10 @@ async def test_idempotent_retry_precedes_new_payload_validation(tmp_path, scope)
 @pytest.mark.parametrize(
     "corruption",
     [
-        pytest.param("kind = 'not-a-kind'", id="enum"),
         pytest.param("metadata_json = '{'", id="json"),
-        pytest.param("observed_at = 'not-a-timestamp'", id="timestamp"),
-        pytest.param("content = ' '", id="model-validation"),
     ],
 )
-async def test_get_wraps_corrupt_stored_rows_with_path_and_cause(
+async def test_get_wraps_structurally_corrupt_stored_rows_with_path_and_cause(
     tmp_path, scope, corruption
 ):
     path = tmp_path / "memory.db"
@@ -974,6 +974,36 @@ async def test_get_wraps_corrupt_stored_rows_with_path_and_cause(
 
     assert str(path.resolve()) in str(raised.value)
     assert raised.value.__cause__ is not None
+    await store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "corruption",
+    [
+        pytest.param("kind = 'not-a-kind'", id="enum"),
+        pytest.param("observed_at = 'not-a-timestamp'", id="timestamp"),
+        pytest.param("content = ' '", id="model-validation"),
+        pytest.param("metadata_json = '[1, 2]'", id="json-non-mapping"),
+    ],
+)
+async def test_get_keeps_validation_error_type_for_value_corrupt_stored_rows(
+    tmp_path, scope, corruption
+):
+    # Corrupt *values* surface as ValidationError (mapped to 422 by callers),
+    # not as StorageError; a single except AgentMemoryError catches them.
+    path = tmp_path / "memory.db"
+    store = await SQLiteMemoryStore.open(path)
+    record = await store.remember(scope, "Valid before corruption")
+    with closing(sqlite3.connect(path)) as conn:
+        conn.execute(f"UPDATE memories SET {corruption} WHERE id = ?", (record.id,))
+        conn.commit()
+
+    with pytest.raises(ValidationError) as raised:
+        await store.get(scope, record.id)
+
+    assert isinstance(raised.value, AgentMemoryError)
+    assert not isinstance(raised.value, StorageError)
     await store.close()
 
 
@@ -1474,3 +1504,124 @@ async def test_cancelled_worker_holds_lifecycle_lock_until_thread_finishes(tmp_p
     with pytest.raises(asyncio.CancelledError):
         await operation
     await asyncio.wait_for(close, timeout=5)
+
+
+# ---------------------------------------------------------------------------
+# P2-4: MemoryWrite raises domain errors (ValidationError), never raw
+# ValueError/TypeError, and coerces raw string kinds.
+# ---------------------------------------------------------------------------
+
+
+def test_memory_write_uses_validation_error_taxonomy():
+    from mnemocore.agent_memory.store import MemoryWrite
+
+    with pytest.raises(ValidationError, match="content must not be blank"):
+        MemoryWrite("   ", MemoryKind.FACT, 0.5)
+    with pytest.raises(ValidationError, match="confidence must be between 0 and 1"):
+        MemoryWrite("valid content", MemoryKind.FACT, 1.5)
+    with pytest.raises(ValidationError, match="confidence must be between 0 and 1"):
+        MemoryWrite("valid content", MemoryKind.FACT, True)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="kind must be one of"):
+        MemoryWrite("valid content", "not-a-kind", 0.5)  # type: ignore[arg-type]
+    with pytest.raises(ValidationError, match="metadata must be a mapping"):
+        MemoryWrite("valid content", MemoryKind.FACT, 0.5, metadata=[1, 2])  # type: ignore[arg-type]
+
+    # a single except AgentMemoryError catches every MemoryWrite failure
+    for bad in (
+        lambda: MemoryWrite("", MemoryKind.FACT, 0.5),
+        lambda: MemoryWrite("ok content", "nope", 0.5),  # type: ignore[arg-type]
+        lambda: MemoryWrite("ok content", MemoryKind.FACT, 2.0),
+    ):
+        with pytest.raises(AgentMemoryError):
+            bad()
+
+
+def test_memory_write_coerces_raw_string_kind():
+    from mnemocore.agent_memory.store import MemoryWrite
+
+    write = MemoryWrite("valid content", "fact", 0.5)  # type: ignore[arg-type]
+
+    assert write.kind is MemoryKind.FACT
+    assert write.kind.value == "fact"
+
+
+@pytest.mark.asyncio
+async def test_wal_mode_and_permission_caching_survive_writes_and_erase_swap(
+    tmp_path, scope
+):
+    from mnemocore.agent_memory import sqlite_writes
+
+    db_path = tmp_path / "wal-cache.db"
+    store = await SQLiteMemoryStore.open(db_path)
+    rec1 = await store.remember(scope, "First cached WAL entry")
+    rec2 = await store.remember(scope, "Second cached WAL entry")
+    resolved_key = sqlite_writes._canonical_path_key(db_path.resolve())
+    assert resolved_key in sqlite_writes._WAL_VERIFIED_FILES
+
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+
+    if os.name != "nt":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+
+    # Physical erasure deletes WAL mode during temporary rewrite and swaps inode.
+    await store.erase(scope, [rec1.id])
+    assert resolved_key not in sqlite_writes._WAL_VERIFIED_FILES
+
+    # Subsequent write re-establishes WAL mode and 0o600 permissions automatically.
+    rec3 = await store.remember(scope, "Post-erase WAL entry")
+    assert (await store.get(scope, rec2.id)).content == "Second cached WAL entry"
+    assert (await store.get(scope, rec3.id)).content == "Post-erase WAL entry"
+    with closing(sqlite3.connect(db_path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0].lower() == "wal"
+    if os.name != "nt":
+        assert stat.S_IMODE(db_path.stat().st_mode) == 0o600
+    await store.close()
+
+
+def test_restrict_database_files_caches_by_inode_and_mode(tmp_path, monkeypatch):
+    from mnemocore.agent_memory import sqlite_writes
+
+    db_path = tmp_path / "perm-cache.db"
+    db_path.write_bytes(b"")
+    sqlite_writes._invalidate_connection_caches(db_path)
+
+    fake_state = {"ino": 1001, "mode": 0o100644}
+    chmod_calls: list[str] = []
+
+    class _FakeStat:
+        def __init__(self, st_dev: int, st_ino: int, st_mode: int) -> None:
+            self.st_dev = st_dev
+            self.st_ino = st_ino
+            self.st_mode = st_mode
+
+    def fake_stat(target):
+        if os.fspath(target) == os.fspath(db_path):
+            return _FakeStat(1, fake_state["ino"], fake_state["mode"])
+        raise FileNotFoundError(target)
+
+    def fake_restrict(target):
+        chmod_calls.append(os.fspath(target))
+        fake_state["mode"] = 0o100600
+
+    monkeypatch.setattr(sqlite_writes.os, "name", "posix")
+    monkeypatch.setattr(sqlite_writes.os, "stat", fake_stat)
+    monkeypatch.setattr(sqlite_writes, "_restrict_file_permissions", fake_restrict)
+
+    # First call sees 0o644 -> enforces 0o600 and caches (dev=1, ino=1001, 0o600).
+    sqlite_writes._restrict_database_files(db_path)
+    assert len(chmod_calls) == 1
+
+    # Repeated calls on identical inode + 0o600 hit cache and skip chmod.
+    sqlite_writes._restrict_database_files(db_path)
+    sqlite_writes._restrict_database_files(db_path)
+    assert len(chmod_calls) == 1
+
+    # Mode drift or inode replacement immediately invalidates cache and re-applies 0o600.
+    fake_state["mode"] = 0o100644
+    sqlite_writes._restrict_database_files(db_path)
+    assert len(chmod_calls) == 2
+
+    fake_state["ino"] = 1002
+    sqlite_writes._restrict_database_files(db_path)
+    assert len(chmod_calls) == 3

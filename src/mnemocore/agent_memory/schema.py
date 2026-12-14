@@ -11,7 +11,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from .hashchain import generate_salt, salted_commitment
+from .hashchain import REQUIRED_AUDIT_TRIGGERS, generate_salt, salted_commitment
 from .models import (
     MAX_IDENTIFIER_LENGTH,
     MemoryKind,
@@ -455,16 +455,19 @@ _GUARD_TRIGGER_SQL_V3 = {
     """,
 }
 
+# audit_journal immutability trigger names come from hashchain so the schema
+# and verify_chain() can never drift apart: a dropped trigger must fail
+# chain verification, so both sides must agree on the exact names.
 _IMMUTABLE_TRIGGER_SQL_V3 = {
     **_IMMUTABLE_TRIGGER_SQL,
-    "trg_audit_journal_immutable_update": """
+    REQUIRED_AUDIT_TRIGGERS[0]: """
         CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_update
         BEFORE UPDATE ON audit_journal
         BEGIN
             SELECT RAISE(ABORT, 'audit_journal is immutable');
         END
     """,
-    "trg_audit_journal_immutable_delete": """
+    REQUIRED_AUDIT_TRIGGERS[1]: """
         CREATE TRIGGER IF NOT EXISTS trg_audit_journal_immutable_delete
         BEFORE DELETE ON audit_journal
         BEGIN

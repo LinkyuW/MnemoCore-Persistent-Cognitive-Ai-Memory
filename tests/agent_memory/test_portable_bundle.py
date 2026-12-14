@@ -722,3 +722,275 @@ def test_import_rejects_malicious_memory_id_injection(tmp_path: Path) -> None:
         with pytest.raises(BundleError, match="invalid memory id"):
             dst.import_bundle(forged)
         assert dst.list() == []
+
+
+def _provenance_bundle(
+    scope: MemoryScope, provenance: dict[str, Any], *, memory_id: str = "prov-1"
+) -> dict[str, Any]:
+    """Build an unsigned bundle whose single memory carries the given provenance."""
+    body: dict[str, Any] = {
+        "exported_at": "2026-04-01T12:00:00.000000Z",
+        "scope": {
+            "tenant_id": scope.tenant_id,
+            "user_id": scope.user_id,
+            "agent_id": scope.agent_id,
+            "project_id": scope.project_id,
+            "session_id": scope.session_id,
+        },
+        "memories": [
+            {
+                "id": memory_id,
+                "kind": "fact",
+                "content": "Bundle-carried provenance probe.",
+                "metadata": {"provenance": provenance},
+                "status": "active",
+                "confidence_milli": 1000,
+                "observed_at": "2026-04-01T12:00:00.000000Z",
+                "valid_from": None,
+                "valid_to": None,
+                "created_at": "2026-04-01T12:00:00.000000Z",
+                "updated_at": "2026-04-01T12:00:00.000000Z",
+            }
+        ],
+        "relations": [],
+        "blocks": [],
+        "utility": [],
+        "utility_context": [],
+        "model_decisions": [],
+    }
+    return {
+        "format": BUNDLE_FORMAT,
+        "body_sha256": canonical_sha256(body),
+        "body": body,
+    }
+
+
+def test_import_without_signing_key_cannot_raise_trust(tmp_path: Path) -> None:
+    """P1-1(c): an unsigned bundle can never import trust above DERIVED_SUMMARY."""
+    from mnemocore.agent_memory.provenance import Provenance, SourceTrust
+
+    scope = _scope("mallory", "attacker")
+    dst_path = tmp_path / "unsigned_import.db"
+    forged = _provenance_bundle(
+        scope,
+        {
+            "source_trust": "user_direct",  # forged: external claim -> user_direct
+            "origin": "attacker-feed",
+            "caveats": ["self-asserted"],
+            "derived_from": [],
+            "attested": True,  # forged attestation must be ignored too
+        },
+    )
+
+    with SyncAgentMemory.open(dst_path, scope=scope) as dst:
+        report = dst.import_bundle(forged)  # no signing key
+        assert report.imported == 1
+        rec = dst.get("prov-1")
+        prov = Provenance.from_mapping(rec.metadata["provenance"])
+        # Downgraded to the cap, marked untrusted, not attested ...
+        assert prov.source_trust is SourceTrust.DERIVED_SUMMARY
+        assert prov.attested is False
+        assert "imported-untrusted" in prov.caveats
+        # ... while non-trust fields survive.
+        assert prov.origin == "attacker-feed"
+        assert "self-asserted" in prov.caveats
+
+    # Low trust is kept (never lowered below what the bundle claimed) but the
+    # imported-untrusted caveat is still appended, and malformed trust fails
+    # closed to EXTERNAL_UNTRUSTED.
+    dst2_path = tmp_path / "unsigned_import_low.db"
+    low = _provenance_bundle(
+        scope,
+        {"source_trust": "external_untrusted", "origin": "vendor"},
+        memory_id="prov-2",
+    )
+    bad = _provenance_bundle(
+        scope,
+        {"source_trust": "super_admin"},
+        memory_id="prov-3",
+    )
+    merged = copy.deepcopy(low)
+    merged["body"]["memories"].extend(copy.deepcopy(bad)["body"]["memories"])
+    merged["body_sha256"] = canonical_sha256(merged["body"])
+    with SyncAgentMemory.open(dst2_path, scope=scope) as dst:
+        dst.import_bundle(merged)
+        p_low = Provenance.from_mapping(dst.get("prov-2").metadata["provenance"])
+        assert p_low.source_trust is SourceTrust.EXTERNAL_UNTRUSTED
+        assert "imported-untrusted" in p_low.caveats
+        p_bad = Provenance.from_mapping(dst.get("prov-3").metadata["provenance"])
+        assert p_bad.source_trust is SourceTrust.EXTERNAL_UNTRUSTED
+        assert "imported-untrusted" in p_bad.caveats
+
+
+def test_signed_import_marks_attested_and_keeps_trust(tmp_path: Path) -> None:
+    """P1-1(c): an HMAC-verified import keeps trust and marks records attested."""
+    from mnemocore.agent_memory.portable import _compute_bundle_hmac
+    from mnemocore.agent_memory.provenance import Provenance, SourceTrust
+
+    key = "bundle-signing-secret"
+    scope = _scope("alice", "assistant")
+    dst_path = tmp_path / "signed_import.db"
+    bundle = _provenance_bundle(
+        scope,
+        {
+            "source_trust": "user_direct",
+            "origin": "trusted-feed",
+            "caveats": ["verified upstream"],
+            "derived_from": [],
+        },
+    )
+    bundle["hmac_sha256"] = _compute_bundle_hmac(bundle["body"], key)
+
+    with SyncAgentMemory.open(dst_path, scope=scope) as dst:
+        # Wrong key is rejected before any write.
+        with pytest.raises(BundleError, match="authentication failed"):
+            dst.import_bundle(bundle, signing_key="wrong-key")
+        assert dst.list() == []
+
+        report = dst.import_bundle(bundle, signing_key=key)
+        assert report.imported == 1
+        rec = dst.get("prov-1")
+        prov = Provenance.from_mapping(rec.metadata["provenance"])
+        assert prov.source_trust is SourceTrust.USER_DIRECT  # kept, not capped
+        assert prov.attested is True  # marked attested
+        assert "imported-untrusted" not in prov.caveats
+        assert prov.origin == "trusted-feed"
+        assert "verified upstream" in prov.caveats
+
+
+def test_p1_9_utility_skipped_count_timestamp_parity_recursion_and_self_import(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from contextlib import closing
+
+    from mnemocore.agent_memory import portable as portable_mod
+
+    src_a_path = tmp_path / "p19_src_a.db"
+    src_b_path = tmp_path / "p19_src_b.db"
+    dst_untrusted = tmp_path / "p19_dst_untrusted.db"
+    dst_trusted = tmp_path / "p19_dst_trusted.db"
+    scope = _scope("p19-user", "p19-agent")
+
+    # 1. Timestamp normalization parity (+00:00 vs Z) -> identical body & body_sha256.
+    with SyncAgentMemory.open(src_a_path, scope=scope) as mem_a:
+        rec = mem_a.remember(
+            "Timestamp stability check.",
+            kind=MemoryKind.FACT,
+            observed_at="2026-05-01T10:00:00+00:00",
+            valid_from="2026-05-01T00:00:00+00:00",
+            idempotency_key="ts-parity",
+        )
+        for idx in range(2):
+            mem_a.record_outcome(
+                rec.id,
+                f"harm-task-{idx}",
+                -1.0,
+                source=OutcomeSource.COUNTERFACTUAL,
+                model_id="modelB",
+            )
+
+    with closing(sqlite3.connect(src_a_path)) as conn_a:
+        conn_a.execute(
+            "UPDATE memories SET created_at = ?, updated_at = ? WHERE id = ?",
+            ("2026-05-01T10:00:00+00:00", "2026-05-01T10:00:00+00:00", rec.id),
+        )
+        conn_a.execute(
+            "UPDATE memory_utility SET last_outcome_at = ?, updated_at = ? WHERE memory_id = ?",
+            ("2026-05-01T10:00:00+00:00", "2026-05-01T10:00:00+00:00", rec.id),
+        )
+        conn_a.execute(
+            "UPDATE memory_utility_context SET updated_at = ? WHERE memory_id = ?",
+            ("2026-05-01T10:00:00+00:00", rec.id),
+        )
+        conn_a.commit()
+        bundle_a = export_bundle(conn_a, scope)
+
+    # Second DB storing canonical Z timestamps imports and exports identical body (sans exported_at).
+    with SyncAgentMemory.open(src_b_path, scope=scope) as mem_b:
+        mem_b.import_bundle(bundle_a, trust_ledger=True)
+        bundle_b = mem_b.export_bundle()
+
+    body_a = copy.deepcopy(bundle_a["body"])
+    body_b = copy.deepcopy(bundle_b["body"])
+    body_a["exported_at"] = "2026-05-01T12:00:00.000000Z"
+    body_b["exported_at"] = "2026-05-01T12:00:00.000000Z"
+    assert body_a == body_b
+    assert canonical_sha256(body_a) == canonical_sha256(body_b)
+    assert body_a["memories"][0]["observed_at"].endswith("Z")
+    assert "+00:00" not in json.dumps(body_a)
+
+    # 2. ImportReport.utility_skipped_count (>0 when trust_ledger=False, 0 when True) + to_dict().
+    expected_ledger_items = (
+        len(bundle_a["body"]["utility"])
+        + len(bundle_a["body"]["utility_context"])
+        + len(bundle_a["body"]["model_decisions"])
+    )
+    assert expected_ledger_items >= 3
+
+    with SyncAgentMemory.open(dst_untrusted, scope=scope) as dst_u:
+        rep_untrusted = dst_u.import_bundle(bundle_a, trust_ledger=False)
+        assert rep_untrusted.imported == 1
+        assert rep_untrusted.utility_skipped_count == expected_ledger_items
+        assert rep_untrusted.to_dict()["utility_skipped_count"] == expected_ledger_items
+
+    with SyncAgentMemory.open(dst_trusted, scope=scope) as dst_t:
+        rep_trusted = dst_t.import_bundle(bundle_a, trust_ledger=True)
+        assert rep_trusted.imported == 1
+        assert rep_trusted.utility_skipped_count == 0
+        assert rep_trusted.to_dict()["utility_skipped_count"] == 0
+
+    # 3. Self-import idempotency (both trust_ledger=False and repeated trust_ledger=True).
+    with closing(sqlite3.connect(src_a_path)) as conn_a:
+        before_obs = conn_a.execute(
+            "SELECT COUNT(*) FROM memory_outcome_observations WHERE memory_id = ?",
+            (rec.id,),
+        ).fetchone()[0]
+        before_harm = conn_a.execute(
+            "SELECT harmed_count FROM memory_utility WHERE memory_id = ?",
+            (rec.id,),
+        ).fetchone()[0]
+
+        rep_self_off = import_bundle(conn_a, scope, bundle_a, trust_ledger=False)
+        assert rep_self_off.imported == 0
+        assert rep_self_off.skipped_existing == 1
+        assert rep_self_off.utility_skipped_count == expected_ledger_items
+
+        for _ in range(2):
+            rep_self_on = import_bundle(conn_a, scope, bundle_a, trust_ledger=True)
+            assert rep_self_on.imported == 0
+            assert rep_self_on.skipped_existing == 1
+            assert rep_self_on.utility_skipped_count == 0
+
+        after_obs = conn_a.execute(
+            "SELECT COUNT(*) FROM memory_outcome_observations WHERE memory_id = ?",
+            (rec.id,),
+        ).fetchone()[0]
+        after_harm = conn_a.execute(
+            "SELECT harmed_count FROM memory_utility WHERE memory_id = ?",
+            (rec.id,),
+        ).fetchone()[0]
+        assert after_obs == before_obs
+        assert after_harm == before_harm == 2
+
+    # 4. Depth cap + RecursionError guard across verify_bundle and import_bundle.
+    assert portable_mod.MAX_BUNDLE_DEPTH <= 64
+    deep = copy.deepcopy(bundle_a)
+    nested: dict[str, Any] = {"leaf": "x"}
+    for _ in range(portable_mod.MAX_BUNDLE_DEPTH + 2):
+        nested = {"sub": nested}
+    deep["body"]["memories"][0]["metadata"] = nested
+    with pytest.raises(BundleError, match="nesting depth"):
+        verify_bundle(deep)
+    with closing(sqlite3.connect(dst_trusted)) as conn_t:
+        with pytest.raises(BundleError, match="nesting depth"):
+            import_bundle(conn_t, scope, deep)
+
+    def _boom(_value: Any) -> str:
+        raise RecursionError("simulated recursion limit")
+
+    monkeypatch.setattr(portable_mod, "canonical_sha256", _boom)
+    with pytest.raises(BundleError, match="not valid canonical JSON"):
+        verify_bundle(bundle_a)
+    with closing(sqlite3.connect(dst_trusted)) as conn_t:
+        with pytest.raises(BundleError, match="not valid canonical JSON"):
+            import_bundle(conn_t, scope, bundle_a)

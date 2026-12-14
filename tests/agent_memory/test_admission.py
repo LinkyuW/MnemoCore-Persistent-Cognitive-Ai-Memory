@@ -8,10 +8,12 @@ import pytest
 
 from mnemocore.agent_memory import (
     AgentMemory,
+    AgentMemoryError,
     MemoryKind,
     MemoryScope,
     MemoryStatus,
     ScopeError,
+    ValidationError,
 )
 from mnemocore.agent_memory.admission import (
     AdmissionConfig,
@@ -34,21 +36,29 @@ def _scope(user_id: str = "alice", agent_id: str = "assistant") -> MemoryScope:
 
 class TestAdmissionConfig:
     def test_rejects_invalid_config_values(self) -> None:
-        with pytest.raises(ValueError, match="min_length"):
+        with pytest.raises(ValidationError, match="min_length"):
             AdmissionConfig(min_length=0)
-        with pytest.raises(ValueError, match="min_length"):
+        with pytest.raises(ValidationError, match="min_length"):
             AdmissionConfig(min_length=True)  # type: ignore[arg-type]
-        with pytest.raises(ValueError, match="max_length"):
+        with pytest.raises(ValidationError, match="max_length"):
             AdmissionConfig(min_length=20, max_length=10)
-        with pytest.raises(ValueError, match="dedup_threshold"):
+        with pytest.raises(ValidationError, match="dedup_threshold"):
             AdmissionConfig(dedup_threshold=0.4)
-        with pytest.raises(ValueError, match="dedup_threshold"):
+        with pytest.raises(ValidationError, match="dedup_threshold"):
             AdmissionConfig(dedup_threshold=float("nan"))
-        with pytest.raises(ValueError, match="max_code_symbol_ratio"):
+        with pytest.raises(ValidationError, match="max_code_symbol_ratio"):
             AdmissionConfig(max_code_symbol_ratio=0.0)
-        with pytest.raises(ValueError, match="min_code_dump_lines"):
+        with pytest.raises(ValidationError, match="min_code_dump_lines"):
             AdmissionConfig(min_code_dump_lines=1)
-        with pytest.raises(ValueError, match="dedup_candidate_limit"):
+        with pytest.raises(ValidationError, match="dedup_candidate_limit"):
+            AdmissionConfig(dedup_candidate_limit=0)
+
+    def test_invalid_config_errors_are_agent_memory_errors(self) -> None:
+        # A single ``except AgentMemoryError`` must catch config validation
+        # failures instead of leaking raw ValueError/TypeError.
+        with pytest.raises(AgentMemoryError):
+            AdmissionConfig(min_length=0)
+        with pytest.raises(AgentMemoryError):
             AdmissionConfig(dedup_candidate_limit=0)
 
 
@@ -455,7 +465,7 @@ class TestAdmitOrSkipIntegration:
     ) -> None:
         scope = _scope()
         async with await AgentMemory.open(tmp_path / "both.db", scope=scope) as memory:
-            with pytest.raises(ValueError, match="not both"):
+            with pytest.raises(ValidationError, match="not both"):
                 await admit_or_skip(
                     memory,
                     scope,
@@ -622,3 +632,44 @@ class TestAdmitOrSkipIntegration:
         ):
             decision = flt.evaluate_content(secret_note)
             assert decision.admitted is False
+
+
+class TestAdmissionErrorTaxonomy:
+    """P2-4: admission entry points raise AgentMemoryError subclasses only."""
+
+    def test_evaluate_content_rejects_non_string_with_validation_error(self) -> None:
+        with pytest.raises(ValidationError, match="text must be a str"):
+            AdmissionFilter().evaluate_content(123)  # type: ignore[arg-type]
+        with pytest.raises(AgentMemoryError):
+            evaluate(123)  # type: ignore[arg-type]
+
+    def test_evaluate_dedup_rejects_bad_existing_items_with_validation_error(
+        self,
+    ) -> None:
+        with pytest.raises(ValidationError, match="existing_memories items"):
+            AdmissionFilter().evaluate_dedup("some text", [123])  # type: ignore[list-item]
+
+    @pytest.mark.asyncio
+    async def test_admit_or_skip_rejects_bad_argument_types_with_validation_error(
+        self, tmp_path: Path
+    ) -> None:
+        scope = _scope()
+        async with await AgentMemory.open(tmp_path / "types.db", scope=scope) as memory:
+            with pytest.raises(ValidationError, match="memory must be an AgentMemory"):
+                await admit_or_skip(
+                    "not-a-memory",  # type: ignore[arg-type]
+                    scope,
+                    "Some durable engineering fact.",
+                )
+            with pytest.raises(ValidationError, match="scope must be a MemoryScope"):
+                await admit_or_skip(
+                    memory,
+                    "not-a-scope",  # type: ignore[arg-type]
+                    "Some durable engineering fact.",
+                )
+            with pytest.raises(AgentMemoryError):
+                await admit_or_skip(
+                    "not-a-memory",  # type: ignore[arg-type]
+                    scope,
+                    "Some durable engineering fact.",
+                )

@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .client import AgentMemory
-from .errors import ScopeError
+from .errors import ScopeError, ValidationError
 from .models import MemoryKind, MemoryRecord, MemoryScope, MemoryStatus
 
 _WHITESPACE_RE = re.compile(r"\s+")
@@ -316,26 +316,28 @@ class AdmissionConfig:
 
     def __post_init__(self) -> None:
         if not _is_real_int(self.min_length) or self.min_length < 1:
-            raise ValueError("min_length must be a positive integer")
+            raise ValidationError("min_length must be a positive integer")
         if not _is_real_int(self.max_length) or self.max_length < self.min_length:
-            raise ValueError("max_length must be an integer >= min_length")
+            raise ValidationError("max_length must be an integer >= min_length")
         if not _is_real_float(self.dedup_threshold) or not (
             0.5 <= self.dedup_threshold <= 1.0
         ):
-            raise ValueError("dedup_threshold must be a finite float in [0.5, 1.0]")
+            raise ValidationError(
+                "dedup_threshold must be a finite float in [0.5, 1.0]"
+            )
         if not _is_real_float(self.max_code_symbol_ratio) or not (
             0.0 < self.max_code_symbol_ratio <= 1.0
         ):
-            raise ValueError(
+            raise ValidationError(
                 "max_code_symbol_ratio must be a finite float in (0.0, 1.0]"
             )
         if not _is_real_int(self.min_code_dump_lines) or self.min_code_dump_lines < 2:
-            raise ValueError("min_code_dump_lines must be an integer >= 2")
+            raise ValidationError("min_code_dump_lines must be an integer >= 2")
         if (
             not _is_real_int(self.dedup_candidate_limit)
             or self.dedup_candidate_limit < 1
         ):
-            raise ValueError("dedup_candidate_limit must be a positive integer")
+            raise ValidationError("dedup_candidate_limit must be a positive integer")
 
 
 @dataclass(frozen=True, slots=True)
@@ -708,7 +710,7 @@ def _iter_existing_pairs(
         ):
             yield item[0], item[1]
         else:
-            raise TypeError(
+            raise ValidationError(
                 "existing_memories items must be MemoryRecord or (id, content) tuples"
             )
 
@@ -761,7 +763,7 @@ class AdmissionFilter:
     def evaluate_content(self, text: str) -> AdmissionDecision:
         """Run content-only checks (length, secrets, chitchat, traces, code dumps)."""
         if not isinstance(text, str):
-            raise TypeError("text must be a str")
+            raise ValidationError("text must be a str")
 
         stripped = text.strip()
         if not stripped:
@@ -867,13 +869,13 @@ async def admit_or_skip(
     When rejected, no write occurs and ``AdmissionResult.record`` is ``None``.
     """
     if not isinstance(memory, AgentMemory):
-        raise TypeError("memory must be an AgentMemory")
+        raise ValidationError("memory must be an AgentMemory")
     if not isinstance(scope, MemoryScope):
-        raise TypeError("scope must be a MemoryScope")
+        raise ValidationError("scope must be a MemoryScope")
     if memory._scope != scope:  # noqa: SLF001
         raise ScopeError("admission scope does not match the AgentMemory scope")
     if admission_filter is not None and config is not None:
-        raise ValueError("Pass either admission_filter or config, not both")
+        raise ValidationError("Pass either admission_filter or config, not both")
 
     active_filter = (
         admission_filter if admission_filter is not None else AdmissionFilter(config)

@@ -1,5 +1,12 @@
 """Public API for MnemoCore's persistent bitemporal agent memory."""
 
+from .admission import (
+    AdmissionConfig,
+    AdmissionDecision,
+    AdmissionFilter,
+    AdmissionResult,
+    admit_or_skip,
+)
 from .blocks import (
     MemoryBlock,
     append_block,
@@ -100,6 +107,10 @@ from .utility import (
 )
 
 __all__ = [
+    "AdmissionConfig",
+    "AdmissionDecision",
+    "AdmissionFilter",
+    "AdmissionResult",
     "AgentMemory",
     "AgentMemoryError",
     "BUNDLE_FORMAT",
@@ -157,6 +168,7 @@ __all__ = [
     "UtilityLedger",
     "UtilityStats",
     "ValidationError",
+    "admit_or_skip",
     "append_block",
     "build_manifest",
     "canonical_dumps",
@@ -183,3 +195,7 @@ __all__ = [
     "verify_chain",
     "verify_manifest",
 ]
+
+
+def __dir__() -> list[str]:
+    return sorted(set(__all__))

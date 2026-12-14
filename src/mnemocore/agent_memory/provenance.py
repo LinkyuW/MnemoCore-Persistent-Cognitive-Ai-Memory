@@ -14,10 +14,11 @@ from __future__ import annotations
 
 import builtins
 import sqlite3
+import unicodedata
 from collections import deque
 from collections.abc import Mapping, Sequence
 from contextlib import closing
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import timedelta
 from enum import Enum
 from pathlib import Path
@@ -25,7 +26,12 @@ from types import MappingProxyType
 from typing import Any, Optional
 from uuid import uuid4
 
-from .errors import MemoryNotFoundError, StorageError, ValidationError
+from .errors import (
+    MemoryConflictError,
+    MemoryNotFoundError,
+    StorageError,
+    ValidationError,
+)
 from .hashchain import append_journal_entry
 from .models import (
     MemoryEvent,
@@ -37,7 +43,7 @@ from .models import (
     utc_now,
 )
 from .sqlite_codecs import _row_to_record, _timestamp_to_storage
-from .sqlite_writes import _canonical_json, _connect, _remember
+from .sqlite_writes import _canonical_json, _connect, _remember_on_conn
 
 
 class SourceTrust(str, Enum):
@@ -79,12 +85,19 @@ def _dedupe_non_blank_strings(values: Sequence[Any]) -> tuple[str, ...]:
 
 @dataclass(frozen=True, slots=True)
 class Provenance:
-    """Immutable provenance envelope stored under ``record.metadata['provenance']``."""
+    """Immutable provenance envelope stored under ``record.metadata['provenance']``.
+
+    ``attested`` is True only when the record entered through a
+    ``signing_key``-verified bundle import or was minted by
+    ``remember_derived``; caller-asserted provenance is rejected on every
+    write path, so ``attested`` can never be forged by request metadata.
+    """
 
     source_trust: SourceTrust
     derived_from: tuple[str, ...] = ()
     origin: str | None = None
     caveats: tuple[str, ...] = ()
+    attested: bool = False
 
     def __post_init__(self) -> None:
         if not isinstance(self.source_trust, SourceTrust):
@@ -95,6 +108,9 @@ class Provenance:
                     f"source_trust must be a valid SourceTrust, got {self.source_trust!r}"
                 ) from error
             object.__setattr__(self, "source_trust", coerced)
+
+        if not isinstance(self.attested, bool):
+            raise ValidationError("attested must be a bool")
 
         if not isinstance(self.derived_from, Sequence) or isinstance(
             self.derived_from, (str, bytes)
@@ -140,6 +156,7 @@ class Provenance:
             "derived_from": list(self.derived_from),
             "origin": self.origin,
             "caveats": list(self.caveats),
+            "attested": self.attested,
         }
 
     @classmethod
@@ -184,11 +201,15 @@ class Provenance:
         else:
             caveats = ()
 
+        raw_attested = mapping.get("attested", False)
+        attested = raw_attested if isinstance(raw_attested, bool) else False
+
         return cls(
             source_trust=trust,
             derived_from=derived_from,
             origin=origin,
             caveats=caveats,
+            attested=attested,
         )
 
 
@@ -276,7 +297,9 @@ def derive_provenance(
 
     effective_trust = requested_trust
     if source_trusts:
-        min_source_trust = min(source_trusts, key=lambda t: t.rank)
+        # Canonical tie-break: equal ranks (e.g. TOOL_OUTPUT vs DERIVED_SUMMARY)
+        # resolve by enum name so the persisted label never depends on input order.
+        min_source_trust = min(source_trusts, key=lambda t: (t.rank, t.name))
         if min_source_trust.rank < requested_trust.rank:
             effective_trust = min_source_trust
 
@@ -326,9 +349,11 @@ def compute_blast_radius(
     *,
     relation_edges: Sequence[tuple[str, str]] = (),
 ) -> DownstreamBlastRadius:
-    """Run cycle-safe BFS from ``root_id`` across provenance and ``derived_from`` edges.
+    """Run cycle-safe BFS from ``root_id`` across provenance and relation edges.
 
-    ``relation_edges`` are ``(derived_memory_id, source_memory_id)`` pairs.
+    ``relation_edges`` are ``(derived_memory_id, source_memory_id)`` pairs;
+    both ``derived_from`` and ``supersedes`` relations follow this convention,
+    so a superseded source's blast radius includes its replacement.
     """
     if not isinstance(root_id, str) or not root_id.strip():
         raise ValidationError("root_id must be a non-empty string")
@@ -379,6 +404,33 @@ def compute_blast_radius(
     )
 
 
+MAX_QUARANTINE_REASON_LENGTH = 1000
+
+
+def _sanitize_quarantine_reason(reason: Any) -> Optional[str]:
+    """Normalize a quarantine/restore reason, failing closed on abuse.
+
+    - non-string (and non-None) values are rejected;
+    - Unicode control characters (category ``Cc``) are rejected so reasons
+      cannot forge log/terminal output;
+    - the value is stripped and hard-capped at ``MAX_QUARANTINE_REASON_LENGTH``;
+    - blank strings normalize to ``None`` exactly like ``None`` (the same
+      normalization ``_restore`` applies), so "" and None are interchangeable.
+    """
+    if reason is None:
+        return None
+    if not isinstance(reason, str):
+        raise ValidationError("reason must be a string or None")
+    if any(unicodedata.category(ch) == "Cc" for ch in reason):
+        raise ValidationError("reason must not contain control characters")
+    cleaned = reason.strip()
+    if not cleaned:
+        return None
+    if len(cleaned) > MAX_QUARANTINE_REASON_LENGTH:
+        cleaned = cleaned[:MAX_QUARANTINE_REASON_LENGTH]
+    return cleaned
+
+
 def _quarantine(
     path: Path,
     scope: MemoryScope,
@@ -389,9 +441,9 @@ def _quarantine(
     """Quarantine an ACTIVE memory, removing it from FTS while keeping audit history."""
     if not isinstance(memory_id, str) or not memory_id.strip():
         raise ValidationError("memory_id must be a non-empty string")
-    if not isinstance(reason, str) or not reason.strip():
+    clean_reason = _sanitize_quarantine_reason(reason)
+    if clean_reason is None:
         raise ValidationError("reason must be a non-empty string")
-    clean_reason = reason.strip()
 
     try:
         with closing(_connect(path)) as connection:
@@ -532,9 +584,23 @@ def _quarantine(
                         timestamp,
                     ),
                 )
+                # memory_fts has no scope_key column (SCHEMA_VERSION 3 is frozen),
+                # so gate the delete on the row belonging to this exact scope and on
+                # the id being unique across scopes (defense-in-depth).
                 connection.execute(
-                    "DELETE FROM memory_fts WHERE memory_id = ?",
-                    (memory_id,),
+                    """
+                    DELETE FROM memory_fts
+                    WHERE memory_id = ?
+                      AND EXISTS (
+                        SELECT 1 FROM memories AS m
+                        WHERE m.scope_key = ? AND m.id = memory_fts.memory_id
+                      )
+                      AND (
+                        SELECT COUNT(DISTINCT m2.scope_key) FROM memories AS m2
+                        WHERE m2.id = memory_fts.memory_id
+                      ) = 1
+                    """,
+                    (memory_id, scope.scope_key),
                 )
                 commitment_row = connection.execute(
                     "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
@@ -584,9 +650,7 @@ def _restore(
     """Restore a QUARANTINED memory back to ACTIVE and re-index it in FTS."""
     if not isinstance(memory_id, str) or not memory_id.strip():
         raise ValidationError("memory_id must be a non-empty string")
-    if reason is not None and not isinstance(reason, str):
-        raise ValidationError("reason must be a string or None")
-    clean_reason = None if reason is None else reason.strip()
+    clean_reason = _sanitize_quarantine_reason(reason)
 
     try:
         with closing(_connect(path)) as connection:
@@ -727,13 +791,33 @@ def _restore(
                         timestamp,
                     ),
                 )
+                # memory_fts has no scope_key column (SCHEMA_VERSION 3 is frozen),
+                # so gate the delete on the row belonging to this exact scope and on
+                # the id being unique across scopes (defense-in-depth).
                 connection.execute(
-                    "DELETE FROM memory_fts WHERE memory_id = ?",
-                    (memory_id,),
+                    """
+                    DELETE FROM memory_fts
+                    WHERE memory_id = ?
+                      AND EXISTS (
+                        SELECT 1 FROM memories AS m
+                        WHERE m.scope_key = ? AND m.id = memory_fts.memory_id
+                      )
+                      AND (
+                        SELECT COUNT(DISTINCT m2.scope_key) FROM memories AS m2
+                        WHERE m2.id = memory_fts.memory_id
+                      ) = 1
+                    """,
+                    (memory_id, scope.scope_key),
                 )
                 connection.execute(
-                    "INSERT INTO memory_fts (memory_id, content) VALUES (?, ?)",
-                    (memory_id, record.content),
+                    """
+                    INSERT INTO memory_fts (memory_id, content)
+                    SELECT ?, ?
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM memory_fts WHERE memory_id = ?
+                    )
+                    """,
+                    (memory_id, record.content, memory_id),
                 )
                 commitment_row = connection.execute(
                     "SELECT content_hash FROM memory_commitments WHERE scope_key = ? AND memory_id = ?",
@@ -787,7 +871,14 @@ def _remember_derived_sqlite(
     confidence: float = 1.0,
     idempotency_key: str | None = None,
 ) -> MemoryRecord:
-    """Validate active sources, derive monotonic provenance, persist, and link relations."""
+    """Atomically validate sources, derive provenance, persist, and link relations.
+
+    The source re-check (``status='active'``), the memory insert, and the
+    ``derived_from`` relation writes all run inside a single
+    ``BEGIN IMMEDIATE`` transaction, so a mid-operation failure can never
+    leave a partially derived record behind. An idempotency-key replay with a
+    *different* source set raises :class:`MemoryConflictError`.
+    """
     if isinstance(source_memory_ids, (str, bytes)) or not isinstance(
         source_memory_ids, Sequence
     ):
@@ -801,62 +892,104 @@ def _remember_derived_sqlite(
         )
     if metadata is not None and not isinstance(metadata, Mapping):
         raise ValidationError("metadata must be a mapping or None")
+    if metadata is not None and "provenance" in metadata:
+        raise ValidationError(
+            "caller-supplied metadata['provenance'] is rejected; provenance is "
+            "minted only by remember_derived()"
+        )
+    if not isinstance(requested_trust, SourceTrust):
+        raise ValidationError("requested_trust must be a SourceTrust")
 
-    # Fetch and verify all sources are ACTIVE in this exact scope before writing.
-    sources: list[MemoryRecord] = []
-    try:
-        with closing(_connect(path)) as connection:
-            connection.row_factory = sqlite3.Row
-            for source_id in unique_sources:
-                row = connection.execute(
-                    "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
-                    (scope.scope_key, source_id),
-                ).fetchone()
-                if row is None:
-                    raise MemoryNotFoundError(
-                        f"Memory {source_id!r} was not found in this scope"
-                    )
-                rec = _row_to_record(path, row)
-                if rec.status is MemoryStatus.FORGOTTEN:
-                    raise MemoryNotFoundError(
-                        f"Memory {source_id!r} was not found in this scope"
-                    )
-                if rec.status is not MemoryStatus.ACTIVE:
-                    raise ValidationError(
-                        f"Derived source {source_id!r} must be active, found {rec.status.value!r}"
-                    )
-                sources.append(rec)
-    except sqlite3.Error as error:
-        raise StorageError(f"Failed to read sources from {path}: {error}") from error
-
-    provenance = derive_provenance(
-        sources,
-        requested_trust=requested_trust,
-        origin=origin,
-        extra_caveats=caveats,
-    )
-    merged_meta: dict[str, Any] = dict(metadata) if metadata is not None else {}
-    merged_meta["provenance"] = provenance.to_dict()
-
-    created = _remember(
-        path,
-        scope,
-        content,
-        kind=kind,
-        metadata=merged_meta,
-        idempotency_key=idempotency_key,
-        confidence=confidence,
-        observed_at=None,
-        valid_from=None,
-        valid_to=None,
-    )
-
-    # Record derived_from edges in memory_relations idempotently under the REMEMBERED event.
     try:
         with closing(_connect(path)) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
+
+                # An idempotency-key replay must map to the exact same source set.
+                if idempotency_key is not None:
+                    existing = connection.execute(
+                        """
+                        SELECT memory_id FROM memory_events
+                        WHERE scope_key = ? AND idempotency_key = ?
+                        """,
+                        (scope.scope_key, idempotency_key),
+                    ).fetchone()
+                    if existing is not None:
+                        existing_row = connection.execute(
+                            "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                            (scope.scope_key, existing["memory_id"]),
+                        ).fetchone()
+                        if existing_row is None:
+                            raise StorageError(
+                                "Idempotency event refers to a missing memory projection"
+                            )
+                        replay = _row_to_record(path, existing_row)
+                        replay_prov = extract_provenance(replay)
+                        replay_sources = (
+                            tuple(replay_prov.derived_from)
+                            if replay_prov is not None
+                            else ()
+                        )
+                        if replay_sources != unique_sources:
+                            raise MemoryConflictError(
+                                "idempotency_key replay with a different source set "
+                                "is not allowed"
+                            )
+                        connection.commit()
+                        return replay
+
+                # Re-check that all sources are ACTIVE inside the same transaction.
+                sources: list[MemoryRecord] = []
+                for source_id in unique_sources:
+                    row = connection.execute(
+                        "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
+                        (scope.scope_key, source_id),
+                    ).fetchone()
+                    if row is None:
+                        raise MemoryNotFoundError(
+                            f"Memory {source_id!r} was not found in this scope"
+                        )
+                    rec = _row_to_record(path, row)
+                    if rec.status is MemoryStatus.FORGOTTEN:
+                        raise MemoryNotFoundError(
+                            f"Memory {source_id!r} was not found in this scope"
+                        )
+                    if rec.status is not MemoryStatus.ACTIVE:
+                        raise ValidationError(
+                            f"Derived source {source_id!r} must be active, found {rec.status.value!r}"
+                        )
+                    sources.append(rec)
+
+                provenance = derive_provenance(
+                    sources,
+                    requested_trust=requested_trust,
+                    origin=origin,
+                    extra_caveats=caveats,
+                )
+                # remember_derived-minted records are attested by construction.
+                provenance = replace(provenance, attested=True)
+                merged_meta: dict[str, Any] = (
+                    dict(metadata) if metadata is not None else {}
+                )
+
+                created = _remember_on_conn(
+                    connection,
+                    path,
+                    scope,
+                    content,
+                    kind=kind,
+                    metadata=merged_meta,
+                    idempotency_key=idempotency_key,
+                    confidence=confidence,
+                    observed_at=None,
+                    valid_from=None,
+                    valid_to=None,
+                    minted_provenance=provenance.to_dict(),
+                )
+
+                # Record derived_from edges idempotently under the REMEMBERED event,
+                # in the same transaction as the insert.
                 ev_row = connection.execute(
                     "SELECT id, created_at FROM memory_events "
                     "WHERE scope_key = ? AND memory_id = ? AND event_type = ? "
@@ -894,15 +1027,14 @@ def _remember_derived_sqlite(
                             ),
                         )
                 connection.commit()
+                return created
             except Exception:
                 connection.rollback()
                 raise
     except sqlite3.Error as error:
         raise StorageError(
-            f"Failed to record derived_from relations in {path}: {error}"
+            f"Failed to remember derived memory in {path}: {error}"
         ) from error
-
-    return created
 
 
 def _trace_downstream_sqlite(
@@ -910,17 +1042,34 @@ def _trace_downstream_sqlite(
     scope: MemoryScope,
     memory_id: str,
 ) -> DownstreamBlastRadius:
-    """Compute transitive downstream blast radius within exact ``scope``."""
+    """Compute transitive downstream blast radius within exact ``scope``.
+
+    Raises :class:`MemoryNotFoundError` when ``memory_id`` does not exist in
+    this scope (an empty blast radius for an unknown id is a forensic false
+    negative). Both ``derived_from`` and ``supersedes`` relation edges are
+    followed, so superseding replacements appear downstream of their source.
+    """
+    if not isinstance(memory_id, str) or not memory_id.strip():
+        raise ValidationError("memory_id must be a non-empty string")
     try:
         with closing(_connect(path)) as connection:
             connection.row_factory = sqlite3.Row
+            exists = connection.execute(
+                "SELECT 1 FROM memories WHERE scope_key = ? AND id = ?",
+                (scope.scope_key, memory_id),
+            ).fetchone()
+            if exists is None:
+                raise MemoryNotFoundError(
+                    f"Memory {memory_id!r} was not found in this scope"
+                )
             rec_rows = connection.execute(
                 "SELECT * FROM memories WHERE scope_key = ?",
                 (scope.scope_key,),
             ).fetchall()
             rel_rows = connection.execute(
                 "SELECT source_id, target_id FROM memory_relations "
-                "WHERE scope_key = ? AND relation_type = 'derived_from'",
+                "WHERE scope_key = ? "
+                "AND relation_type IN ('derived_from', 'supersedes')",
                 (scope.scope_key,),
             ).fetchall()
     except sqlite3.Error as error:

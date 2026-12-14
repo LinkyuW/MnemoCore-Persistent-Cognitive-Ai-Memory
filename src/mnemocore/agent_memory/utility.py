@@ -102,6 +102,7 @@ class UtilityStats:
     retired: bool = False
     retired_reason: str | None = None
     scope_key: str = ""
+    dormant: bool = False
 
     @property
     def alpha(self) -> float:
@@ -647,7 +648,7 @@ class UtilityLedger:
         mid = _validate_non_blank(memory_id, "memory_id")
         row = self._conn.execute(
             "SELECT alpha, beta, neutral_count, distinct_harmful_tasks, "
-            "retired, retired_reason "
+            "retired, retired_reason, dormant "
             "FROM memory_utility WHERE scope_key = ? AND memory_id = ?",
             (scope_key, mid),
         ).fetchone()
@@ -680,6 +681,7 @@ class UtilityLedger:
             retired=bool(row[4]),
             retired_reason=None if row[5] is None else str(row[5]),
             scope_key=scope_key,
+            dormant=bool(row[6]),
         )
 
     def _context_cell_value(
@@ -869,6 +871,34 @@ class UtilityLedger:
         ).fetchall()
         return {str(r[0]) for r in rows}
 
+    def dormant_ids(
+        self,
+        scope: MemoryScope,
+        memory_ids: Sequence[str] | None = None,
+    ) -> set[str]:
+        """Return dormant (inert) memory IDs in ``scope`` (persisted by prune)."""
+
+        scope_key = self._scope_key(scope)
+        if memory_ids is None:
+            rows = self._conn.execute(
+                "SELECT memory_id FROM memory_utility "
+                "WHERE scope_key = ? AND dormant = 1",
+                (scope_key,),
+            ).fetchall()
+            return {str(r[0]) for r in rows}
+        unique_ids = tuple(
+            dict.fromkeys(_validate_non_blank(m, "memory_id") for m in memory_ids)
+        )
+        if not unique_ids:
+            return set()
+        marks = ",".join("?" for _ in unique_ids)
+        rows = self._conn.execute(
+            f"SELECT memory_id FROM memory_utility "
+            f"WHERE scope_key = ? AND dormant = 1 AND memory_id IN ({marks})",
+            (scope_key, *unique_ids),
+        ).fetchall()
+        return {str(r[0]) for r in rows}
+
     def scores_for_scope(
         self,
         scope: MemoryScope,
@@ -903,6 +933,12 @@ class UtilityLedger:
 
         If a memory is harmful overall but proven helpful for at least one model,
         global retirement is blocked and per-model hiding is updated instead.
+
+        Dormant flags are persisted in ``memory_utility.dormant`` (exposed via
+        :meth:`stats` ``.dormant`` and :meth:`dormant_ids`), so they survive
+        reopen. Pruning is idempotent: an already-dormant memory that is still
+        inert is left untouched and not re-reported; a dormant memory that
+        later turns harmful is still retired.
         """
         scope_key = self._scope_key(scope)
         active_policy = PrunePolicy() if policy is None else policy
@@ -985,13 +1021,17 @@ class UtilityLedger:
                     )
                     retired_out.append(mid)
                 elif action == "dormant":
-                    self._conn.execute(
-                        "UPDATE memory_utility "
-                        "SET dormant = 1, updated_at = ? "
-                        "WHERE scope_key = ? AND memory_id = ?",
-                        (now, scope_key, mid),
-                    )
-                    dormant_out.append(mid)
+                    if not st.dormant:
+                        # Idempotent: re-pruning an already-dormant memory is a
+                        # no-op (no UPDATE, not re-reported). A dormant memory
+                        # can still be retired above if it later turns harmful.
+                        self._conn.execute(
+                            "UPDATE memory_utility "
+                            "SET dormant = 1, updated_at = ? "
+                            "WHERE scope_key = ? AND memory_id = ?",
+                            (now, scope_key, mid),
+                        )
+                        dormant_out.append(mid)
 
         return {"retire": retired_out, "dormant": dormant_out}
 

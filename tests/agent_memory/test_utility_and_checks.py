@@ -587,3 +587,92 @@ def test_prune_persists_dormant_flag_and_self_import_is_idempotent() -> None:
     ).fetchone()[0]
     assert obs_count == 2
     assert ledger.hidden_for(scope, "modelX", ["memH"]) == {"memH"}
+
+
+def test_prune_dormant_is_persisted_exposed_and_idempotent(tmp_path) -> None:
+    """P2-8: prune persists dormant, stats/dormant_ids expose it, re-prune is a no-op."""
+    db_path = tmp_path / "dormant-persist.db"
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("PRAGMA foreign_keys=ON")
+    ledger = UtilityLedger(conn)
+    scope = _scope()
+
+    for idx in range(30):
+        ledger.record_outcome(scope, "inert-mem", f"neutral-{idx}", 0.0)
+
+    assert ledger.prune(scope) == {"retire": [], "dormant": ["inert-mem"]}
+    # Exposed on UtilityStats and as a scope-level dormant id set (count).
+    assert ledger.stats(scope, "inert-mem").dormant is True
+    assert ledger.dormant_ids(scope) == {"inert-mem"}
+    assert len(ledger.dormant_ids(scope)) == 1
+    assert ledger.dormant_ids(scope, ["inert-mem", "other"]) == {"inert-mem"}
+    assert ledger.dormant_ids(scope, ["other"]) == set()
+
+    # Second prune is a no-op, also when ids are passed explicitly.
+    assert ledger.prune(scope) == {"retire": [], "dormant": []}
+    assert ledger.prune(scope, memory_ids=["inert-mem"]) == {
+        "retire": [],
+        "dormant": [],
+    }
+    conn.close()
+
+    # Reopen the same file: the dormant flag persists and stays idempotent.
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("PRAGMA foreign_keys=ON")
+    ledger = UtilityLedger(conn, ensure_schema=False)
+    assert ledger.stats(scope, "inert-mem").dormant is True
+    assert ledger.dormant_ids(scope) == {"inert-mem"}
+    assert ledger.prune(scope) == {"retire": [], "dormant": []}
+    conn.close()
+
+
+def test_prune_dormant_then_harmful_still_retires(tmp_path) -> None:
+    """Idempotent dormancy must not block later retirement of harmful memory."""
+    conn = sqlite3.connect(":memory:", isolation_level=None)
+    conn.execute("PRAGMA foreign_keys=ON")
+    ledger = UtilityLedger(conn)
+    scope = _scope()
+
+    for idx in range(30):
+        ledger.record_outcome(scope, "m1", f"neutral-{idx}", 0.0)
+    assert ledger.prune(scope) == {"retire": [], "dormant": ["m1"]}
+    assert ledger.prune(scope) == {"retire": [], "dormant": []}
+
+    ledger.record_outcome(scope, "m1", "harm-1", -1.0)
+    ledger.record_outcome(scope, "m1", "harm-2", -1.0)
+    assert ledger.prune(scope) == {"retire": ["m1"], "dormant": []}
+    st = ledger.stats(scope, "m1")
+    assert st.retired is True
+    assert st.dormant is True  # flag history is kept, retirement wins
+
+
+def test_recalled_record_shows_dormant_status_across_reopen(tmp_path) -> None:
+    """P2-8 end-to-end: after prune + reopen, recalled records expose dormant."""
+    from mnemocore.agent_memory import SyncAgentMemory
+
+    db_path = tmp_path / "dormant-recall.db"
+    scope = _scope()
+
+    with SyncAgentMemory.open(db_path, scope=scope) as mem:
+        rec = mem.remember("inert recollection target")
+        for idx in range(30):
+            assert mem.record_outcome(rec.id, f"neutral-{idx}", 0.0) is True
+
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("PRAGMA foreign_keys=ON")
+    ledger = UtilityLedger(conn, ensure_schema=False)
+    assert ledger.prune(scope) == {"retire": [], "dormant": [rec.id]}
+    conn.close()
+
+    with SyncAgentMemory.open(db_path, scope=scope) as mem:
+        hits = mem.recall("inert recollection")
+        assert any(r.memory.id == rec.id for r in hits)
+        stats = mem.utility_stats(rec.id)
+        assert stats.dormant is True
+
+    conn = sqlite3.connect(db_path, isolation_level=None)
+    conn.execute("PRAGMA foreign_keys=ON")
+    ledger = UtilityLedger(conn, ensure_schema=False)
+    assert ledger.dormant_ids(scope) == {rec.id}
+    assert ledger.prune(scope) == {"retire": [], "dormant": []}
+    conn.close()

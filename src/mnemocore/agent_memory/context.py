@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import unicodedata
 from collections.abc import Mapping, Sequence
 
 from .errors import ValidationError
@@ -24,8 +25,46 @@ CONTEXT_LEVELS: tuple[tuple[str, tuple[MemoryKind, ...]], ...] = (
 
 
 def estimate_tokens(content: str) -> int:
-    """Return a deterministic conservative local estimate without a tokenizer."""
-    return max(1, math.ceil(len(content) / 4))
+    """Return a deterministic conservative local estimate without a tokenizer.
+
+    The estimate is an upper-ish bound on real cl100k_base token counts, not a
+    len/4 average.  The classic ``ceil(len / 4)`` heuristic badly under-counts
+    non-ASCII text (measured 0.08x-0.45x of real cl100k for emoji/CJK/mixed
+    code), so non-ASCII characters carry a per-character surcharge instead:
+
+    - ASCII characters: ``ceil(n / 4)`` (cl100k averages ~4 ASCII chars/token);
+    - CJK / wide / fullwidth characters (``east_asian_width`` in ``W``/``F``):
+      1 token per char (cl100k measures ~0.8-1 per CJK char);
+    - emoji / pictographs (Unicode category ``So``): 3 tokens per char
+      (cl100k encodes most standalone emoji as ~3 tokens, e.g. ``🚀``);
+    - every other non-ASCII char: 2 tokens per char (covers accented Latin
+      and Cyrillic/Greek/etc., whose rare 2-token codepoints must not be
+      under-counted).
+
+    The result is always >= 1.  Pure-ASCII input keeps the exact historical
+    ``ceil(len / 4)`` value.
+    """
+    if not isinstance(content, str):
+        raise TypeError("content must be a string")
+    if content.isascii():
+        return max(1, math.ceil(len(content) / 4))
+    ascii_chars = 0
+    wide_chars = 0
+    emoji_chars = 0
+    other_nonascii = 0
+    for char in content:
+        if ord(char) < 128:
+            ascii_chars += 1
+        elif unicodedata.category(char) == "So":
+            emoji_chars += 1
+        elif unicodedata.east_asian_width(char) in ("W", "F"):
+            wide_chars += 1
+        else:
+            other_nonascii += 1
+    estimate = (
+        math.ceil(ascii_chars / 4) + wide_chars + 3 * emoji_chars + 2 * other_nonascii
+    )
+    return max(1, estimate)
 
 
 def compile_context_pack(
@@ -45,9 +84,7 @@ def compile_context_pack(
         raise ValidationError("token_budget must be a positive integer")
 
     remaining = token_budget
-    selected: dict[str, list[ContextItem]] = {
-        level: [] for level, _ in CONTEXT_LEVELS
-    }
+    selected: dict[str, list[ContextItem]] = {level: [] for level, _ in CONTEXT_LEVELS}
     seen_memory_ids: set[str] = set()
     for level, _ in CONTEXT_LEVELS:
         for result in results_by_level.get(level, ()):
