@@ -15,7 +15,12 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from mnemocore._surface import (
+    MAX_OBSERVATION_TOKEN_BUDGET,
+    MAX_PINNED_BYTES_LIMIT,
+    MAX_PINNED_LINES_LIMIT,
+    MAX_TAIL_TOKEN_BUDGET,
     UNTRUSTED_CONTENT_TRUST_TAG,
+    build_context_config,
     collect_stats,
     compile_context,
     serialize_block,
@@ -32,7 +37,6 @@ from mnemocore.agent_memory import (
     DEFAULT_MAX_PINNED_LINES,
     AgentMemory,
     AgentMemoryError,
-    CacheStableContextConfig,
     MemoryKind,
     MemoryScope,
     OutcomeSource,
@@ -60,11 +64,6 @@ MAX_CONFIGURABLE_PAYLOAD_BYTES = 64 * 1024 * 1024
 MAX_HEADER_BYTES = 16_384
 MAX_DRAIN_BYTES = 2 * 1024 * 1024
 MAX_APPROVED_FILE_BYTES = 5 * 1024 * 1024
-
-_MAX_PINNED_BYTES_LIMIT = 1_000_000
-_MAX_PINNED_LINES_LIMIT = 10_000
-_MAX_OBSERVATION_TOKEN_BUDGET = 500_000
-_MAX_TAIL_TOKEN_BUDGET = 500_000
 
 DEFAULT_DB_PATH = "mnemocore_v3.db"
 PROTOCOL_VERSION = "2024-11-05"
@@ -551,28 +550,28 @@ def _tool_definitions(
                     "max_pinned_bytes": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_PINNED_BYTES_LIMIT,
+                        "maximum": MAX_PINNED_BYTES_LIMIT,
                         "default": DEFAULT_MAX_PINNED_BYTES,
                         "description": "Maximum UTF-8 bytes for pinned core blocks.",
                     },
                     "max_pinned_lines": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_PINNED_LINES_LIMIT,
+                        "maximum": MAX_PINNED_LINES_LIMIT,
                         "default": DEFAULT_MAX_PINNED_LINES,
                         "description": "Maximum lines for pinned core blocks.",
                     },
                     "observation_token_budget": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_OBSERVATION_TOKEN_BUDGET,
+                        "maximum": MAX_OBSERVATION_TOKEN_BUDGET,
                         "default": 4000,
                         "description": "Token budget for the append-only observation prefix.",
                     },
                     "tail_token_budget": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_TAIL_TOKEN_BUDGET,
+                        "maximum": MAX_TAIL_TOKEN_BUDGET,
                         "default": 1000,
                         "description": "Token budget for the dynamic per-turn tail.",
                     },
@@ -1138,36 +1137,7 @@ class V3StdioMCPServer:
             ):
                 raise ValueError("'limit' must be an integer between 1 and 100")
 
-            def _opt_pos_int(arg_name: str, default: int, max_value: int) -> int:
-                raw_val = arguments.get(arg_name, default)
-                if (
-                    isinstance(raw_val, bool)
-                    or not isinstance(raw_val, int)
-                    or not 1 <= raw_val <= max_value
-                ):
-                    raise ValueError(
-                        f"{arg_name!r} must be an integer between 1 and {max_value}"
-                    )
-                return raw_val
-
-            cfg = CacheStableContextConfig(
-                max_pinned_bytes=_opt_pos_int(
-                    "max_pinned_bytes",
-                    DEFAULT_MAX_PINNED_BYTES,
-                    _MAX_PINNED_BYTES_LIMIT,
-                ),
-                max_pinned_lines=_opt_pos_int(
-                    "max_pinned_lines",
-                    DEFAULT_MAX_PINNED_LINES,
-                    _MAX_PINNED_LINES_LIMIT,
-                ),
-                observation_token_budget=_opt_pos_int(
-                    "observation_token_budget", 4000, _MAX_OBSERVATION_TOKEN_BUDGET
-                ),
-                tail_token_budget=_opt_pos_int(
-                    "tail_token_budget", 1000, _MAX_TAIL_TOKEN_BUDGET
-                ),
-            )
+            cfg = build_context_config(arguments)
             compiled = await compile_context(
                 self._memory,
                 self._scope,

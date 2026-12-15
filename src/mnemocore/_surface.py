@@ -43,6 +43,17 @@ if TYPE_CHECKING:
 UNTRUSTED_CONTENT_TRUST_TAG = "untrusted-stored-content"
 DEFAULT_PAGE_SIZE = 1000
 
+MAX_PINNED_BYTES_LIMIT = 1_000_000
+MAX_PINNED_LINES_LIMIT = 10_000
+MAX_OBSERVATION_TOKEN_BUDGET = 500_000
+MAX_TAIL_TOKEN_BUDGET = 500_000
+_CONTEXT_CONFIG_LIMITS = (
+    ("max_pinned_bytes", MAX_PINNED_BYTES_LIMIT),
+    ("max_pinned_lines", MAX_PINNED_LINES_LIMIT),
+    ("observation_token_budget", MAX_OBSERVATION_TOKEN_BUDGET),
+    ("tail_token_budget", MAX_TAIL_TOKEN_BUDGET),
+)
+
 _T = TypeVar("_T")
 
 
@@ -252,6 +263,26 @@ async def collect_stats(memory: AgentMemory, scope: MemoryScope) -> dict[str, An
         "by_status": by_status,
         "active_by_kind": active_by_kind,
     }
+
+
+def build_context_config(arguments: Mapping[str, Any]) -> CacheStableContextConfig:
+    """Build a bounded ``CacheStableContextConfig`` from optional overrides.
+
+    Absent keys keep the library defaults; present keys must be integers in
+    ``1..limit``.  Shared by the MCP tool arguments and the CLI flags.
+    """
+    defaults = CacheStableContextConfig()
+    values: dict[str, Any] = {}
+    for field, max_value in _CONTEXT_CONFIG_LIMITS:
+        raw = arguments.get(field, getattr(defaults, field))
+        if (
+            isinstance(raw, bool)
+            or not isinstance(raw, int)
+            or not 1 <= raw <= max_value
+        ):
+            raise ValueError(f"{field!r} must be an integer between 1 and {max_value}")
+        values[field] = raw
+    return CacheStableContextConfig(**values)
 
 
 async def compile_context(

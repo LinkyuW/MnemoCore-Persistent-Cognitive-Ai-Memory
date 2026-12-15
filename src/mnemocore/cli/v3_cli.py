@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
 from mnemocore._surface import (
+    build_context_config,
     collect_stats_sync,
     compile_context,
     list_all_sync,
@@ -26,12 +27,12 @@ from mnemocore._surface import (
     serialize_recall_hit,
     serialize_record,
     serialize_scope,
+    validate_identifier_text,
 )
 from mnemocore._version import __version__
 from mnemocore.agent_memory import (
     AgentMemoryError,
     BundleError,
-    CacheStableContextConfig,
     MemoryKind,
     MemoryScope,
     MemoryStatus,
@@ -451,6 +452,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=10,
         help="Maximum dynamic tail hits when --query is set (default: 10).",
     )
+    p_compile.add_argument(
+        "--model",
+        default=None,
+        help="Optional caller model ID; records hidden for it are excluded.",
+    )
+    for _flag, _label in (
+        ("max-pinned-bytes", "UTF-8 bytes for pinned core blocks"),
+        ("max-pinned-lines", "lines for pinned core blocks"),
+        ("observation-token-budget", "token budget for the observation prefix"),
+        ("tail-token-budget", "token budget for the dynamic tail"),
+    ):
+        p_compile.add_argument(
+            f"--{_flag}",
+            type=int,
+            default=None,
+            help=f"Maximum {_label} (default: library default).",
+        )
 
     p_quarantine = subparsers.add_parser(
         "quarantine",
@@ -1111,15 +1129,32 @@ def main(
         if args.command == "compile-context":
             if not 1 <= args.limit <= _MAX_LIMIT:
                 raise ValueError(f"--limit must be between 1 and {_MAX_LIMIT}")
+            model_id = (
+                None
+                if args.model is None
+                else validate_identifier_text(args.model, "--model")
+            )
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
                 compiled = run_sync(
                     memory,
                     lambda client: compile_context(
                         client,
                         scope,
-                        config=CacheStableContextConfig(),
+                        config=build_context_config(
+                            {
+                                key: getattr(args, key)
+                                for key in (
+                                    "max_pinned_bytes",
+                                    "max_pinned_lines",
+                                    "observation_token_budget",
+                                    "tail_token_budget",
+                                )
+                                if getattr(args, key) is not None
+                            }
+                        ),
                         query=args.query,
                         limit=args.limit,
+                        model_id=model_id,
                     ),
                 )
             _emit(

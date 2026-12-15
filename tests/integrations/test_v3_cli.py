@@ -847,3 +847,81 @@ def test_cli_rejects_memory_db_path_cleanly(tmp_path: Path) -> None:
     rc2 = main(["stats", "--db", ":memory:"], stdout=io.StringIO(), stderr=err_buf2)
     assert rc2 == 1
     assert ":memory:" in err_buf2.getvalue()
+
+
+def _run_cli_json(db_path: Path, *argv: str) -> tuple[int, dict, str]:
+    out, err = io.StringIO(), io.StringIO()
+    rc = main(
+        ["--db", str(db_path), "--workspace", "proj", "--json", *argv],
+        stdout=out,
+        stderr=err,
+    )
+    return rc, (json.loads(out.getvalue()) if rc == 0 else {}), err.getvalue()
+
+
+def test_cli_compile_context_shares_mcp_options_and_output(tmp_path: Path) -> None:
+    import asyncio
+
+    from mnemocore.agent_memory import (
+        MemoryKind,
+        MemoryScope,
+        OutcomeSource,
+        SyncAgentMemory,
+    )
+    from mnemocore.mcp.v3_stdio import V3StdioMCPServer
+
+    db_path = tmp_path / "ctx.db"
+    scope = MemoryScope(
+        tenant_id="local", user_id="default", agent_id="default", project_id="proj"
+    )
+    with SyncAgentMemory.open(db_path, scope=scope) as memory:
+        harmful = memory.remember("Stale deploy trick for postgres.", kind=MemoryKind.FACT)
+        memory.remember("Port 5432 is the primary postgres.", kind=MemoryKind.FACT)
+        for index in (1, 2):
+            memory.record_outcome(
+                harmful.id,
+                f"t-{index}",
+                -1.0,
+                source=OutcomeSource.COUNTERFACTUAL,
+                model_id="model-b",
+            )
+
+    def _mcp(model_id: str | None, arguments: dict) -> dict:
+        async def _go() -> dict:
+            server = await V3StdioMCPServer.open(
+                db_path, scope=scope, model_id=model_id
+            )
+            try:
+                payload = await server.call_tool(
+                    "memory_compile_cache_context", arguments
+                )
+            finally:
+                await server.close()
+            return {k: v for k, v in payload.items() if k not in ("scope", "trust")}
+
+        return asyncio.run(_go())
+
+    # Default CLI output is unchanged and identical to the MCP tool defaults.
+    rc, plain, err = _run_cli_json(db_path, "compile-context", "--query", "postgres")
+    assert rc == 0, err
+    assert "Stale deploy trick" in plain["full_prompt"]
+    assert plain == _mcp(None, {"query": "postgres"})
+
+    # --model applies the same per-model hiding as the MCP --model flag.
+    rc, hidden, err = _run_cli_json(
+        db_path, "compile-context", "--query", "postgres", "--model", "model-b"
+    )
+    assert rc == 0, err
+    assert "Stale deploy trick" not in hidden["full_prompt"]
+    assert "Port 5432" in hidden["full_prompt"]
+    assert hidden == _mcp("model-b", {"query": "postgres"})
+
+    # Config flags use the shared bounds.
+    rc, tuned, err = _run_cli_json(
+        db_path, "compile-context", "--tail-token-budget", "50", "--max-pinned-lines", "5"
+    )
+    assert rc == 0, err
+    assert tuned == _mcp(None, {"tail_token_budget": 50, "max_pinned_lines": 5})
+    rc, _, err = _run_cli_json(db_path, "compile-context", "--max-pinned-bytes", "0")
+    assert rc == 1
+    assert "'max_pinned_bytes' must be an integer between 1 and" in err
