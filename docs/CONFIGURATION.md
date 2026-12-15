@@ -57,15 +57,17 @@ decay = DecayConfig.kind_aware(
 
 `DEFAULT_KIND_HALF_LIVES_DAYS`:
 
-| `MemoryKind` | Half-Life (days) | Behavior |
-| --- | ---: | --- |
-| `observation` | `14.0` | Rapid decay for transient observations |
-| `episode` | `21.0` | Short-to-medium episodic half-life |
-| `summary` | `45.0` | Moderate retention for distilled summaries |
-| `fact` | `90.0` | Durable factual knowledge |
-| `decision` | `90.0` | Durable architectural/policy decisions |
-| `procedure` | `180.0` | Long-lived operational runbooks |
-| `preference` | `None` | Zero decay (`1.0` multiplier regardless of age) |
+<!-- BEGIN GENERATED: decay-half-lives -->
+| `MemoryKind` | Half-life (days) |
+| --- | --- |
+| `observation` | 14.0 |
+| `episode` | 21.0 |
+| `summary` | 45.0 |
+| `decision` | 90.0 |
+| `fact` | 90.0 |
+| `procedure` | 180.0 |
+| `preference` | none (zero decay) |
+<!-- END GENERATED: decay-half-lives -->
 
 ---
 
@@ -157,6 +159,28 @@ There is **no `.env` loader**: nothing under `src/mnemocore` reads a `.env` file
 | *(name you choose)* | `mnemocore-v3 export` / `import --signing-key-env VAR` | Holds the HMAC-SHA256 bundle signing key. The docs use `MNEMOCORE_BUNDLE_KEY` by convention; the CLI fails if the named variable is unset or empty. |
 
 On Windows, `SystemRoot` is also read to locate system tools when restricting file permissions. It is an OS variable, not a MnemoCore setting. See [DREAM.md](DREAM.md) for the dream switch matrix and [CLI.md](CLI.md) for bundle signing.
+
+---
+
+## Reference Constants
+
+User-visible defaults and limits, read from code by `scripts/docs/gen_reference.py` and verified in CI:
+
+<!-- BEGIN GENERATED: constants -->
+| Constant | Value | Source |
+| --- | --- | --- |
+| `BinaryHDV` width | 256 bits | `BinaryHDV.bits` |
+| SQLite schema version | 3 | `agent_memory.schema.SCHEMA_VERSION` |
+| Default database path (`mnemocore-v3`, `mnemocore-mcp`) | `mnemocore_v3.db` | `mcp.v3_stdio.DEFAULT_DB_PATH` |
+| Candidate budget (default / maximum) | 5000 / 10000 | `hybrid.runtime.DEFAULT_CANDIDATE_BUDGET`, `MAX_CANDIDATE_BUDGET` |
+| Maximum JSON-RPC payload (default) | 1048576 bytes | `mcp.v3_stdio.MAX_PAYLOAD_BYTES` |
+| `compile_context` token budget (default) | 1200 | `AgentMemory.compile_context(token_budget=...)` |
+| Cache-stable context defaults | `max_pinned_bytes=25600`, `max_pinned_lines=200`, `observation_token_budget=4000`, `tail_token_budget=1000` | `CacheStableContextConfig` |
+| Assisted review budget defaults | `max_notes=30`, `max_input_tokens=6000`, `max_output_tokens=1200`, `max_reviews_per_session=2`, `batch_ttl_seconds=300` | `ReviewBudget` |
+| Decay defaults (fallback half-life in days, floor, access boost) | `half_life_days=30.0`, `floor=0.3`, `access_boost=0.1` | `DecayConfig` |
+| Kind-aware decay half-lives in days (`DecayConfig.kind_aware()`) | `observation=14.0`, `episode=21.0`, `summary=45.0`, `decision=90.0`, `fact=90.0`, `procedure=180.0`, `preference=none` | `DEFAULT_KIND_HALF_LIVES_DAYS` |
+| `SourceTrust` order (lowest to highest) | `EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` = `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT` | `SourceTrust.rank` |
+<!-- END GENERATED: constants -->
 
 ---
 

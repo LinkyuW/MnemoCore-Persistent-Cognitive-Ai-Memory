@@ -8,6 +8,7 @@ engine keeps `dependencies = []`; the release workflow runs exactly one of them
 | --- | --- | --- |
 | `ops/agent_memory_release_smoke.py` | Pre-publish smoke test invoked by `.github/workflows/release-publish.yml`: exercises the released entry points without installing extra packages. | stdlib |
 | `ops/check_links.py` | Resolves every relative Markdown link offline; exits non-zero on a broken target. | stdlib |
+| `docs/gen_reference.py` | Generates the MCP tool list, CLI command table, key constants, and SQLite schema tables inside Markdown from code (`PYTHONPATH=src python scripts/docs/gen_reference.py`); `--check` exits 1 with a diff when docs are stale. Run in the CI lint job and `tests/deployment/test_docs_generated.py`. | stdlib |
 
 ## Removed in the 2026-12 hygiene pass
 

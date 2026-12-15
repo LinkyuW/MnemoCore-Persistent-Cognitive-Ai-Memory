@@ -33,7 +33,7 @@ Open via `await AgentMemory.open(path, scope=scope)` or `SyncAgentMemory.open(pa
 - `CacheStableContextCompiler(config=None)`
 
 ### Provenance & Admission (`provenance.py`, `admission.py`)
-- `SourceTrust`: `EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` / `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT`.
+- `SourceTrust`: <!-- BEGIN GENERATED: source-trust-order -->`EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` = `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT`<!-- END GENERATED: source-trust-order -->.
 - `Provenance`, `derive_provenance`, `extract_provenance`, `extract_trust`, `compute_blast_radius`.
 - `AdmissionConfig`, `AdmissionFilter`, `AdmissionDecision`, `AdmissionResult`, `admit_or_skip(memory, scope, content, *, kind=OBSERVATION, metadata=None, idempotency_key=None, confidence=1.0, observed_at=None, valid_from=None, valid_to=None, admission_filter=None, config=None) -> AdmissionResult`. `AdmissionConfig` also carries the opt-in write-time contradiction fields `detect_contradictions`, `auto_supersede`, `contradiction_candidate_limit`, `contradiction_min_confidence` (see [CONFIGURATION.md](CONFIGURATION.md)); results surface them as `AdmissionDecision.contradiction_ids` / `superseded_ids`.
 

@@ -65,7 +65,7 @@ await mem.restore(suspect_id, reason="verified against primary source")
 ```
 
 - **Strict partitioning**: `QUARANTINED` records are excluded from default `get()` (use `include_quarantined=True` for forensics), `recall()`, `list()`, `export_bundle()`, `remember_derived()`, `MemoryReviewSession`, `compile_cache_stable_context()`, and `memory_fts` rebuilds.
-- **Monotonic trust anti-laundering**: `remember_derived()` / `derive_provenance()` enforces the minimum `SourceTrust` rank across all parents (`EXTERNAL_UNTRUSTED < TOOL_OUTPUT == DERIVED_SUMMARY < VERIFIED_CODE < USER_DIRECT`), preventing untrusted content from being promoted via summarization.
+- **Monotonic trust anti-laundering**: `remember_derived()` / `derive_provenance()` enforces the minimum `SourceTrust` rank across all parents (<!-- BEGIN GENERATED: source-trust-order -->`EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` = `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT`<!-- END GENERATED: source-trust-order -->), preventing untrusted content from being promoted via summarization.
 
 ---
 

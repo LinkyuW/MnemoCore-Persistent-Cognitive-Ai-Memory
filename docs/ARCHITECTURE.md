@@ -79,13 +79,47 @@ Derived retrieval state is kept out of the authoritative database in a co-locate
 
 Read-only callers (`mnemocore-mcp` without `--allow-write`) never mutate the sidecar and degrade cleanly when it does not exist. `erase()` also scrubs the sidecar, so cryptographically erased content does not survive in derived projections. See [DEPLOYMENT.md](DEPLOYMENT.md) for backup guidance.
 
+### Generated Schema Reference
+
+Authoritative table and column lists, generated from a freshly created database by `scripts/docs/gen_reference.py` and verified in CI:
+
+<!-- BEGIN GENERATED: schema-tables -->
+**Main database** (`SCHEMA_VERSION = 3`, FTS5 shadow tables omitted):
+
+| Table | Kind | Columns |
+| --- | --- | --- |
+| `audit_journal` | table | `scope_key`, `seq`, `entry_id`, `event_type`, `memory_id`, `commitment`, `payload_json`, `prev_hash`, `entry_hash`, `created_at` |
+| `memories` | table | `id`, `scope_key`, `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`, `kind`, `content`, `metadata_json`, `status`, `confidence`, `observed_at`, `valid_from`, `valid_to`, `created_at`, `updated_at` |
+| `memory_block_owners` | table (optional, created on first use) | `scope_key`, `label`, `owner_agent_id`, `updated_at` |
+| `memory_blocks` | table | `scope_key`, `label`, `value`, `description`, `char_limit`, `read_only`, `version`, `updated_at` |
+| `memory_commitments` | table | `memory_id`, `scope_key`, `content_salt`, `content_hash`, `metadata_hash`, `status`, `created_at` |
+| `memory_events` | table | `id`, `memory_id`, `scope_key`, `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`, `event_type`, `payload_json`, `idempotency_key`, `occurred_at`, `created_at` |
+| `memory_evidence` | table | `memory_id`, `source_memory_id`, `event_id`, `scope_key`, `relation`, `created_at` |
+| `memory_fts` | FTS5 virtual table | `memory_id`, `content` |
+| `memory_history` | table | `id`, `memory_id`, `event_id`, `action`, `status`, `details_json`, `created_at` |
+| `memory_lifecycle` | table | `memory_id`, `scope_key`, `status`, `known_from`, `known_to`, `valid_from`, `valid_to`, `event_id`, `created_at` |
+| `memory_outcome_observations` | table | `id`, `scope_key`, `memory_id`, `task_id`, `outcome`, `source`, `situation_key`, `model_id`, `agent_id`, `weight`, `verdict_json`, `idempotency_key`, `created_at` |
+| `memory_relations` | table | `id`, `scope_key`, `source_id`, `target_id`, `relation_type`, `valid_from`, `valid_to`, `confidence`, `event_id`, `created_at` |
+| `memory_utility` | table | `memory_id`, `scope_key`, `alpha`, `beta`, `neutral_count`, `helped_count`, `harmed_count`, `distinct_harmful_tasks`, `retrieval_count`, `last_outcome_at`, `retired`, `retired_reason`, `dormant`, `unretired_at`, `updated_at` |
+| `memory_utility_context` | table | `memory_id`, `scope_key`, `situation_key`, `model_id`, `agent_id`, `alpha`, `beta`, `helped_count`, `harmed_count`, `neutral_count`, `distinct_harmful_tasks`, `hidden`, `unretired_at`, `updated_at` |
+
+**Hybrid projection sidecar** (`<db>.hybrid.db`, rebuildable):
+
+| Table | Kind | Columns |
+| --- | --- | --- |
+| `graph_edges` | table | `scope_key`, `source_id`, `target_id`, `relation_type`, `confidence`, `valid_from`, `valid_to`, `created_at` |
+| `graph_nodes` | table | `scope_key`, `memory_id`, `updated_at`, `content_sha256`, `status`, `observed_at`, `created_at`, `valid_from`, `valid_to`, `session_id`, `entities_json`, `hdv_hex` |
+| `projection_meta` | table | `scope_key`, `watermark_event_seq`, `watermark_active_count`, `watermark_updated_at` |
+| `quantized_embeddings` | table | `scope_key`, `memory_id`, `updated_at`, `content_sha256`, `embedder_id`, `dim`, `is_zero_norm`, `binary_blob`, `float_blob` |
+<!-- END GENERATED: schema-tables -->
+
 ### Exact `MemoryScope` Isolation
 
 Every query, index, and trigger enforces exact `scope_key` boundaries (`tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`):
 
 - **SQL-level partitioning**: All reads (`get`, `recall`, `list`, `history`, `stats`, `compile-context`, `export`) filter explicitly by `scope_key`.
 - **SQLite trigger guards**: `trg_memory_utility_scope_*`, `trg_memory_utility_context_scope_*`, and `trg_memory_outcome_scope_*` abort cross-scope inserts/updates with `sqlite3.IntegrityError`.
-- **Scoped caches & indexes**: `ScopedFTSIndex` and `ScopedHDVCache` isolate both lexical postings and 256-bit `BinaryHDV` vectors strictly per `scope_key` so foreign-scope content never leaks across tenant/user/agent/project boundaries.
+- **Scoped caches & indexes**: `ScopedFTSIndex` and `ScopedHDVCache` isolate both lexical postings and <!-- BEGIN GENERATED: hdv-bits -->256<!-- END GENERATED: hdv-bits -->-bit `BinaryHDV` vectors strictly per `scope_key` so foreign-scope content never leaks across tenant/user/agent/project boundaries.
 
 ---
 

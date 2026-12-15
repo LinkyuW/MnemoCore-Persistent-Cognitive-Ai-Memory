@@ -22,6 +22,36 @@ python -m mnemocore.cli.v3_cli --help
 
 ---
 
+## Command Overview
+
+<!-- BEGIN GENERATED: cli-commands -->
+| Command | Arguments and options | Description |
+| --- | --- | --- |
+| `mnemocore-v3 remember` | `<content>` `--kind` `--confidence` `--metadata` `--idempotency-key` | Persist a new memory. |
+| `mnemocore-v3 recall` | `<query>` `--limit` `--kind` | Search memories using hybrid lexical + HDV retrieval. |
+| `mnemocore-v3 history` | `<memory_id>` | Show audit/event history for a memory ID. |
+| `mnemocore-v3 stats` | - | Show memory counts by status and kind for the bound scope. |
+| `mnemocore-v3 mcp` | `--allow-write` `--allow-export` `--model` `--admission` `--memory-review` `--review-approved-ids` `--review-approved-file` `--review-max-notes` `--review-max-input-tokens` `--review-max-output-tokens` `--review-max-per-session` `--candidate-budget` `--max-payload-bytes` | Run the zero-daemon v3 stdio MCP server. |
+| `mnemocore-v3 verify` | - | Verify the SHA-256 hash-chained audit journal for the scope. |
+| `mnemocore-v3 manifest` | - | Emit the content-free self-hashing store manifest. |
+| `mnemocore-v3 dream` | `--similarity` `--batch-size` `--max-clusters` `--max-usd` `--model` `--include-superseded` | Plan a bounded, offline memory-dreaming pass (no model calls). |
+| `mnemocore-v3 onboard` | `--answers` `--apply` | Plan or apply guided scope onboarding (dry-run by default). |
+| `mnemocore-v3 export` | `--output` `--no-blocks` `--no-utility` `--allow-secrets` `--signing-key-env` | Export a portable hash-verified memory bundle. |
+| `mnemocore-v3 import` | `<bundle_path>` `--trust-ledger` `--allow-rescope` `--signing-key-env` | Verify and import a portable memory bundle into the scope. |
+| `mnemocore-v3 blocks` | - | Manage pinned core memory blocks in the bound scope. |
+| `mnemocore-v3 blocks list` | - | List pinned memory blocks. |
+| `mnemocore-v3 blocks set` | `<label>` `<value>` `--description` `--char-limit` `--read-only` | Create or replace a pinned block. |
+| `mnemocore-v3 blocks append` | `<label>` `<text>` `--expected-version` | Append text to an existing mutable pinned block. |
+| `mnemocore-v3 compile-context` | `--query` `--limit` `--model` `--max-pinned-bytes` `--max-pinned-lines` `--observation-token-budget` `--tail-token-budget` | Compile a prompt-cache-stable context from blocks, active records, and optional query. |
+| `mnemocore-v3 quarantine` | `<memory_id>` `--reason` | Quarantine an active memory record from default recall, export, and review. |
+| `mnemocore-v3 restore` | `<memory_id>` `--reason` | Restore a quarantined memory record back to active status. |
+| `mnemocore-v3 trace-downstream` | `<memory_id>` | Trace all memories transitively derived from a root memory ID. |
+
+Scope and output options (`--db`, `--tenant`, `--user`, `--agent`, `--workspace`, `--json`) apply to every command and are omitted from the options column.
+<!-- END GENERATED: cli-commands -->
+
+---
+
 ## Global & Scope Options
 
 All scope and output flags may be placed before or after the subcommand. `mnemocore-v3` and `mnemocore-mcp` share the same defaults so CLI and MCP invocations operate on the exact same `MemoryScope`.

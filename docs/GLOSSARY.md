@@ -20,7 +20,7 @@
 
 | Term | Definition |
 | --- | --- |
-| **`BinaryHDV`** | Pure-stdlib deterministic 256-bit binary hypervector encoder hashing tokens and character trigrams via SHA-256 majority voting. Similarity is normalized Hamming similarity (`1 - (a ^ b).bit_count() / 256`). |
+| **`BinaryHDV`** | Pure-stdlib deterministic <!-- BEGIN GENERATED: hdv-bits -->256<!-- END GENERATED: hdv-bits -->-bit binary hypervector encoder hashing tokens and character trigrams via SHA-256 majority voting. Similarity is normalized Hamming similarity (`1 - (a ^ b).bit_count() / 256`). |
 | **`ScopedHDVCache`** | Bounded per-scope LRU cache of precomputed `BinaryHDV` vectors keyed by `(record.id, record.updated_at, content_sha256, encoder_version)`. Used by both `HybridRetriever` and `HybridMemoryRuntime` with strict `ExactScopeError` isolation. |
 | **`ScopedFTSIndex`** | Rebuildable per-scope SQLite FTS5 BM25 lexical index with an automatic pure-Python Okapi BM25 fallback when SQLite is built without `fts5`. |
 | **Abstention Gate (`AbstentionConfig`)** | Channel-specific score-shape abstention that separates raw evidence sufficiency from utility reranking so weak or unanswerable queries abstain cleanly and weak candidates can never outrank valid ones. |
@@ -29,7 +29,7 @@
 | **Prompt-Cache-Stable Context Compiler (`CacheStableContextCompiler`)** | Deterministic context builder (`compile_cache_stable_context()`) that places pinned blocks (bounded by `max_pinned_bytes` / `max_pinned_lines`) and canonical active memories into an append-only prefix before a cache breakpoint, keeping dynamic per-turn retrieval hits in the tail to maximize LLM prompt-cache hit rates. |
 | **Bitemporal PPR (`bitemporal_ppr()`)** | Scope-locked, time-bounded Personalized PageRank over memory relation graphs excluding invalidation edges (`supersedes`, `contradicts`) and reconstructing minimum-hop provenance paths. |
 | **Zero-LLM Graph Builder (`graph_builder`)** | Pure-stdlib entity extractor (`extract_entities()`, Unicode-aware) and associative edge builder (`infer_associative_edges()`) emitting IDF-weighted `co_entity`, chronological session `follows`, and BinaryHDV `similar_to` edges bounded by `max_edges_per_node` and `max_entity_df_ratio`. |
-| **Kind-Aware Decay (`DecayConfig.kind_aware()`)** | Opt-in soft recency and access-aware score multiplier floored at `0.3` with per-`MemoryKind` half-lives (`observation` 14 days, `episode` 21, `summary` 45, `fact` 90, `decision` 90, `procedure` 180). Only `preference` is non-decaying. See [CONFIGURATION.md](CONFIGURATION.md#2-kind-aware-ebbinghaus-decay-decayconfig). |
+| **Kind-Aware Decay (`DecayConfig.kind_aware()`)** | Opt-in soft recency and access-aware score multiplier floored at `0.3` with per-`MemoryKind` half-lives (<!-- BEGIN GENERATED: decay-half-lives-inline -->`observation` 14.0 days, `episode` 21.0 days, `summary` 45.0 days, `decision` 90.0 days, `fact` 90.0 days, `procedure` 180.0 days<!-- END GENERATED: decay-half-lives-inline -->). Only <!-- BEGIN GENERATED: zero-decay-kinds -->`preference`<!-- END GENERATED: zero-decay-kinds --> is non-decaying. See [CONFIGURATION.md](CONFIGURATION.md#2-kind-aware-ebbinghaus-decay-decayconfig). |
 
 ---
 
@@ -37,7 +37,7 @@
 
 | Term | Definition |
 | --- | --- |
-| **`SourceTrust`** | Ordered provenance trust tier attached to memories, from least to most trusted: `external_untrusted` < `tool_output` = `derived_summary` < `verified_code` < `user_direct` (`tool_output` and `derived_summary` share rank 2). Governs taint tracking and blast-radius auditing. |
+| **`SourceTrust`** | Ordered provenance trust tier attached to memories, from least to most trusted: <!-- BEGIN GENERATED: source-trust-order -->`EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` = `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT`<!-- END GENERATED: source-trust-order --> (`=` marks tiers that share a rank). Governs taint tracking and blast-radius auditing. |
 | **Monotonic Taint Propagation** | Invariant enforced by `remember_derived()`: a derived memory's effective trust can never exceed the minimum `SourceTrust` of its source memories, preventing untrusted external content from being laundered into high-trust facts. |
 | **Quarantine (`quarantine()` / `restore()`)** | Reversible containment status (`MemoryStatus.QUARANTINED`) that immediately excludes a suspect record from default recall, `HybridMemoryRuntime`, bundle export, and assisted review without erasing its audit history. |
 | **`DownstreamBlastRadius` (`trace_downstream()`)** | Structured lineage report listing every memory transitively derived from a suspect root memory ID so operators can inspect and quarantine affected downstream summaries. |

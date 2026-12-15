@@ -49,6 +49,9 @@ jobs:
       - name: Check Markdown links
         run: python scripts/ops/check_links.py
 
+      - name: Check generated documentation blocks
+        run: PYTHONPATH=src python scripts/docs/gen_reference.py --check
+
   # ===========================================================================
   # TEST LANE - MnemoCore v3 Suite (Zero-Dep Core + Hybrid + API + Adapters)
   # ===========================================================================
