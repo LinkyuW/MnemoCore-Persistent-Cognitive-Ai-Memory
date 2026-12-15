@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.2] - 2026-12-15
+
+### Fixed
+- **Official MCP Registry compatibility**: Added PyPI ownership marker (`mcp-name: io.github.RobinALG87/mnemocore-mcp`) to `README.md`, matched exact GitHub namespace casing (`io.github.RobinALG87/mnemocore-mcp`), and shortened `server.json` description to <=100 characters.
+
 ## [7.0.1] - 2026-12-15
 
 ### Changed

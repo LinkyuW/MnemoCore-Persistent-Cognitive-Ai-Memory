@@ -1,23 +1,23 @@
 {
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-10-17/server.schema.json",
-  "name": "io.github.robinalg87/mnemocore-mcp",
-  "description": "Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents. Read-only by default with opt-in --allow-write, --allow-export, and isolated --memory-review assisted mode.",
+  "name": "io.github.RobinALG87/mnemocore-mcp",
+  "description": "Local-first, zero-dep SQLite memory engine for AI agents. Read-only by default, bitemporal, stdio.",
   "repository": {
     "url": "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory",
     "source": "github"
   },
-  "version": "7.0.1",
+  "version": "7.0.2",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "mnemocore",
-      "version": "7.0.1",
+      "version": "7.0.2",
       "runtimeHint": "uvx",
       "runtimeArguments": [
         {
           "type": "named",
           "name": "--from",
-          "value": "mnemocore==7.0.1"
+          "value": "mnemocore==7.0.2"
         },
         {
           "type": "positional",
