@@ -36,6 +36,7 @@ from .contracts import (
 )
 from .fts_index import ScopedFTSIndex
 from .graph_builder import ScopedGraphIndex, infer_associative_edges
+from .multi_query import fuse_ranked_lists, normalize_reformulations
 from .planner import (
     RetrievalPlan,
     filter_records_by_temporal_plan,
@@ -943,6 +944,90 @@ class HybridMemoryRuntime:
         )
         return planned_response
 
+    async def recall_multi_query(
+        self,
+        scope: MemoryScope,
+        query: str,
+        *,
+        queries: Sequence[str] | None = None,
+        limit: int = 10,
+        hidden_memory_ids: AbstractSet[str] | None = None,
+        kind: MemoryKind | None = None,
+        reference_time: datetime | None = None,
+        abstention: AbstentionConfig | None = None,
+    ) -> PlannedRetrievalResponse:
+        """Retrieve with agent-supplied reformulations fused by reciprocal rank fusion.
+
+        ``query`` is the primary question; ``queries`` holds up to
+        ``MAX_REFORMULATIONS`` paraphrases or keyword queries written by the
+        calling agent.  Every query runs the normal :meth:`recall_with_plan`
+        pipeline with the same scope and filters.  Without usable reformulations
+        the call is exactly :meth:`recall_with_plan`.
+
+        The fused response abstains only when every query abstained; otherwise
+        abstaining queries are left out of the fusion.  Fused scores are
+        normalized RRF values (``score_kind`` ``rrf_normalized``).
+        """
+        extra = normalize_reformulations(query, queries)
+        if not extra:
+            return await self.recall_with_plan(
+                scope,
+                query,
+                limit=limit,
+                hidden_memory_ids=hidden_memory_ids,
+                kind=kind,
+                reference_time=reference_time,
+                abstention=abstention,
+            )
+        per_query_limit = min(max(limit * 3, limit), 100)
+        responses: list[PlannedRetrievalResponse] = []
+        for text in (query, *extra):
+            responses.append(
+                await self.recall_with_plan(
+                    scope,
+                    text,
+                    limit=per_query_limit,
+                    hidden_memory_ids=hidden_memory_ids,
+                    kind=kind,
+                    reference_time=reference_time,
+                    abstention=abstention,
+                )
+            )
+        primary = responses[0]
+        answering = [r for r in responses if not r.abstained]
+        candidate_count = sum(r.candidate_count for r in responses)
+        if not answering:
+            fused_response = PlannedRetrievalResponse(
+                results=primary.results[:limit],
+                plan=primary.plan,
+                abstained=True,
+                abstention=primary.abstention,
+                fts_backend=primary.fts_backend,
+                candidate_count=candidate_count,
+                ppr_hits=primary.ppr_hits,
+            )
+        else:
+            lead = answering[0]
+            fused_response = PlannedRetrievalResponse(
+                results=fuse_ranked_lists([r.results for r in answering], limit=limit),
+                plan=primary.plan,
+                abstained=False,
+                abstention=lead.abstention,
+                fts_backend=primary.fts_backend,
+                candidate_count=candidate_count,
+                ppr_hits=primary.ppr_hits,
+            )
+        self._last_retrieval_observability = RetrievalObservability(
+            candidate_count=candidate_count,
+            scoring_version=SCORING_VERSION,
+            abstained=fused_response.abstained,
+            abstention_reason=fused_response.abstention.reason,
+            intent=primary.plan.intent,
+            ppr_used=any(bool(r.ppr_hits) for r in responses),
+            fts_backend=primary.fts_backend,
+        )
+        return fused_response
+
     async def recall(
         self,
         scope: MemoryScope,
@@ -1234,6 +1319,32 @@ class SyncHybridMemoryRuntime:
                 reference_time=reference_time,
                 utility_scores=utility_scores,
                 utility_weight=utility_weight,
+                abstention=abstention,
+            )
+        )
+
+    def recall_multi_query(
+        self,
+        scope: MemoryScope,
+        query: str,
+        *,
+        queries: Sequence[str] | None = None,
+        limit: int = 10,
+        hidden_memory_ids: AbstractSet[str] | None = None,
+        kind: MemoryKind | None = None,
+        reference_time: datetime | None = None,
+        abstention: AbstentionConfig | None = None,
+    ) -> PlannedRetrievalResponse:
+        """Sync facade for :meth:`HybridMemoryRuntime.recall_multi_query`."""
+        return self._memory._run(
+            lambda: self._runtime.recall_multi_query(
+                scope,
+                query,
+                queries=queries,
+                limit=limit,
+                hidden_memory_ids=hidden_memory_ids,
+                kind=kind,
+                reference_time=reference_time,
                 abstention=abstention,
             )
         )

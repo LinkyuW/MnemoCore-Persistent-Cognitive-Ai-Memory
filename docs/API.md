@@ -82,7 +82,7 @@ Bounded, proposals-only memory consolidation; full contract and agent procedure 
 
 | Mode / Flag | Tool Name | Behavior |
 | --- | --- | --- |
-| **Read-only** *(default)* | `memory_search` | Hybrid recall in bound scope with pre-truncation `hidden_memory_ids` and optional `kind` filter. |
+| **Read-only** *(default)* | `memory_search` | Hybrid recall in bound scope with pre-truncation `hidden_memory_ids` and optional `kind` filter. Optional `queries` (up to 6 caller-written reformulations, 500 characters each, 2,000 in total) are fused with the primary query by reciprocal rank fusion (`score_kind: "rrf_normalized"`; abstains only if every query abstains). Optional `max_chars` (80-4,000) truncates each returned content (`content_truncated: true`). |
 | **Read-only** | `memory_get` | Fetch one record by `memory_id` (supports `include_forgotten`, `include_quarantined`). |
 | **Read-only** | `memory_history` | Return immutable audit history entries for `memory_id`. |
 | **Read-only** | `memory_stats` | Return counts by status and active kind for the bound scope. |

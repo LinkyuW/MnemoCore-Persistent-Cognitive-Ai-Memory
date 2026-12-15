@@ -2813,3 +2813,67 @@ def test_untrusted_content_length_is_fatal_because_the_body_cannot_be_skipped() 
         with pytest.raises(ProtocolParseError) as excinfo:
             read_framed_message(io.BytesIO(raw))
         assert excinfo.value.fatal is True, raw
+
+
+def _search_session(db_path: Path, calls: Sequence[Mapping[str, Any]]) -> list[dict]:
+    requests: list[dict[str, Any]] = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    ]
+    for index, arguments in enumerate(calls, start=2):
+        requests.append(
+            {
+                "jsonrpc": "2.0",
+                "id": index,
+                "method": "tools/call",
+                "params": {"name": "memory_search", "arguments": dict(arguments)},
+            }
+        )
+    stdout = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path)],
+            stdin=io.BytesIO(_encode_ndjson(requests)),
+            stdout=stdout,
+        )
+        == 0
+    )
+    return _decode_ndjson(stdout.getvalue())[1:]
+
+
+def test_memory_search_fuses_agent_reformulations_and_truncates(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "mq.db"
+    target = _seed_memory(
+        db_path,
+        content="I went fully vegan last spring, no animal products at all. " * 4,
+    )
+    _seed_memory(db_path, content="The quarterly offsite is in Lisbon this year.")
+
+    question = "What kind of meals should you avoid suggesting to me?"
+    plain, fused, short, bad = _search_session(
+        db_path,
+        [
+            {"query": question},
+            {"query": question, "queries": ["vegan diet animal products"]},
+            {"query": question, "queries": ["vegan"], "max_chars": 80},
+            {"query": question, "queries": [f"q{i}" for i in range(7)]},
+        ],
+    )
+
+    plain_ids = [r["id"] for r in plain["result"]["structuredContent"]["results"]]
+    assert target not in plain_ids
+    assert plain["result"]["structuredContent"].get("score_kind") == "hybrid"
+
+    payload = fused["result"]["structuredContent"]
+    assert payload["results"][0]["id"] == target
+    assert payload["score_kind"] == "rrf_normalized"
+    assert payload["query_count"] == 2
+    assert payload["trust"] == payload["results"][0]["trust"]
+
+    hit = short["result"]["structuredContent"]["results"][0]
+    assert len(hit["content"]) <= 80
+    assert hit["content"].endswith("…")
+    assert hit["content_truncated"] is True
+
+    assert bad["result"]["isError"] is True
