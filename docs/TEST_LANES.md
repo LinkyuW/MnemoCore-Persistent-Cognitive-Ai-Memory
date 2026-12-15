@@ -1,6 +1,6 @@
 # MnemoCore Test Lanes & CI Reference
 
-MnemoCore runs all required tests offline with zero external services (no Docker, Redis, Qdrant, or LLM API keys). Performance benchmarks live under `benchmarks/` and remain opt-in outside the default test run, except for the fast deterministic contract tests (`benchmarks/test_agent_memory_baseline.py`). The offline tests for the LongMemEval and LoCoMo harnesses (`benchmarks/test_public_eval_harness.py`) are not part of the CI `test-v3` command (see "Test counts" below).
+MnemoCore runs all required tests offline with zero external services (no Docker, Redis, Qdrant, or LLM API keys). Performance benchmarks live under `benchmarks/` and remain opt-in outside the default test run, except for the fast deterministic contract tests (`benchmarks/test_agent_memory_baseline.py`). The offline tests for the LongMemEval and LoCoMo harnesses (`benchmarks/test_public_eval_harness.py`) also run in CI.
 
 ---
 
@@ -11,7 +11,7 @@ Every push and pull request targeting `main` or `develop` runs the following req
 | Job | Scope | Commands |
 | --- | --- | --- |
 | **Lint & Format Check** (`lint`) | `src`, `tests` and `benchmarks` (Python 3.11, tools installed from the `dev` extra so CI, local runs and `.pre-commit-config.yaml` use the same versions) | `ruff check src tests benchmarks` (includes import sorting)<br>`ruff format --check --diff src tests benchmarks` (line length 88, hard gate)<br>`mypy` (configuration in `[tool.mypy]` in `pyproject.toml`)<br>`python scripts/ops/check_links.py` (offline relative Markdown link check)<br>`PYTHONPATH=src python scripts/docs/gen_reference.py --check` (generated documentation blocks match the code) |
-| **v3 Suite (Python 3.10, 3.11, 3.12, 3.13)** (`test-v3`) | Unit, integration, API, deployment, contract and Hypothesis property suite (**1,326 tests**, see "Test counts") with coverage (`fail_under = 80` from `[tool.coverage.report]`) | `pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py tests/test_binary_hdv_properties.py benchmarks/test_agent_memory_baseline.py --cov=src/mnemocore --cov-report=xml:coverage-v3.xml --tb=short -q` |
+| **v3 Suite (Python 3.10, 3.11, 3.12, 3.13)** (`test-v3`) | Unit, integration, API, deployment, contract and Hypothesis property suite (**1,364 tests**, see "Test counts") with coverage (`fail_under = 80` from `[tool.coverage.report]`) | `pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py tests/test_binary_hdv_properties.py benchmarks/test_agent_memory_baseline.py benchmarks/test_public_eval_harness.py --cov=src/mnemocore --cov-report=xml:coverage-v3.xml --tb=short -q` |
 | **Packaging smoke** (`packaging-smoke`) | Wheel and sdist build, sdist content check, clean-venv install of both, import surface and version check, entry points, PEP 561 `py.typed` marker. Folded into `ci.yml`; there is no separate packaging workflow. | `python -m build`, then in fresh virtualenvs: `pip install dist/*.whl` and `pip install dist/*.tar.gz`, `mnemocore-v3 --version`, `mnemocore-cli --version`, `mnemocore-mcp --help`, `py.typed` present |
 | **Security Scan** (`security`) | Static security analysis over `src/mnemocore` | `bandit -r src/mnemocore -ll --skip B101,B601,B608` |
 | **Build Status** (`build-status`) | Aggregated gate requiring `lint`, `test-v3`, `packaging-smoke` and `security` | Uploads `coverage-v3.xml` to Codecov and fails if any upstream job did not pass |
@@ -26,10 +26,9 @@ Counted with `pytest --collect-only -q` on Python 3.12.10 (2026-12-15):
 
 | Selection | Collected | Plus Hypothesis | Total |
 | --- | ---: | ---: | ---: |
-| CI `test-v3` command (above, `benchmarks/test_agent_memory_baseline.py` only) | 1,322 | 4 | **1,326** |
-| Full local selection (adds all of `benchmarks/`, including `benchmarks/test_public_eval_harness.py`) | 1,360 | 4 | **1,364** |
+| CI `test-v3` command (above) | 1,360 | 4 | **1,364** |
 
-The 4 Hypothesis property tests live in `tests/test_binary_hdv_properties.py`, which cannot be collected where `hypothesis` is not installed or blocked (see the Windows note below). The full local selection ran with `1359 passed, 1 skipped` (a POSIX-only permission test is skipped on Windows) in 101 s on Windows with `-p no:hypothesispytest`.
+The 4 Hypothesis property tests live in `tests/test_binary_hdv_properties.py`, which cannot be collected where `hypothesis` is not installed or blocked (see the Windows note below). The CI selection ran locally with `1359 passed, 1 skipped` (a POSIX-only permission test is skipped on Windows) in 101 s on Windows with `-p no:hypothesispytest`.
 
 ---
 
@@ -38,7 +37,7 @@ The 4 Hypothesis property tests live in `tests/test_binary_hdv_properties.py`, w
 ### Linux / macOS (bash / zsh)
 
 ```bash
-# CI-equivalent test suite (1,326 tests, including Hypothesis property tests)
+# CI-equivalent test suite (1,364 tests, including Hypothesis property tests)
 PYTHONPATH=src python -m pytest \
   tests/agent_memory \
   tests/hybrid \
@@ -48,12 +47,8 @@ PYTHONPATH=src python -m pytest \
   tests/test_version_contract.py \
   tests/test_binary_hdv_properties.py \
   benchmarks/test_agent_memory_baseline.py \
+  benchmarks/test_public_eval_harness.py \
   -q
-
-# Add the offline LongMemEval/LoCoMo harness tests (1,364 tests in total)
-PYTHONPATH=src python -m pytest \
-  tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment \
-  tests/test_version_contract.py tests/test_binary_hdv_properties.py benchmarks -q
 
 # Lint, format, types, links, generated docs (the CI lint job)
 ruff check src tests benchmarks
