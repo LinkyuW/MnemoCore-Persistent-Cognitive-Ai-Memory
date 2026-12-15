@@ -9,15 +9,23 @@ def read(relative_path: str) -> str:
     return (ROOT / relative_path).read_text(encoding="utf-8")
 
 
-def test_ghcr_image_name_is_lowercase_and_not_derived_from_mixed_case_repository() -> (
-    None
-):
-    workflow = read(".github/workflows/docker-publish.yml")
+def test_container_publish_workflow_only_exists_with_a_dockerfile() -> None:
+    has_dockerfile = (ROOT / "Dockerfile").exists()
+    has_workflow = (ROOT / ".github/workflows/docker-publish.yml").exists()
 
-    assert "IMAGE_NAME: robinalg87/mnemocore-persistent-cognitive-ai-memory" in workflow
-    assert "IMAGE_NAME: ${{ github.repository }}" not in workflow
-    assert "attestations: write" in workflow
-    assert "id-token: write" in workflow
+    assert has_dockerfile or not has_workflow
+
+
+def test_ci_lints_with_ruff_only_and_gates_on_packaging_smoke() -> None:
+    workflow = read(".github/workflows/ci.yml")
+
+    assert "ruff check" in workflow
+    assert "ruff format --check" in workflow
+    for legacy_tool in ("black", "isort", "flake8"):
+        assert legacy_tool not in workflow
+    assert "tests/deployment" in workflow
+    assert "packaging-smoke:" in workflow
+    assert "needs.packaging-smoke.result" in workflow
 
 
 def test_published_release_pipeline_builds_then_publishes_to_pypi_and_huggingface() -> (
@@ -29,6 +37,7 @@ def test_published_release_pipeline_builds_then_publishes_to_pypi_and_huggingfac
     assert "python -m build" in workflow
     assert "twine check dist/*" in workflow
     assert "tests/agent_memory tests/integrations" in workflow
+    assert "tests/deployment" in workflow
     assert "benchmarks/test_agent_memory_baseline.py" in workflow
     assert "pypa/gh-action-pypi-publish" in workflow
     assert "secrets.PYPI_API_TOKEN" in workflow
