@@ -33,7 +33,7 @@ import socket
 import ssl
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -366,21 +366,6 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def _validate_url(
-    url: str,
-    *,
-    allow_insecure_http: bool = False,
-    allow_private_hosts: bool = False,
-    loopback_only: bool = False,
-) -> None:
-    _parse_and_validate_url(
-        url,
-        allow_insecure_http=allow_insecure_http,
-        allow_private_hosts=allow_private_hosts,
-        loopback_only=loopback_only,
-    )
-
-
 def build_dreamer(
     settings: DreamSettings,
     *,
@@ -451,6 +436,21 @@ def resolve_model(
         remote,
         key=lambda profile: profile.usd_per_mtok_input + profile.usd_per_mtok_output,
     )
+
+
+def _with_retries(max_retries: int, request: Callable[[], str]) -> str:
+    """Run *request*, retrying retryable :class:`DreamProviderError` with backoff."""
+    last_error: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return request()
+        except DreamProviderError as error:
+            last_error = error
+            if not error.retryable:
+                break
+            if attempt < max_retries:
+                time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+    raise last_error or DreamProviderError("request failed")
 
 
 def _read_bounded_response(
@@ -668,36 +668,30 @@ class OpenAICompatibleDreamer:
             "response_format": {"type": "json_object"},
         }
         headers = {"Authorization": f"Bearer {self._resolved_key()}"}
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = _post_json(
-                    url,
-                    payload,
-                    headers=headers,
-                    timeout=self.timeout,
-                    allow_insecure_http=self.allow_insecure_http,
-                    allow_private_hosts=self.allow_private_hosts,
+
+        def _request() -> str:
+            response = _post_json(
+                url,
+                payload,
+                headers=headers,
+                timeout=self.timeout,
+                allow_insecure_http=self.allow_insecure_http,
+                allow_private_hosts=self.allow_private_hosts,
+            )
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise DreamProviderError("response has no choices", retryable=False)
+            message = (
+                choices[0].get("message") if isinstance(choices[0], dict) else None
+            )
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, str):
+                raise DreamProviderError(
+                    "response has no message content", retryable=False
                 )
-                choices = response.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    raise DreamProviderError("response has no choices", retryable=False)
-                message = (
-                    choices[0].get("message") if isinstance(choices[0], dict) else None
-                )
-                content = message.get("content") if isinstance(message, dict) else None
-                if not isinstance(content, str):
-                    raise DreamProviderError(
-                        "response has no message content", retryable=False
-                    )
-                return content
-            except DreamProviderError as error:
-                last_error = error
-                if not error.retryable:
-                    break
-                if attempt < self.max_retries:
-                    time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
-        raise last_error or DreamProviderError("request failed")
+            return content
+
+        return _with_retries(self.max_retries, _request)
 
 
 @dataclass
@@ -730,30 +724,24 @@ class OllamaDreamer:
                 "num_predict": int(max_output_tokens),
             },
         }
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = _post_json(
-                    url,
-                    payload,
-                    timeout=self.timeout,
-                    allow_insecure_http=True,
-                    allow_private_hosts=False,
-                    loopback_only=not self.allow_remote_host,
+
+        def _request() -> str:
+            response = _post_json(
+                url,
+                payload,
+                timeout=self.timeout,
+                allow_insecure_http=True,
+                allow_private_hosts=False,
+                loopback_only=not self.allow_remote_host,
+            )
+            content = response.get("response")
+            if not isinstance(content, str):
+                raise DreamProviderError(
+                    "ollama response has no 'response' text", retryable=False
                 )
-                content = response.get("response")
-                if not isinstance(content, str):
-                    raise DreamProviderError(
-                        "ollama response has no 'response' text", retryable=False
-                    )
-                return content
-            except DreamProviderError as error:
-                last_error = error
-                if not error.retryable:
-                    break
-                if attempt < self.max_retries:
-                    time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
-        raise last_error or DreamProviderError("request failed")
+            return content
+
+        return _with_retries(self.max_retries, _request)
 
 
 __all__ = [

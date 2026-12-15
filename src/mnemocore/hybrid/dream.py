@@ -1460,13 +1460,6 @@ def run_dream(
     )
 
 
-def chunks(items: Sequence[Any], size: int) -> list[tuple[Any, ...]]:
-    """Split *items* into deterministic batches of at most *size* elements."""
-    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
-        raise DreamError("size must be a positive integer")
-    return [tuple(items[index : index + size]) for index in range(0, len(items), size)]
-
-
 __all__ = [
     "CONFLICT_REASONS",
     "DEFAULT_BATCH_SIZE",
@@ -1497,7 +1490,6 @@ __all__ = [
     "PROPOSAL_OPS",
     "PROPOSAL_SCHEMA_HINT",
     "TRUE_VALUES",
-    "chunks",
     "estimate_dream_tokens",
     "plan_dream",
     "render_cluster_prompt",
