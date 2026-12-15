@@ -38,7 +38,7 @@ from mnemocore.agent_memory import (
     MemoryStatus,
     SyncAgentMemory,
 )
-from mnemocore.agent_memory.erasure import _restrict_file_permissions
+from mnemocore.agent_memory.portable import restrict_bundle_file_permissions
 from mnemocore.hybrid import DreamError, DreamProviderError, SyncHybridMemoryRuntime
 from mnemocore.mcp import v3_stdio
 from mnemocore.mcp.v3_stdio import DEFAULT_DB_PATH
@@ -522,7 +522,11 @@ def _read_signing_key_from_env(env_var: str | None) -> str | None:
 
 
 def _write_restricted_text(path: Path, content: str) -> None:
-    """Atomically write *content* as UTF-8 with owner-only 0600 permissions on POSIX."""
+    """Atomically write *content* as UTF-8, restricted to the current user.
+
+    Uses ``0600`` on POSIX and a current-user-only ACL on Windows (fails closed
+    with :class:`BundleError` if the ACL cannot be applied).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     encoded = content.encode("utf-8")
@@ -537,9 +541,9 @@ def _write_restricted_text(path: Path, content: str) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        _restrict_file_permissions(tmp_path)
+        restrict_bundle_file_permissions(tmp_path)
         os.replace(tmp_path, path)
-        _restrict_file_permissions(path)
+        restrict_bundle_file_permissions(path)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)

@@ -1009,3 +1009,106 @@ def test_cli_mcp_subcommand_runs_server_with_review_and_admission_flags(
     assert "memory_review_next" in tools
     assert "memory_review_submit" in tools
     assert "memory_remember" not in tools
+
+
+def test_cli_export_restricts_bundle_with_portable_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemocore.cli import v3_cli
+
+    db_path = tmp_path / "perm.db"
+    bundle_file = tmp_path / "bundle.json"
+    assert (
+        main(
+            ["--db", str(db_path), "--workspace", "w", "remember", "A bundled fact."],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+
+    calls: list[Path] = []
+    real_restrict = v3_cli.restrict_bundle_file_permissions
+
+    def _recording_restrict(path: Path) -> None:
+        calls.append(path)
+        real_restrict(path)
+
+    monkeypatch.setattr(v3_cli, "restrict_bundle_file_permissions", _recording_restrict)
+    rc = main(
+        [
+            "--db",
+            str(db_path),
+            "--workspace",
+            "w",
+            "--json",
+            "export",
+            "--output",
+            str(bundle_file),
+        ],
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc == 0
+    assert bundle_file.exists()
+    # Both the staged temp file and the final path go through the portable helper.
+    assert calls[-1] == bundle_file
+    assert len(calls) == 2 and calls[0].parent == bundle_file.parent
+    assert not list(tmp_path.glob(".bundle.json.*.tmp"))
+
+    if os.name == "nt":
+        import getpass
+        import subprocess
+
+        listing = subprocess.run(
+            ["icacls", str(bundle_file)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=True,
+        ).stdout
+        assert "(I)" not in listing  # inherited ACEs removed
+        assert getpass.getuser() in listing and "(F)" in listing
+    else:
+        assert stat.S_IMODE(bundle_file.stat().st_mode) == 0o600
+
+
+def test_cli_export_fails_closed_when_acl_cannot_be_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemocore.agent_memory import BundleError
+    from mnemocore.cli import v3_cli
+
+    db_path = tmp_path / "perm_fail.db"
+    bundle_file = tmp_path / "bundle.json"
+    assert (
+        main(
+            ["--db", str(db_path), "--workspace", "w", "remember", "Another fact."],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+
+    def _failing_restrict(path: Path) -> None:
+        raise BundleError("failed to restrict bundle file ACLs")
+
+    monkeypatch.setattr(v3_cli, "restrict_bundle_file_permissions", _failing_restrict)
+    err = io.StringIO()
+    rc = main(
+        [
+            "--db",
+            str(db_path),
+            "--workspace",
+            "w",
+            "export",
+            "--output",
+            str(bundle_file),
+        ],
+        stdout=io.StringIO(),
+        stderr=err,
+    )
+    assert rc == 1
+    assert "failed to restrict bundle file ACLs" in err.getvalue()
+    assert not bundle_file.exists()
+    assert not list(tmp_path.glob(".bundle.json.*.tmp"))
