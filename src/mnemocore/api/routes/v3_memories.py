@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-import unicodedata
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -12,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
+from mnemocore._surface import validate_identifier_text
 from mnemocore.agent_memory import (
     AgentMemory,
     MemoryKind,
@@ -49,16 +49,7 @@ def _validate_memory_id(memory_id: str) -> str:
 def _validate_scope_identifier(value: str | None, field_name: str) -> str | None:
     if value is None:
         return None
-    normalized = value.strip()
-    if not normalized:
-        raise ValueError(f"{field_name} must not be blank")
-    if len(normalized) > MAX_IDENTIFIER_LENGTH:
-        raise ValueError(
-            f"{field_name} must be at most {MAX_IDENTIFIER_LENGTH} characters"
-        )
-    if any(unicodedata.category(character) == "Cc" for character in normalized):
-        raise ValueError(f"{field_name} must not contain control characters")
-    return normalized
+    return validate_identifier_text(value, field_name)
 
 
 class V3ScopeRequest(BaseModel):

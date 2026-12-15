@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from mnemocore._surface import list_all
 from mnemocore.agent_memory import (
     AgentMemory,
     MemoryEventType,
@@ -822,25 +823,15 @@ class HybridMemoryRuntime:
         status: MemoryStatus = MemoryStatus.ACTIVE,
         kind: MemoryKind | None = None,
     ) -> tuple[MemoryRecord, ...]:
-        records: list[MemoryRecord] = []
-        scanned = 0
-        offset = 0
-        while scanned < self._candidate_budget:
-            page_limit = min(_CANDIDATE_PAGE_SIZE, self._candidate_budget - scanned)
-            if kind is not None:
-                page = await self._memory.list(
-                    kind=kind, status=status, limit=page_limit, offset=offset
-                )
-            else:
-                page = await self._memory.list(
-                    status=status, limit=page_limit, offset=offset
-                )
-            scanned += len(page)
-            records.extend(page)
-            if len(page) < page_limit:
-                break
-            offset += len(page)
-        return tuple(records)
+        return tuple(
+            await list_all(
+                self._memory,
+                status=status,
+                kind=kind,
+                max_records=self._candidate_budget,
+                page_size=_CANDIDATE_PAGE_SIZE,
+            )
+        )
 
     async def _refresh_cache_if_needed(self) -> None:
         watermark_fn = getattr(self._memory._store, "scope_watermark", None)

@@ -16,29 +16,31 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
-from mnemocore._version import __version__
-from mnemocore.agent_memory import (
-    AgentMemoryError,
-    BundleError,
-    CacheStableContextConfig,
-    MemoryKind,
-    MemoryNotFoundError,
-    MemoryScope,
-    MemoryStatus,
-    SyncAgentMemory,
-    compile_cache_stable_context,
-)
-from mnemocore.agent_memory.erasure import _restrict_file_permissions
-from mnemocore.hybrid import DreamError, DreamProviderError, SyncHybridMemoryRuntime
-from mnemocore.mcp import v3_stdio
-from mnemocore.mcp.v3_stdio import (
-    DEFAULT_DB_PATH,
+from mnemocore._surface import (
+    collect_stats_sync,
+    compile_context,
+    list_all_sync,
+    run_sync,
     serialize_block,
     serialize_history_entry,
     serialize_recall_hit,
     serialize_record,
     serialize_scope,
 )
+from mnemocore._version import __version__
+from mnemocore.agent_memory import (
+    AgentMemoryError,
+    BundleError,
+    CacheStableContextConfig,
+    MemoryKind,
+    MemoryScope,
+    MemoryStatus,
+    SyncAgentMemory,
+)
+from mnemocore.agent_memory.erasure import _restrict_file_permissions
+from mnemocore.hybrid import DreamError, DreamProviderError, SyncHybridMemoryRuntime
+from mnemocore.mcp import v3_stdio
+from mnemocore.mcp.v3_stdio import DEFAULT_DB_PATH
 
 _MAX_IMPORT_BUNDLE_BYTES = 100 * 1024 * 1024
 _MAX_ONBOARD_ANSWERS_BYTES = 256 * 1024
@@ -503,36 +505,6 @@ def _resolve_common(args: argparse.Namespace) -> tuple[str, MemoryScope, bool]:
     return db_path, scope, as_json
 
 
-def _collect_stats(memory: SyncAgentMemory, scope: MemoryScope) -> dict[str, Any]:
-    by_status: dict[str, int] = {}
-    active_by_kind: dict[str, int] = {}
-    total = 0
-
-    for status in MemoryStatus:
-        status_count = 0
-        offset = 0
-        page_size = 1000
-        while True:
-            batch = memory.list(status=status, limit=page_size, offset=offset)
-            status_count += len(batch)
-            if status is MemoryStatus.ACTIVE:
-                for rec in batch:
-                    k = rec.kind.value
-                    active_by_kind[k] = active_by_kind.get(k, 0) + 1
-            if len(batch) < page_size:
-                break
-            offset += len(batch)
-        by_status[status.value] = status_count
-        total += status_count
-
-    return {
-        "scope": serialize_scope(scope),
-        "total": total,
-        "by_status": by_status,
-        "active_by_kind": active_by_kind,
-    }
-
-
 def _read_signing_key_from_env(env_var: str | None) -> str | None:
     if env_var is None:
         return None
@@ -685,7 +657,7 @@ def main(
 
         if args.command == "stats":
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
-                payload = _collect_stats(memory, scope)
+                payload = collect_stats_sync(memory, scope)
             lines = [
                 f"Scope: tenant={scope.tenant_id} user={scope.user_id} "
                 f"agent={scope.agent_id} workspace={scope.project_id or '-'}",
@@ -753,18 +725,16 @@ def main(
             )
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
                 for status in statuses:
-                    offset = 0
-                    while len(records) < candidate_budget:
-                        page_limit = min(500, candidate_budget - len(records))
-                        page = memory.list(
-                            status=status, limit=page_limit, offset=offset
-                        )
-                        records.extend(page)
-                        offset += len(page)
-                        if len(page) < page_limit:
-                            break
                     if len(records) >= candidate_budget:
                         break
+                    records.extend(
+                        list_all_sync(
+                            memory,
+                            status=status,
+                            max_records=candidate_budget - len(records),
+                            page_size=500,
+                        )
+                    )
 
             plan = plan_dream(
                 records,
@@ -883,18 +853,15 @@ def main(
                         (MemoryStatus.ACTIVE, existing_contents),
                         (MemoryStatus.QUARANTINED, quarantined_contents),
                     ):
-                        offset = 0
-                        while len(bucket) < candidate_budget:
-                            page_limit = min(500, candidate_budget - len(bucket))
-                            page = memory.list(
+                        bucket.extend(
+                            record.content
+                            for record in list_all_sync(
+                                memory,
                                 status=status_filter,
-                                limit=page_limit,
-                                offset=offset,
+                                max_records=candidate_budget,
+                                page_size=500,
                             )
-                            bucket.extend(record.content for record in page)
-                            offset += len(page)
-                            if len(page) < page_limit:
-                                break
+                        )
                     onboarding_plan = plan_onboarding(
                         answers,
                         existing_blocks=existing_blocks_live,
@@ -1145,36 +1112,15 @@ def main(
             if not 1 <= args.limit <= _MAX_LIMIT:
                 raise ValueError(f"--limit must be between 1 and {_MAX_LIMIT}")
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
-                active_records = []
-                offset = 0
-                page_size = 1000
-                while True:
-                    batch = memory.list(
-                        status=MemoryStatus.ACTIVE, limit=page_size, offset=offset
-                    )
-                    active_records.extend(batch)
-                    if len(batch) < page_size:
-                        break
-                    offset += len(batch)
-                blocks = memory.list_blocks()
-                history_by_id: dict[str, Sequence[Any]] = {}
-                for rec in active_records:
-                    try:
-                        history_by_id[rec.id] = memory.history(rec.id)
-                    except MemoryNotFoundError:
-                        continue
-                dynamic_hits: Sequence[Any] = ()
-                if args.query is not None:
-                    # Do not wrap borrowed `memory` in a context manager here:
-                    # closing the runtime would prematurely close `memory`.
-                    runtime = SyncHybridMemoryRuntime(memory, scope=scope)
-                    dynamic_hits = runtime.recall(scope, args.query, limit=args.limit)
-                compiled = compile_cache_stable_context(
-                    active_records,
-                    blocks=blocks,
-                    dynamic_hits=dynamic_hits,
-                    config=CacheStableContextConfig(),
-                    history_by_id=history_by_id,
+                compiled = run_sync(
+                    memory,
+                    lambda client: compile_context(
+                        client,
+                        scope,
+                        config=CacheStableContextConfig(),
+                        query=args.query,
+                        limit=args.limit,
+                    ),
                 )
             _emit(
                 out,
