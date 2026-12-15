@@ -372,3 +372,52 @@ def test_v3_preinitialized_path_still_rejects_incompatible_schema_version(
         )
         assert response.status_code == 503
         assert "unsupported schema version 99" in response.json()["detail"]
+
+
+def test_v3_memory_payload_carries_scope_trust_and_validity_window(tmp_path):
+    client = _client(tmp_path / "v3.sqlite", authorizer=_HeaderScopeAuthorizer())
+    headers = {"X-Test-Subject": "user-a"}
+    create = client.post(
+        "/v3/memories",
+        headers=headers,
+        json={**_scope(), "content": "Shared serializer fact.", "metadata": {"k": 1}},
+    )
+    assert create.status_code == 201
+    memory = create.json()["memory"]
+
+    # Legacy keys stay, new keys are additive and match the MCP/CLI serializer.
+    assert {
+        "id",
+        "kind",
+        "content",
+        "metadata",
+        "status",
+        "confidence",
+        "observed_at",
+        "created_at",
+        "updated_at",
+    } <= set(memory)
+    assert memory["trust"] == "untrusted-stored-content"
+    assert memory["scope"] == {
+        "tenant_id": "tenant-a",
+        "user_id": "user-a",
+        "agent_id": "agent-a",
+        "project_id": "project-a",
+        "session_id": None,
+    }
+    assert memory["valid_from"] is None
+    assert memory["valid_to"] is None
+    assert memory["metadata"] == {"k": 1}
+
+    fetched = client.get(
+        f"/v3/memories/{memory['id']}", headers=headers, params=_scope()
+    )
+    assert fetched.status_code == 200
+    assert fetched.json()["memory"] == memory
+
+    recall = client.post(
+        "/v3/memories/recall",
+        headers=headers,
+        json={**_scope(), "query": "serializer fact"},
+    )
+    assert recall.json()["results"][0]["memory"]["trust"] == "untrusted-stored-content"

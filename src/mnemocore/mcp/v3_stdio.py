@@ -9,35 +9,41 @@ import math
 import sqlite3
 import stat
 import sys
-import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict
-from datetime import datetime
 from pathlib import Path
 from typing import Any, BinaryIO
 
+from mnemocore._surface import (
+    MAX_OBSERVATION_TOKEN_BUDGET,
+    MAX_PINNED_BYTES_LIMIT,
+    MAX_PINNED_LINES_LIMIT,
+    MAX_TAIL_TOKEN_BUDGET,
+    UNTRUSTED_CONTENT_TRUST_TAG,
+    build_context_config,
+    collect_stats,
+    compile_context,
+    serialize_block,
+    serialize_history_entry,
+    serialize_recall_hit,
+    serialize_record,
+    serialize_scope,
+    serialize_utility_stats,
+    validate_identifier_text,
+)
 from mnemocore._version import __version__
 from mnemocore.agent_memory import (
     DEFAULT_MAX_PINNED_BYTES,
     DEFAULT_MAX_PINNED_LINES,
     AgentMemory,
     AgentMemoryError,
-    CacheStableContextConfig,
-    MemoryBlock,
-    MemoryHistoryEntry,
     MemoryKind,
-    MemoryNotFoundError,
-    MemoryRecord,
     MemoryScope,
-    MemoryStatus,
     OutcomeSource,
     StorageError,
-    UtilityStats,
-    compile_cache_stable_context,
 )
 from mnemocore.agent_memory.admission import AdmissionFilter, admit_or_skip
 from mnemocore.agent_memory.metadata_validation import validate_bounded_metadata
-from mnemocore.agent_memory.models import MAX_IDENTIFIER_LENGTH
 from mnemocore.agent_memory.review import (
     ALLOWED_FINDING_TYPES,
     MemoryReviewSession,
@@ -49,7 +55,6 @@ from mnemocore.hybrid import (
     AbstentionConfig,
     DecayConfig,
     HybridMemoryRuntime,
-    HybridRecallResult,
     ScopedProjectionStore,
 )
 
@@ -60,17 +65,11 @@ MAX_HEADER_BYTES = 16_384
 MAX_DRAIN_BYTES = 2 * 1024 * 1024
 MAX_APPROVED_FILE_BYTES = 5 * 1024 * 1024
 
-_MAX_PINNED_BYTES_LIMIT = 1_000_000
-_MAX_PINNED_LINES_LIMIT = 10_000
-_MAX_OBSERVATION_TOKEN_BUDGET = 500_000
-_MAX_TAIL_TOKEN_BUDGET = 500_000
-
 DEFAULT_DB_PATH = "mnemocore_v3.db"
 PROTOCOL_VERSION = "2024-11-05"
 SUPPORTED_PROTOCOL_VERSIONS = frozenset({"2024-11-05", "2025-03-26", "2025-06-18"})
 ADMISSION_MODES = frozenset({"off", "content", "strict"})
 MEMORY_REVIEW_MODES = frozenset({"off", "assisted"})
-UNTRUSTED_CONTENT_TRUST_TAG = "untrusted-stored-content"
 
 READ_ONLY_TOOL_NAMES = frozenset(
     {
@@ -139,16 +138,7 @@ def _validate_max_payload_bytes(value: Any) -> int:
 
 
 def _validate_identifier_text(value: Any, name: str) -> str:
-    if not isinstance(value, str):
-        raise ValueError(f"{name!r} must be a string")
-    normalized = value.strip()
-    if not normalized:
-        raise ValueError(f"{name!r} must not be blank")
-    if len(normalized) > MAX_IDENTIFIER_LENGTH:
-        raise ValueError(f"{name!r} must be at most {MAX_IDENTIFIER_LENGTH} characters")
-    if any(unicodedata.category(ch) == "Cc" for ch in normalized):
-        raise ValueError(f"{name!r} must not contain control characters")
-    return normalized
+    return validate_identifier_text(value, repr(name))
 
 
 def _is_valid_jsonrpc_id(value: Any) -> bool:
@@ -165,109 +155,6 @@ def _is_valid_jsonrpc_id(value: Any) -> bool:
 
 def _validate_metadata(metadata: Any) -> dict[str, Any]:
     return validate_bounded_metadata(metadata)
-
-
-def _serialize_value(value: Any) -> Any:
-    if isinstance(value, datetime):
-        return value.isoformat()
-    if hasattr(value, "value") and not isinstance(value, (str, bytes)):
-        return value.value
-    if isinstance(value, Mapping):
-        return {str(k): _serialize_value(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_serialize_value(item) for item in value]
-    return value
-
-
-def serialize_scope(scope: MemoryScope) -> dict[str, Any]:
-    return {
-        "tenant_id": scope.tenant_id,
-        "user_id": scope.user_id,
-        "agent_id": scope.agent_id,
-        "project_id": scope.project_id,
-        "session_id": scope.session_id,
-    }
-
-
-def serialize_record(record: MemoryRecord) -> dict[str, Any]:
-    return {
-        "id": record.id,
-        "scope": serialize_scope(record.scope),
-        "kind": record.kind.value,
-        "content": record.content,
-        "trust": UNTRUSTED_CONTENT_TRUST_TAG,
-        "metadata": _serialize_value(record.metadata),
-        "status": record.status.value,
-        "confidence": float(record.confidence),
-        "observed_at": record.observed_at.isoformat(),
-        "valid_from": record.valid_from.isoformat() if record.valid_from else None,
-        "valid_to": record.valid_to.isoformat() if record.valid_to else None,
-        "created_at": record.created_at.isoformat(),
-        "updated_at": record.updated_at.isoformat(),
-    }
-
-
-def serialize_recall_hit(hit: HybridRecallResult) -> dict[str, Any]:
-    return {
-        "id": hit.memory.id,
-        "kind": hit.memory.kind.value,
-        "content": hit.memory.content,
-        "trust": UNTRUSTED_CONTENT_TRUST_TAG,
-        "score": float(hit.score),
-        "lexical_score": float(hit.lexical_score),
-        "hdv_score": float(hit.hdv_score),
-        "confidence": float(hit.memory.confidence),
-        "status": hit.memory.status.value,
-        "metadata": _serialize_value(hit.memory.metadata),
-        "observed_at": hit.memory.observed_at.isoformat(),
-        "valid_from": (
-            hit.memory.valid_from.isoformat() if hit.memory.valid_from else None
-        ),
-        "valid_to": hit.memory.valid_to.isoformat() if hit.memory.valid_to else None,
-        "created_at": hit.memory.created_at.isoformat(),
-    }
-
-
-def serialize_history_entry(entry: MemoryHistoryEntry) -> dict[str, Any]:
-    return {
-        "id": entry.id,
-        "memory_id": entry.memory_id,
-        "event_id": entry.event_id,
-        "action": entry.action.value,
-        "status": entry.status.value,
-        "created_at": entry.created_at.isoformat(),
-        "trust": UNTRUSTED_CONTENT_TRUST_TAG,
-        "details": _serialize_value(entry.details),
-    }
-
-
-def serialize_block(block: MemoryBlock) -> dict[str, Any]:
-    return {
-        "scope_key": block.scope_key,
-        "label": block.label,
-        "value": block.value,
-        "description": block.description,
-        "char_limit": block.char_limit,
-        "read_only": block.read_only,
-        "version": block.version,
-        "updated_at": block.updated_at.isoformat(),
-        "trust": UNTRUSTED_CONTENT_TRUST_TAG,
-    }
-
-
-def serialize_utility_stats(stats: UtilityStats) -> dict[str, Any]:
-    return {
-        "memory_id": stats.memory_id,
-        "cf_helps": float(stats.cf_helps),
-        "cf_hurts": float(stats.cf_hurts),
-        "cf_neutral": stats.cf_neutral,
-        "online_helps": float(stats.online_helps),
-        "online_hurts": float(stats.online_hurts),
-        "distinct_harmful_tasks": stats.distinct_harmful_tasks,
-        "retired": stats.retired,
-        "retired_reason": stats.retired_reason,
-        "score": float(stats.score),
-    }
 
 
 def _drain_line(
@@ -663,28 +550,28 @@ def _tool_definitions(
                     "max_pinned_bytes": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_PINNED_BYTES_LIMIT,
+                        "maximum": MAX_PINNED_BYTES_LIMIT,
                         "default": DEFAULT_MAX_PINNED_BYTES,
                         "description": "Maximum UTF-8 bytes for pinned core blocks.",
                     },
                     "max_pinned_lines": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_PINNED_LINES_LIMIT,
+                        "maximum": MAX_PINNED_LINES_LIMIT,
                         "default": DEFAULT_MAX_PINNED_LINES,
                         "description": "Maximum lines for pinned core blocks.",
                     },
                     "observation_token_budget": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_OBSERVATION_TOKEN_BUDGET,
+                        "maximum": MAX_OBSERVATION_TOKEN_BUDGET,
                         "default": 4000,
                         "description": "Token budget for the append-only observation prefix.",
                     },
                     "tail_token_budget": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": _MAX_TAIL_TOKEN_BUDGET,
+                        "maximum": MAX_TAIL_TOKEN_BUDGET,
                         "default": 1000,
                         "description": "Token budget for the dynamic per-turn tail.",
                     },
@@ -1118,35 +1005,11 @@ class V3StdioMCPServer:
         )
 
     async def _stats_payload(self) -> dict[str, Any]:
-        by_status: dict[str, int] = {}
-        active_by_kind: dict[str, int] = {}
-        total = 0
-
-        for status in MemoryStatus:
-            status_count = 0
-            offset = 0
-            page_size = 1000
-            while True:
-                batch = await self._memory.list(
-                    status=status, limit=page_size, offset=offset
-                )
-                status_count += len(batch)
-                if status is MemoryStatus.ACTIVE:
-                    for rec in batch:
-                        k = rec.kind.value
-                        active_by_kind[k] = active_by_kind.get(k, 0) + 1
-                if len(batch) < page_size:
-                    break
-                offset += len(batch)
-            by_status[status.value] = status_count
-            total += status_count
-
+        stats = await collect_stats(self._memory, self._scope)
         return {
-            "scope": serialize_scope(self._scope),
+            "scope": stats.pop("scope"),
             "read_only": not self._allow_write,
-            "total": total,
-            "by_status": by_status,
-            "active_by_kind": active_by_kind,
+            **stats,
         }
 
     def _tool_access_error(self, tool_name: str) -> str | None:
@@ -1274,84 +1137,15 @@ class V3StdioMCPServer:
             ):
                 raise ValueError("'limit' must be an integer between 1 and 100")
 
-            def _opt_pos_int(arg_name: str, default: int, max_value: int) -> int:
-                raw_val = arguments.get(arg_name, default)
-                if (
-                    isinstance(raw_val, bool)
-                    or not isinstance(raw_val, int)
-                    or not 1 <= raw_val <= max_value
-                ):
-                    raise ValueError(
-                        f"{arg_name!r} must be an integer between 1 and {max_value}"
-                    )
-                return raw_val
-
-            cfg = CacheStableContextConfig(
-                max_pinned_bytes=_opt_pos_int(
-                    "max_pinned_bytes",
-                    DEFAULT_MAX_PINNED_BYTES,
-                    _MAX_PINNED_BYTES_LIMIT,
-                ),
-                max_pinned_lines=_opt_pos_int(
-                    "max_pinned_lines",
-                    DEFAULT_MAX_PINNED_LINES,
-                    _MAX_PINNED_LINES_LIMIT,
-                ),
-                observation_token_budget=_opt_pos_int(
-                    "observation_token_budget", 4000, _MAX_OBSERVATION_TOKEN_BUDGET
-                ),
-                tail_token_budget=_opt_pos_int(
-                    "tail_token_budget", 1000, _MAX_TAIL_TOKEN_BUDGET
-                ),
-            )
-            cached_active = await self._runtime.active_records_snapshot()
-            if len(cached_active) < self._runtime._candidate_budget:
-                active_records = list(cached_active)
-            else:
-                active_records = []
-                offset = 0
-                page_size = 1000
-                while True:
-                    page = await self._memory.list(
-                        status=MemoryStatus.ACTIVE, limit=page_size, offset=offset
-                    )
-                    active_records.extend(page)
-                    if len(page) < page_size:
-                        break
-                    offset += len(page)
-            blocks = await self._memory.list_blocks()
-            # Use the same model visibility for the stable prefix and query tail.
-            compile_hidden_ids = (
-                await self._memory.hidden_for(self._model_id)
-                if self._model_id
-                else None
-            )
-            if compile_hidden_ids:
-                active_records = [
-                    record
-                    for record in active_records
-                    if record.id not in compile_hidden_ids
-                ]
-            history_by_id: dict[str, Sequence[MemoryHistoryEntry]] = {}
-            for record in active_records:
-                try:
-                    history_by_id[record.id] = await self._memory.history(record.id)
-                except MemoryNotFoundError:
-                    continue
-            dynamic_hits: Sequence[HybridRecallResult] = ()
-            if query is not None:
-                dynamic_hits = await self._runtime.recall(
-                    self._scope,
-                    query,
-                    limit=limit,
-                    hidden_memory_ids=compile_hidden_ids,
-                )
-            compiled = compile_cache_stable_context(
-                active_records,
-                blocks=blocks,
-                dynamic_hits=dynamic_hits,
+            cfg = build_context_config(arguments)
+            compiled = await compile_context(
+                self._memory,
+                self._scope,
                 config=cfg,
-                history_by_id=history_by_id,
+                query=query,
+                limit=limit,
+                model_id=self._model_id,
+                runtime=self._runtime,
             )
             return {
                 **compiled.to_dict(),

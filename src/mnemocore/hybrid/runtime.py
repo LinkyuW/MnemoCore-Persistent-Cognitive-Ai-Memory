@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from mnemocore._surface import list_all
 from mnemocore.agent_memory import (
     AgentMemory,
     MemoryEventType,
@@ -822,25 +823,15 @@ class HybridMemoryRuntime:
         status: MemoryStatus = MemoryStatus.ACTIVE,
         kind: MemoryKind | None = None,
     ) -> tuple[MemoryRecord, ...]:
-        records: list[MemoryRecord] = []
-        scanned = 0
-        offset = 0
-        while scanned < self._candidate_budget:
-            page_limit = min(_CANDIDATE_PAGE_SIZE, self._candidate_budget - scanned)
-            if kind is not None:
-                page = await self._memory.list(
-                    kind=kind, status=status, limit=page_limit, offset=offset
-                )
-            else:
-                page = await self._memory.list(
-                    status=status, limit=page_limit, offset=offset
-                )
-            scanned += len(page)
-            records.extend(page)
-            if len(page) < page_limit:
-                break
-            offset += len(page)
-        return tuple(records)
+        return tuple(
+            await list_all(
+                self._memory,
+                status=status,
+                kind=kind,
+                max_records=self._candidate_budget,
+                page_size=_CANDIDATE_PAGE_SIZE,
+            )
+        )
 
     async def _refresh_cache_if_needed(self) -> None:
         watermark_fn = getattr(self._memory._store, "scope_watermark", None)
@@ -1064,13 +1055,16 @@ class HybridMemoryRuntime:
         if scope != self._scope:
             raise ExactScopeError("requested scope does not match the runtime scope")
 
-    async def close(self) -> None:
+    def _release_projections(self) -> None:
         self._vector_cache.clear()
         if self._embedding_cache is not None:
             self._embedding_cache.clear()
         self._fts_index.close()
         if self._owns_projection_store and self._projection_store is not None:
             self._projection_store.close()
+
+    async def close(self) -> None:
+        self._release_projections()
         await self._memory.close()
 
     async def __aenter__(self) -> "HybridMemoryRuntime":
@@ -1081,7 +1075,11 @@ class HybridMemoryRuntime:
 
 
 class SyncHybridMemoryRuntime:
-    """Explicit synchronous facade with the same deterministic retrieval contract."""
+    """Explicit synchronous facade with the same deterministic retrieval contract.
+
+    A thin wrapper: every call drives the async :class:`HybridMemoryRuntime` on
+    the private event loop owned by the supplied :class:`SyncAgentMemory`.
+    """
 
     def __init__(
         self,
@@ -1104,72 +1102,25 @@ class SyncHybridMemoryRuntime:
     ) -> None:
         if not isinstance(memory, SyncAgentMemory):
             raise TypeError("memory must be a SyncAgentMemory")
-        if not isinstance(scope, MemoryScope):
-            raise TypeError("scope must be a MemoryScope")
-        if not isinstance(owns_projection_store, bool):
-            raise TypeError("owns_projection_store must be a bool")
-        _require_client_scope(memory._client, scope)
-        if projection_store is not None:
-            if not isinstance(projection_store, ScopedProjectionStore):
-                raise TypeError("projection_store must be a ScopedProjectionStore")
-            if projection_store.scope != scope:
-                raise ExactScopeError(
-                    "projection_store scope does not match the runtime scope"
-                )
-        owned_projection_store: ScopedProjectionStore | None = None
-        active_projection_store = projection_store
-        if active_projection_store is None and persist_projections:
-            store_path = getattr(memory._client._store, "_path", None)
-            if isinstance(store_path, Path) and str(store_path) != ":memory:":
-                owned_projection_store = ScopedProjectionStore.for_main_db(
-                    store_path, scope=scope
-                )
-                active_projection_store = owned_projection_store
-
-        try:
-            self._memory = memory
-            self._scope = scope
-            self._candidate_budget = _validate_candidate_budget(candidate_budget)
-            self._enable_planning = bool(enable_planning)
-            self._enable_ppr = bool(enable_ppr)
-            self._ppr_weight = _validate_ppr_weight(ppr_weight)
-            self._decay = decay
-            self._projection_store = active_projection_store
-            self._owns_projection_store = owned_projection_store is not None or (
-                active_projection_store is not None and owns_projection_store
-            )
-            self._vector_cache = ScopedHDVCache(scope)
-            self._embedding_cache = (
-                ScopedEmbeddingCache(scope, projection_store=active_projection_store)
-                if embedder is not None
-                else None
-            )
-            self._fts_index = ScopedFTSIndex(scope)
-            self._graph_index = ScopedGraphIndex(
-                scope, projection_store=active_projection_store
-            )
-            self._retriever = HybridRetriever(
-                fusion_mode=fusion_mode,
-                abstention=(
-                    AbstentionConfig(enabled=False)
-                    if abstention is None
-                    else abstention
-                ),
-                prefilter_threshold=prefilter_threshold,
-                embedder=embedder,
-                semantic_weight=semantic_weight,
-            )
-            self._cached_watermark: tuple[int, int, str] | None = None
-            self._cached_active_records: tuple[MemoryRecord, ...] = ()
-            self._cached_superseded_records: tuple[MemoryRecord, ...] = ()
-            self._superseded_loaded: bool = False
-            self._last_retrieval_observability = RetrievalObservability(
-                candidate_count=0
-            )
-        except BaseException:
-            if owned_projection_store is not None:
-                owned_projection_store.close()
-            raise
+        self._memory = memory
+        self._runtime = HybridMemoryRuntime(
+            memory._client,
+            scope=scope,
+            candidate_budget=candidate_budget,
+            fusion_mode=fusion_mode,
+            abstention=abstention,
+            decay=decay,
+            enable_planning=enable_planning,
+            enable_ppr=enable_ppr,
+            ppr_weight=ppr_weight,
+            prefilter_threshold=prefilter_threshold,
+            embedder=embedder,
+            semantic_weight=semantic_weight,
+            projection_store=projection_store,
+            persist_projections=persist_projections,
+            owns_projection_store=owns_projection_store,
+        )
+        self._scope = scope
 
     @classmethod
     def open(
@@ -1217,84 +1168,39 @@ class SyncHybridMemoryRuntime:
     @property
     def last_retrieval_observability(self) -> RetrievalObservability:
         """Return content-free metadata for the most recent recall."""
-        return self._last_retrieval_observability
+        return self._runtime.last_retrieval_observability
 
     @property
     def vector_cache(self) -> ScopedHDVCache:
         """Return this runtime's ephemeral exact-scope BinaryHDV vector cache."""
-        return self._vector_cache
+        return self._runtime.vector_cache
 
     @property
     def fts_index(self) -> ScopedFTSIndex:
         """Return this runtime's ephemeral exact-scope FTS5/BM25 projection."""
-        return self._fts_index
+        return self._runtime.fts_index
 
     @property
     def graph_index(self) -> ScopedGraphIndex:
         """Return this runtime's incremental exact-scope associative graph index."""
-        return self._graph_index
+        return self._runtime.graph_index
 
     @property
     def projection_store(self) -> ScopedProjectionStore | None:
         """Return this runtime's optional sidecar projection store."""
-        return self._projection_store
+        return self._runtime.projection_store
 
-    def _invalidate_projections(self) -> None:
-        self._cached_watermark = None
-        self._superseded_loaded = False
+    @property
+    def _cached_watermark(self) -> tuple[int, int, str] | None:
+        return self._runtime._cached_watermark
 
-    def _page_records(
-        self,
-        *,
-        status: MemoryStatus = MemoryStatus.ACTIVE,
-        kind: MemoryKind | None = None,
-    ) -> tuple[MemoryRecord, ...]:
-        records: list[MemoryRecord] = []
-        scanned = 0
-        offset = 0
-        while scanned < self._candidate_budget:
-            page_limit = min(_CANDIDATE_PAGE_SIZE, self._candidate_budget - scanned)
-            if kind is not None:
-                page = self._memory.list(
-                    kind=kind, status=status, limit=page_limit, offset=offset
-                )
-            else:
-                page = self._memory.list(status=status, limit=page_limit, offset=offset)
-            scanned += len(page)
-            records.extend(page)
-            if len(page) < page_limit:
-                break
-            offset += len(page)
-        return tuple(records)
-
-    def _refresh_cache_if_needed(self) -> None:
-        watermark_fn = getattr(self._memory._client._store, "scope_watermark", None)
-        current_watermark: tuple[int, int, str] | None = (
-            self._memory._run(lambda: watermark_fn(self._scope))
-            if callable(watermark_fn)
-            else None
-        )
-        if (
-            current_watermark is not None
-            and self._cached_watermark == current_watermark
-        ):
-            return
-
-        active_records = self._page_records(status=MemoryStatus.ACTIVE)
-        self._cached_active_records = active_records
-        self._cached_superseded_records = ()
-        self._superseded_loaded = False
-        self._fts_index.rebuild(active_records)
-        self._vector_cache.sync_with(active_records)
-        if self._embedding_cache is not None:
-            self._embedding_cache.sync_with(active_records)
-        self._graph_index.prune_missing({rec.id for rec in active_records})
-        self._cached_watermark = current_watermark
+    @property
+    def _candidate_budget(self) -> int:
+        return self._runtime._candidate_budget
 
     def active_records_snapshot(self) -> tuple[MemoryRecord, ...]:
         """Return the cached exact-scope active records (refreshing if stale)."""
-        self._refresh_cache_if_needed()
-        return self._cached_active_records
+        return self._memory._run(self._runtime.active_records_snapshot)
 
     def recall_with_plan(
         self,
@@ -1310,75 +1216,19 @@ class SyncHybridMemoryRuntime:
         abstention: AbstentionConfig | None = None,
     ) -> PlannedRetrievalResponse:
         """Retrieve scoped records with intent-aware planning, FTS5/HDV, and PPR."""
-        request = RetrievalRequest(scope=scope, query=query, limit=limit)
-        self._require_exact_scope(request.scope)
-        hidden_set = _normalize_hidden_ids(hidden_memory_ids)
-        kind_filter = _validate_optional_kind(kind)
-
-        self._refresh_cache_if_needed()
-
-        active_pool = self._cached_active_records
-        if (
-            kind_filter is not None
-            and len(self._cached_active_records) >= self._candidate_budget
-        ):
-            active_pool = self._page_records(
-                status=MemoryStatus.ACTIVE, kind=kind_filter
+        return self._memory._run(
+            lambda: self._runtime.recall_with_plan(
+                scope,
+                query,
+                limit=limit,
+                hidden_memory_ids=hidden_memory_ids,
+                kind=kind,
+                reference_time=reference_time,
+                utility_scores=utility_scores,
+                utility_weight=utility_weight,
+                abstention=abstention,
             )
-
-        plan_preview = plan_retrieval(
-            request.query,
-            reference_time=reference_time,
-            enable_ppr=self._enable_ppr,
-            enable_temporal=self._enable_planning,
-            enable_decay=self._decay is not None and self._decay.enabled,
         )
-        if (
-            self._enable_planning
-            and _has_temporal_filter(plan_preview)
-            and not self._superseded_loaded
-        ):
-            self._cached_superseded_records = self._page_records(
-                status=MemoryStatus.SUPERSEDED
-            )
-            self._superseded_loaded = True
-
-        planned_response = _execute_planned_retrieval(
-            scope=request.scope,
-            query=request.query,
-            limit=request.limit,
-            hidden_set=hidden_set,
-            kind_filter=kind_filter,
-            candidate_budget=self._candidate_budget,
-            active_records=active_pool,
-            graph_active_records=self._cached_active_records,
-            superseded_records=self._cached_superseded_records,
-            fts_index=self._fts_index,
-            vector_cache=self._vector_cache,
-            embedding_cache=self._embedding_cache,
-            retriever=self._retriever,
-            decay=self._decay,
-            enable_planning=self._enable_planning,
-            enable_ppr=self._enable_ppr,
-            ppr_weight=self._ppr_weight,
-            graph_index=self._graph_index,
-            watermark=self._cached_watermark,
-            reference_time=reference_time,
-            utility_scores=utility_scores,
-            utility_weight=utility_weight,
-            abstention_override=abstention,
-        )
-
-        self._last_retrieval_observability = RetrievalObservability(
-            candidate_count=planned_response.candidate_count,
-            scoring_version=SCORING_VERSION,
-            abstained=planned_response.abstained,
-            abstention_reason=planned_response.abstention.reason,
-            intent=planned_response.plan.intent,
-            ppr_used=bool(planned_response.ppr_hits),
-            fts_backend=planned_response.fts_backend,
-        )
-        return planned_response
 
     def recall(
         self,
@@ -1392,17 +1242,19 @@ class SyncHybridMemoryRuntime:
         utility_scores: Mapping[str, float] | None = None,
         utility_weight: float = 0.0,
     ) -> tuple[HybridRecallResult, ...]:
-        response = self.recall_with_plan(
-            scope,
-            query,
-            limit=limit,
-            hidden_memory_ids=hidden_memory_ids,
-            kind=kind,
-            reference_time=reference_time,
-            utility_scores=utility_scores,
-            utility_weight=utility_weight,
+        """Retrieve only records whose scope is exactly ``scope``."""
+        return self._memory._run(
+            lambda: self._runtime.recall(
+                scope,
+                query,
+                limit=limit,
+                hidden_memory_ids=hidden_memory_ids,
+                kind=kind,
+                reference_time=reference_time,
+                utility_scores=utility_scores,
+                utility_weight=utility_weight,
+            )
         )
-        return response.results
 
     def remember(
         self,
@@ -1413,93 +1265,28 @@ class SyncHybridMemoryRuntime:
         confidence: float = 1.0,
     ) -> MemoryRecord:
         """Persist one record in this runtime's exact scope."""
-        record = self._memory.remember(
-            content, kind=kind, metadata=metadata, confidence=confidence
+        return self._memory._run(
+            lambda: self._runtime.remember(
+                content, kind=kind, metadata=metadata, confidence=confidence
+            )
         )
-        watermark_fn = getattr(self._memory._client._store, "scope_watermark", None)
-        if (
-            self._cached_watermark is not None
-            and len(self._cached_active_records) < self._candidate_budget
-            and callable(watermark_fn)
-        ):
-            post_wm = self._memory._run(lambda: watermark_fn(self._scope))
-            if (
-                post_wm[0] == self._cached_watermark[0] + 1
-                and post_wm[1] == self._cached_watermark[1] + 1
-            ):
-                self._cached_active_records = (record, *self._cached_active_records)
-                self._fts_index.upsert(record)
-                self._cached_watermark = post_wm
-            else:
-                self._invalidate_projections()
-        else:
-            self._invalidate_projections()
-        return record
 
     def get(self, memory_id: str) -> MemoryRecord:
         """Get one active record from this runtime's exact scope."""
-        return self._memory.get(memory_id)
+        return self._memory._run(lambda: self._runtime.get(memory_id))
 
     def forget(self, memory_id: str, *, reason: str | None = None) -> MemoryRecord:
         """Forget one record in this runtime's exact scope."""
-        record = self._memory.forget(memory_id, reason=reason)
-        self._vector_cache.invalidate(memory_id)
-        if self._embedding_cache is not None:
-            self._embedding_cache.invalidate(memory_id)
-        self._graph_index.invalidate(memory_id)
-        watermark_fn = getattr(self._memory._client._store, "scope_watermark", None)
-        if (
-            self._cached_watermark is not None
-            and len(self._cached_active_records) < self._candidate_budget
-            and callable(watermark_fn)
-        ):
-            post_wm = self._memory._run(lambda: watermark_fn(self._scope))
-            if post_wm[0] == self._cached_watermark[0] + 1 and post_wm[1] == max(
-                0, self._cached_watermark[1] - 1
-            ):
-                self._cached_active_records = tuple(
-                    r for r in self._cached_active_records if r.id != memory_id
-                )
-                self._fts_index.delete(memory_id)
-                self._cached_watermark = post_wm
-            else:
-                self._invalidate_projections()
-        else:
-            self._invalidate_projections()
-        return record
+        return self._memory._run(
+            lambda: self._runtime.forget(memory_id, reason=reason)
+        )
 
     def apply(self, plan: CognitivePlan | ValidatedPlan) -> PlanApplyReceipt:
         """Synchronously validate and atomically apply a remember-only plan."""
-        validated_plan = _freshly_validate(self._scope, plan)
-        records = self._memory.remember_many_with_active_sources(
-            _plan_writes(validated_plan),
-            source_memory_ids=_plan_source_ids(validated_plan),
-        )
-        self._memory._run(
-            lambda: _record_plan_lineage_async(
-                self._memory._client,
-                self._scope,
-                records,
-                validated_plan.plan.proposals,
-            )
-        )
-        self._invalidate_projections()
-        return PlanApplyReceipt(
-            proposal_count=validated_plan.proposal_count,
-            applied_count=len(records),
-        )
-
-    def _require_exact_scope(self, scope: MemoryScope) -> None:
-        if scope != self._scope:
-            raise ExactScopeError("requested scope does not match the runtime scope")
+        return self._memory._run(lambda: self._runtime.apply(plan))
 
     def close(self) -> None:
-        self._vector_cache.clear()
-        if self._embedding_cache is not None:
-            self._embedding_cache.clear()
-        self._fts_index.close()
-        if self._owns_projection_store and self._projection_store is not None:
-            self._projection_store.close()
+        self._runtime._release_projections()
         self._memory.close()
 
     def __enter__(self) -> "SyncHybridMemoryRuntime":
