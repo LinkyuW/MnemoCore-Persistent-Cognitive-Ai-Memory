@@ -129,7 +129,6 @@ MnemoCore is a beta (see [docs/BETA_POLICY.md](docs/BETA_POLICY.md)): no product
 - **Known gaps:**
   - Core recall needs a SQLite build with FTS5.
   - Tokenization is generic. FTS5 `unicode61` folds diacritics, so `å`, `ä` and `ö` match `a` and `o`, and there is no Swedish or Norwegian stopword list or stemming yet.
-  - Batch writes (`MemoryWrite` in `remember_many`) cannot carry a caller-supplied event time (`valid_from`), which blocks faithful ingest of historical conversations and note archives in one batch.
   - The dreamer is plan-only from the CLI. Model execution is experimental.
 
 Deterministic retrieval benchmark (synthetic, quality only):

@@ -40,6 +40,12 @@ class MemoryWrite:
     kind: MemoryKind
     confidence: float
     metadata: Mapping[str, Any] | None = None
+    # Same bitemporal inputs as ``remember()``: timezone-aware ISO-8601 strings.
+    # ``observed_at`` defaults to the write time; ``valid_from``/``valid_to``
+    # stay open-ended when omitted.  Needed to import history in one batch.
+    observed_at: Optional[str] = None
+    valid_from: Optional[str] = None
+    valid_to: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.content, str) or not self.content.strip():
@@ -50,6 +56,13 @@ class MemoryWrite:
             raise ValidationError("confidence must be between 0 and 1")
         if self.metadata is not None and not isinstance(self.metadata, Mapping):
             raise ValidationError("metadata must be a mapping")
+        from .sqlite_codecs import _timestamp_from_input
+
+        _timestamp_from_input(self.observed_at, "observed_at")
+        valid_from = _timestamp_from_input(self.valid_from, "valid_from")
+        valid_to = _timestamp_from_input(self.valid_to, "valid_to")
+        if valid_from is not None and valid_to is not None and valid_to <= valid_from:
+            raise ValidationError("valid_to must be after valid_from")
 
 
 @runtime_checkable

@@ -767,7 +767,14 @@ def _remember_many(
                         content=write.content,
                         metadata={} if write.metadata is None else write.metadata,
                         confidence=write.confidence,
-                        observed_at=now,
+                        observed_at=(
+                            _timestamp_from_input(write.observed_at, "observed_at")
+                            or now
+                        ),
+                        valid_from=_timestamp_from_input(
+                            write.valid_from, "valid_from"
+                        ),
+                        valid_to=_timestamp_from_input(write.valid_to, "valid_to"),
                         created_at=now,
                         updated_at=now,
                     )
@@ -781,6 +788,17 @@ def _remember_many(
                         created_at=now,
                     )
                     timestamp = _timestamp_to_storage(now)
+                    observed_timestamp = _timestamp_to_storage(record.observed_at)
+                    valid_from_timestamp = (
+                        _timestamp_to_storage(record.valid_from)
+                        if record.valid_from is not None
+                        else None
+                    )
+                    valid_to_timestamp = (
+                        _timestamp_to_storage(record.valid_to)
+                        if record.valid_to is not None
+                        else None
+                    )
                     connection.execute(
                         """INSERT INTO memory_events (
                             id, memory_id, scope_key, tenant_id, user_id, agent_id,
@@ -823,9 +841,9 @@ def _remember_many(
                             metadata_json,
                             record.status.value,
                             record.confidence,
-                            timestamp,
-                            None,
-                            None,
+                            observed_timestamp,
+                            valid_from_timestamp,
+                            valid_to_timestamp,
                             timestamp,
                             timestamp,
                         ),
@@ -841,8 +859,8 @@ def _remember_many(
                             MemoryStatus.ACTIVE.value,
                             timestamp,
                             None,
-                            None,
-                            None,
+                            valid_from_timestamp,
+                            valid_to_timestamp,
                             event.id,
                             timestamp,
                         ),

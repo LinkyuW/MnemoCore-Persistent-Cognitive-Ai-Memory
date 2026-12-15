@@ -124,7 +124,6 @@ v7 is a consolidation and evidence release, not a feature release. The package v
 
 ### Known gaps
 
-- **No caller-supplied event time in batch writes.** `MemoryWrite` (the item type of `remember_many`) has no `valid_from` or `observed_at` field (`src/mnemocore/agent_memory/store.py`), so historical conversations and external note archives cannot be ingested faithfully as one atomic batch. Single `remember()` accepts `observed_at`, `valid_from` and `valid_to`.
 - **Experimental features have no shipped caller.** Each group in `mnemocore.experimental` is either wired into a shipped surface with benchmark evidence or removed; see [FEATURES.md](FEATURES.md).
 - **One-machine baseline.** All latency numbers come from a single Windows machine.
 
