@@ -219,7 +219,10 @@ class PrunePolicy:
 
 @dataclass(frozen=True, slots=True)
 class ContextualUtilityScore:
-    """Result of hierarchical Bayesian shrinkage for a memory in context."""
+    """Result of hierarchical Bayesian shrinkage for a memory in context.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     score: float
     level: str
@@ -774,6 +777,8 @@ class UtilityLedger:
     ) -> ContextualUtilityScore:
         """Compute hierarchical Bayesian-shrunk utility in ``[0, 1]`` (prior 0.5).
 
+        Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+
         Shrinks smoothly along the chain:
         ``global -> situation -> model -> (model, agent) -> (model, situation)
         -> (model, agent, situation)`` with ``pool_k`` pseudo-observations at
@@ -970,7 +975,10 @@ class UtilityLedger:
         agent_id: str = "",
         pool_k: float = POOL_K,
     ) -> dict[str, float]:
-        """Return ``{memory_id: score}`` for passing directly to ``HybridRetriever``."""
+        """Return ``{memory_id: score}`` for passing directly to ``HybridRetriever``.
+
+        Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+        """
         return {
             mid: self.contextual_utility(
                 scope,

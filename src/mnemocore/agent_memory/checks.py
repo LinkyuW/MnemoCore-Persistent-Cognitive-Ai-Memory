@@ -24,7 +24,10 @@ class CheckVerdict(str, Enum):
 
 
 class ReceiptError(ValidationError, ValueError):
-    """Raised when a verification receipt is malformed or inconsistent."""
+    """Raised when a verification receipt is malformed or inconsistent.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
 
 def _require_non_negative_int(value: Any, name: str) -> int:
@@ -38,6 +41,8 @@ def verdict_from_checks(
     required: Iterable[str],
 ) -> CheckVerdict:
     """Aggregate deterministic check receipts into a release verdict.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
 
     Rules:
     - At least one non-empty required check ID must be specified.
@@ -117,7 +122,10 @@ def verdict_from_tests(
     failed: int,
     errors: int = 0,
 ) -> CheckVerdict:
-    """Convert test execution counts into an honest :class:`CheckVerdict`."""
+    """Convert test execution counts into an honest :class:`CheckVerdict`.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
     passed_count = _require_non_negative_int(passed, "passed")
     failed_count = _require_non_negative_int(failed, "failed")
     error_count = _require_non_negative_int(errors, "errors")

@@ -1,5 +1,11 @@
 """Zero-dependency transports for :mod:`mnemocore.hybrid.dream`.
 
+Stable: :func:`resolve_model` and :class:`DreamProviderError` (used by the
+``mnemocore-v3 dream`` plan command). Experimental: :func:`build_dreamer`,
+:class:`OpenAICompatibleDreamer` and :class:`OllamaDreamer` are not called by any
+shipped surface and may change or be removed in any minor release (see
+``mnemocore.experimental``).
+
 Two providers cover both deployment shapes:
 
 - :class:`OllamaDreamer` talks to a local Ollama daemon (``127.0.0.1:11434``),
@@ -378,6 +384,8 @@ def build_dreamer(
 ) -> Dreamer:
     """Construct the dreamer a :class:`DreamSettings` selects.
 
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+
     Refuses to build anything while dreaming is disabled, so a billable
     transport can never exist by accident. ``provider="none"`` returns
     :class:`~mnemocore.hybrid.dream.NullDreamer` (a no-op proposer) instead of
@@ -605,7 +613,10 @@ def _post_json(
 
 @dataclass
 class OpenAICompatibleDreamer:
-    """Chat-completions dreamer for any OpenAI-compatible endpoint."""
+    """Chat-completions dreamer for any OpenAI-compatible endpoint.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4.1-nano"
@@ -696,7 +707,10 @@ class OpenAICompatibleDreamer:
 
 @dataclass
 class OllamaDreamer:
-    """Local Ollama dreamer (default ``http://127.0.0.1:11434``)."""
+    """Local Ollama dreamer (default ``http://127.0.0.1:11434``).
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     host: str = "http://127.0.0.1:11434"
     model: str = "llama3.1:8b"
