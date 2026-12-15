@@ -10,7 +10,7 @@ import stat
 import threading
 import unicodedata
 import weakref
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import timedelta
@@ -165,20 +165,8 @@ def _bind_connection(
 
 
 @contextmanager
-def _connection_scope(
-    path: Path,
-    *,
-    connect_fn: Callable[[Path], sqlite3.Connection] | None = None,
-) -> Iterator[sqlite3.Connection]:
+def _connection_scope(path: Path) -> Iterator[sqlite3.Connection]:
     """Yield a thread-bound reusable SQLite connection or open a short-lived one."""
-    if connect_fn is not None and connect_fn is not _connect:
-        connection = connect_fn(path)
-        try:
-            yield connection
-        finally:
-            connection.close()
-        return
-
     key = _canonical_path_key(path) if str(path) != ":memory:" else ":memory:"
     by_path: dict[str, sqlite3.Connection] | None = getattr(
         _THREAD_ACTIVE_CONNS, "by_path", None

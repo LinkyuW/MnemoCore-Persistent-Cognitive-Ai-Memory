@@ -46,7 +46,6 @@ from .models import (
 from .sqlite_codecs import _row_to_record, _timestamp_to_storage
 from .sqlite_writes import (
     _canonical_json,
-    _connect,
     _connection_scope,
     _remember_on_conn,
 )
@@ -520,7 +519,7 @@ def _quarantine(
         raise ValidationError("reason must be a non-empty string")
 
     try:
-        with _connection_scope(path, connect_fn=_connect) as connection:
+        with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -716,7 +715,7 @@ def _restore(
     clean_reason = _sanitize_quarantine_reason(reason)
 
     try:
-        with _connection_scope(path, connect_fn=_connect) as connection:
+        with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -963,7 +962,7 @@ def _remember_derived_sqlite(
             raise ValidationError("idempotency_key must not contain control characters")
 
     try:
-        with _connection_scope(path, connect_fn=_connect) as connection:
+        with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
             try:
                 connection.execute("BEGIN IMMEDIATE")
@@ -1129,7 +1128,7 @@ def _trace_downstream_sqlite(
         raise ValidationError("memory_id must be a non-empty string")
     norm_id = memory_id.strip()
     try:
-        with _connection_scope(path, connect_fn=_connect) as connection:
+        with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
             exists = connection.execute(
                 "SELECT 1 FROM memories WHERE scope_key = ? AND id = ?",

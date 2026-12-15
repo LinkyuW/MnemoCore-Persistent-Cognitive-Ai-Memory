@@ -156,16 +156,6 @@ def _get_block_owner(
     return None if row is None else str(row[0])
 
 
-def _get_scope_block_owners(conn: sqlite3.Connection, scope_key: str) -> dict[str, str]:
-    if not _table_exists(conn, "memory_block_owners"):
-        return {}
-    rows = conn.execute(
-        "SELECT label, owner_agent_id FROM memory_block_owners WHERE scope_key = ?",
-        (scope_key,),
-    ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
-
-
 def _check_single_writer(
     existing_owner: str | None,
     caller_agent_id: str | None,

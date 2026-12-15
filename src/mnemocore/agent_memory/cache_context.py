@@ -162,11 +162,6 @@ def _extract_provenance_view(
     return (prov.source_trust.value, prov.origin, prov.caveats)
 
 
-def _extract_trust_label(record: MemoryRecord) -> str:
-    trust, _origin, _caveats = _extract_provenance_view(record)
-    return _escape_header_field(trust)
-
-
 def quarantine_restore_caveat(entry: MemoryHistoryEntry) -> str:
     """Format the ``quarantined:<ts>:<reason>`` caveat for a QUARANTINED history entry.
 

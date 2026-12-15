@@ -211,22 +211,6 @@ def _finalize_hybrid_sidecar_scrub(sidecar_path: Path, tmp_sidecar: Path) -> Non
     _restrict_file_permissions(sidecar_path)
 
 
-def _scrub_hybrid_sidecar(
-    db_path: Path,
-    scope_key: str,
-    erased: set[str],
-) -> None:
-    """Physically erase *erased* IDs from co-located ``<db>.hybrid.db`` sidecar."""
-    prepared = _prepare_hybrid_sidecar_scrub(db_path, scope_key, erased)
-    if prepared is None:
-        return
-    sidecar_path, tmp_sidecar = prepared
-    try:
-        _finalize_hybrid_sidecar_scrub(sidecar_path, tmp_sidecar)
-    finally:
-        _cleanup_temp_db_files(tmp_sidecar)
-
-
 def _iter_chunks(
     items: Sequence[str], size: int = _SQL_CHUNK_SIZE
 ) -> Iterator[Sequence[str]]:
