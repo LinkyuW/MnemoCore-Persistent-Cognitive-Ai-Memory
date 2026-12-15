@@ -925,3 +925,87 @@ def test_cli_compile_context_shares_mcp_options_and_output(tmp_path: Path) -> No
     rc, _, err = _run_cli_json(db_path, "compile-context", "--max-pinned-bytes", "0")
     assert rc == 1
     assert "'max_pinned_bytes' must be an integer between 1 and" in err
+
+
+def test_cli_mcp_subcommand_forwards_every_stdio_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemocore.mcp import v3_stdio
+
+    db_path = tmp_path / "cli_mcp_flags.db"
+    captured: list[str] = []
+
+    def _fake_stdio_main(argv: list[str], **kwargs: object) -> int:
+        captured.extend(argv)
+        return 0
+
+    monkeypatch.setattr(v3_stdio, "main", _fake_stdio_main)
+    rc = main(
+        [
+            "--db",
+            str(db_path),
+            "mcp",
+            "--workspace",
+            "w1",
+            "--admission",
+            "strict",
+            "--memory-review=assisted",
+            "--review-approved-ids",
+            "mem-1,mem-2",
+            "--max-payload-bytes=4096",
+            "--allow-write",
+        ]
+    )
+    assert rc == 0
+    assert "--workspace=w1" in captured
+    for expected in (
+        "--admission",
+        "strict",
+        "--memory-review=assisted",
+        "--review-approved-ids",
+        "mem-1,mem-2",
+        "--max-payload-bytes=4096",
+        "--allow-write",
+    ):
+        assert expected in captured
+
+    # Non-mcp commands still reject unknown flags instead of forwarding them.
+    with pytest.raises(SystemExit) as excinfo:
+        main(["stats", "--db", str(db_path), "--admission", "strict"])
+    assert excinfo.value.code == 2
+
+
+def test_cli_mcp_subcommand_runs_server_with_review_and_admission_flags(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "cli_mcp_review.db"
+    req = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
+        + b"\n"
+    )
+    out = io.BytesIO()
+    rc = main(
+        [
+            "mcp",
+            "--db",
+            str(db_path),
+            "--workspace",
+            "w1",
+            "--admission",
+            "strict",
+            "--memory-review",
+            "assisted",
+            "--review-approved-ids",
+            "mem-1",
+        ],
+        mcp_stdin=io.BytesIO(req),
+        mcp_stdout=out,
+    )
+    assert rc == 0
+    tools = {
+        t["name"] for t in json.loads(out.getvalue().decode("utf-8"))["result"]["tools"]
+    }
+    # Assisted review mode swaps the tool surface for the review tools.
+    assert "memory_review_next" in tools
+    assert "memory_review_submit" in tools
+    assert "memory_remember" not in tools

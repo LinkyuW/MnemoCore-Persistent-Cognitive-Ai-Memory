@@ -249,30 +249,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_stats, suppress_defaults=True)
 
     p_mcp = subparsers.add_parser(
-        "mcp", help="Run the zero-daemon v3 stdio MCP server."
+        "mcp",
+        help="Run the zero-daemon v3 stdio MCP server.",
+        description=(
+            "Run the zero-daemon v3 stdio MCP server. Scope and --db options are "
+            "shared with the other commands; every other option is forwarded "
+            "unchanged to the stdio server's own parser:"
+        ),
+        epilog=v3_stdio.build_parser().format_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_common_options(p_mcp, suppress_defaults=True)
-    p_mcp.add_argument(
-        "--allow-write",
-        action="store_true",
-        help="Enable write tools in MCP mode. Read-only by default.",
-    )
-    p_mcp.add_argument(
-        "--allow-export",
-        action="store_true",
-        help="Enable memory_export tool in MCP mode.",
-    )
-    p_mcp.add_argument(
-        "--model",
-        default=None,
-        help="Optional caller model ID for per-model utility filtering.",
-    )
-    p_mcp.add_argument(
-        "--candidate-budget",
-        type=int,
-        default=5000,
-        help="Maximum candidate records scanned by HybridMemoryRuntime (default: 5000).",
-    )
 
     p_verify = subparsers.add_parser(
         "verify", help="Verify the SHA-256 hash-chained audit journal for the scope."
@@ -584,7 +571,11 @@ def main(
     err = stderr if stderr is not None else sys.stderr
 
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args, forwarded_args = parser.parse_known_args(
+        list(argv) if argv is not None else None
+    )
+    if forwarded_args and args.command != "mcp":
+        parser.error(f"unrecognized arguments: {' '.join(forwarded_args)}")
 
     try:
         db_path, scope, as_json = _resolve_common(args)
@@ -595,16 +586,10 @@ def main(
                 f"--tenant={scope.tenant_id}",
                 f"--user={scope.user_id}",
                 f"--agent={scope.agent_id}",
-                f"--candidate-budget={args.candidate_budget}",
             ]
             if scope.project_id is not None:
                 mcp_argv.append(f"--workspace={scope.project_id}")
-            if args.allow_write:
-                mcp_argv.append("--allow-write")
-            if args.allow_export:
-                mcp_argv.append("--allow-export")
-            if args.model is not None:
-                mcp_argv.append(f"--model={args.model}")
+            mcp_argv.extend(forwarded_args)
             return int(v3_stdio.main(mcp_argv, stdin=mcp_stdin, stdout=mcp_stdout))
 
         if args.command == "remember":
