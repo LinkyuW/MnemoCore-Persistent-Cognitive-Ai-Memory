@@ -16,6 +16,9 @@ Optional extras:
 
 - `pip install "mnemocore[server]"` — optional scoped FastAPI HTTP layer (`create_v3_app`).
 - `pip install "mnemocore[dev]"` — test, typecheck, and lint toolchain.
+- `pip install "mnemocore[mcp]"` - FastMCP adapter in `mnemocore.integrations.mcp` (the stdio `mnemocore-mcp` server needs no extra).
+- `pip install "mnemocore[semantic]"` - optional dense `SemanticEmbedder` backend.
+- `pip install "mnemocore[all]"` - every optional extra.
 
 ---
 
@@ -178,13 +181,7 @@ with SyncAgentMemory.open("forensics.db", scope=scope) as memory:
     untrusted = memory.remember(
         "External webhook claims deploy freeze starts Friday.",
         kind=MemoryKind.OBSERVATION,
-        metadata={
-            "provenance": {
-                "source_trust": SourceTrust.EXTERNAL_UNTRUSTED.value,
-                "caveats": ["unverified external feed"],
-            }
-        },
-    )
+    )  # plain remember() is stored as external_untrusted
 
     # Derived summary inherits EXTERNAL_UNTRUSTED taint and preserves all caveats
     # even if a higher trust level is requested.
@@ -193,6 +190,7 @@ with SyncAgentMemory.open("forensics.db", scope=scope) as memory:
         source_memory_ids=[untrusted.id],
         kind=MemoryKind.SUMMARY,
         requested_trust=SourceTrust.USER_DIRECT,
+        caveats=["unverified external feed"],
     )
     assert summary.metadata["provenance"]["source_trust"] == "external_untrusted"
 

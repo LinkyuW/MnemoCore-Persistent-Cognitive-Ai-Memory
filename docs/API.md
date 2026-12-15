@@ -27,7 +27,7 @@ Open via `await AgentMemory.open(path, scope=scope)` or `SyncAgentMemory.open(pa
 | **Audit & Portability** | `verify_chain() -> ChainVerificationResult` · `verify_commitments() -> CommitmentVerificationResult` · `manifest() -> StoreManifest` · `export_bundle(*, include_blocks=True, include_utility=True, allow_secrets=False, signing_key=None)` · `import_bundle(bundle, *, admission_filter=None, trust_ledger=False, allow_rescope=False, overwrite_blocks=False, signing_key=None) -> ImportReport` |
 
 ### Prompt-Cache-Stable Context Compiler (`mnemocore.agent_memory.cache_context`)
-- `CacheStableContextConfig(max_pinned_bytes=25_600, max_pinned_lines=200, observation_token_budget=4_000, tail_token_budget=1_000, include_triple_timestamps=True, compact_before=None, deduplicate_tail=True)`
+- `CacheStableContextConfig(max_pinned_bytes=25_600, max_pinned_lines=200, observation_token_budget=4_000, tail_token_budget=1_000, include_triple_timestamps=True, compact_before=None, deduplicate_tail=True, max_caveats_per_record=8, max_caveat_chars=200)`
 - `compile_cache_stable_context(records, *, blocks=(), dynamic_hits=(), config=None, term_weights=None) -> CacheStableContextResult`
 - `measure_prefix_stability(previous, current) -> dict[str, Any]`
 - `CacheStableContextCompiler(config=None)`
@@ -35,7 +35,12 @@ Open via `await AgentMemory.open(path, scope=scope)` or `SyncAgentMemory.open(pa
 ### Provenance & Admission (`provenance.py`, `admission.py`)
 - `SourceTrust`: `EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` / `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT`.
 - `Provenance`, `derive_provenance`, `extract_provenance`, `extract_trust`, `compute_blast_radius`.
-- `AdmissionConfig`, `AdmissionFilter`, `admit_or_skip`.
+- `AdmissionConfig`, `AdmissionFilter`, `AdmissionDecision`, `AdmissionResult`, `admit_or_skip(memory, scope, content, *, kind=OBSERVATION, metadata=None, idempotency_key=None, confidence=1.0, observed_at=None, valid_from=None, valid_to=None, admission_filter=None, config=None) -> AdmissionResult`. `AdmissionConfig` also carries the opt-in write-time contradiction fields `detect_contradictions`, `auto_supersede`, `contradiction_candidate_limit`, `contradiction_min_confidence` (see [CONFIGURATION.md](CONFIGURATION.md)); results surface them as `AdmissionDecision.contradiction_ids` / `superseded_ids`.
+
+### Contradiction Detection (`mnemocore.agent_memory.conflicts`, re-exported from `mnemocore`)
+- `find_contradictions(content, candidates, *, kind=FACT, config=None) -> tuple[ContradictionCandidate, ...]`: pure, zero-LLM; flags active stateful candidates (`FACT`, `PREFERENCE`, `DECISION`, `PROCEDURE`) that `content` contradicts.
+- `await detect_contradictions(memory, scope, content, *, kind=FACT, candidate_limit=32, config=None) -> tuple[ContradictionCandidate, ...]`: fetches full-scope FTS plus recent active candidates from an `AgentMemory` (the `scope` must equal the client's scope) and runs `find_contradictions`. Never writes.
+- `ContradictionConfig(min_confidence=0.65, stateful_kinds=STATEFUL_CONTRADICTION_KINDS)`; `ContradictionCandidate(memory_id, confidence, reason, shared_entities, matched_slot, target_kind)` where `reason` is `transition_update`, `polarity_inversion`, or `singular_slot_conflict`.
 
 ### Utility, Checks, and Assisted Review (`utility.py`, `checks.py`, `review.py`)
 - `UtilityLedger`, `UtilityStats`, `PrunePolicy`, `OutcomeSource` (`COUNTERFACTUAL`, `VERIFIED_CHECK`, `ONLINE`).
@@ -43,11 +48,32 @@ Open via `await AgentMemory.open(path, scope=scope)` or `SyncAgentMemory.open(pa
 - `ReviewBudget`, `ReviewPolicy(enabled=False, approved_scope=..., approved_ids=None, approval_verifier=None, allow_metadata_approval=False, ...)`, `MemoryReviewSession` (`maintenance_status()`, `next_batch()`, `submit_review()`).
 
 ### Hybrid Retrieval & Sleep (`mnemocore.hybrid`)
-- `HybridMemoryRuntime` / `SyncHybridMemoryRuntime`: `.recall(scope, query, *, limit=10, hidden_memory_ids=None, kind=None)`, `.remember(...)`, `.get(...)`, `.forget(...)`, `.apply(plan)`.
+- `HybridMemoryRuntime` / `SyncHybridMemoryRuntime`: `.recall(scope, query, *, limit=10, hidden_memory_ids=None, kind=None)`, `.recall_with_plan(scope, query, *, limit=10, hidden_memory_ids=None, kind=None, reference_time=None, utility_scores=None, utility_weight=0.0, abstention=None) -> PlannedRetrievalResponse`, `.remember(...)`, `.get(...)`, `.forget(...)`, `.apply(plan)`, `.last_retrieval_observability`. Constructor options include `enable_planning`, `enable_ppr`, `ppr_weight`, `projection_store`, and `persist_projections`.
+- `plan_retrieval(query, *, reference_time=None, enable_ppr=True, enable_temporal=True, enable_decay=True) -> RetrievalPlan` (`mnemocore.hybrid.planner`): deterministic, zero-LLM intent planner. `RetrievalPlan` carries `original_query`, `effective_query`, `intent` (`"exact_lookup"`, `"temporal"`, `"associative_multihop"`), `temporal`, `entities`, `use_ppr`, `use_decay`, `has_technical_identifiers`, `strategy_boosts`. Also `filter_records_by_temporal_plan`, `record_matches_temporal_plan`, `RetrievalIntent`.
+- `RetrievalObservability(candidate_count, scoring_version, abstained, abstention_reason, intent, ppr_used, fts_backend)` (`mnemocore.hybrid.contracts`): content-free diagnostics of the latest retrieval; `intent` is the planner intent.
+- `ScopedProjectionStore.for_main_db(path, *, scope, read_only=False)` (`mnemocore.hybrid`): rebuildable `<db>.hybrid.db` sidecar (`quantized_embeddings`, `graph_nodes`, `graph_edges`, `projection_meta`).
 - `HybridRetriever`: `.retrieve_with_abstention(...)`, `.retrieve(...)`, `AbstentionConfig`, `DecayConfig.kind_aware()`, `ScopedFTSIndex`, `ScopedHDVCache`.
 - `pack_context`, `compute_idf_term_weights`, `evaluate_packed_utility`, `calibrate_conformal_threshold`, `apply_conformal_gate`.
 - `bitemporal_ppr`, `extract_entities`, `infer_associative_edges`, `parse_temporal_query`, `matches_tags`, `compile_metadata_filter`, `matches_metadata`.
 - `run_sleep_cycle`, `SleepTask`, `RunResult`, `CounterfactualObservation`, `SleepReport`.
+
+### Onboarding (`mnemocore.onboarding`)
+Imported from its own module (not re-exported from `mnemocore`). Offline, idempotent, secret-scanned scope onboarding; see [ONBOARDING.md](ONBOARDING.md).
+- `OnboardingAnswers(project_name, stack=(), conventions=(), preferences=(), seed_facts=(), read_only_blocks=False, schema_version=1)` with `OnboardingAnswers.from_mapping(payload)` (strict: unknown keys refused).
+- `plan_onboarding(answers, *, existing_blocks=(), existing_contents=(), quarantined_contents=(), caller_agent_id=None) -> OnboardingPlan`: read-only; lists `steps`, `skipped`, `warnings`.
+- `apply_onboarding(plan, *, upsert_block, remember) -> OnboardingReceipt`: writes only through the two injected callables, after re-validating every step.
+- `render_block_values(answers) -> dict[str, str]`, `BLOCK_SPECS`, `OnboardingStep`, `OnboardingPlan`, `OnboardingReceipt`, `OnboardingError`.
+- CLI: `mnemocore-v3 onboard --answers FILE [--apply]` (plan only unless `--apply`).
+
+### Dreaming (`mnemocore.hybrid`; opt-in, off by default)
+Bounded, proposals-only memory consolidation; full contract and agent procedure in [DREAM.md](DREAM.md).
+- `DreamSettings.from_env(environ=None)` / `.ensure_enabled(action=...)`; `DreamBudget(max_input_tokens=120_000, max_output_tokens=20_000, max_usd=0.05, max_calls=200)`; `DreamLedger(budget, model=None)`; `ModelProfile(name, usd_per_mtok_input, usd_per_mtok_output)`.
+- `plan_dream(records, *, similarity_threshold=0.70, batch_size=16, max_clusters=200, include_superseded=False, model=None, max_output_tokens_per_cluster=160, max_records=5000) -> DreamPlan`: offline, deterministic, read-only.
+- `render_cluster_prompt(cluster, *, max_output_tokens=160) -> str`.
+- `validate_proposals(raw, *, allowed_ids, max_text_chars=600, min_source_trust=SourceTrust.EXTERNAL_UNTRUSTED, inherited_caveats=()) -> (list[DreamProposal], list[str])`.
+- `run_dream(plan, dreamer, *, ledger=None, gate=None, cache=None, max_output_tokens_per_cluster=160) -> DreamReport`: never writes to storage.
+- `build_dreamer(settings, *, api_key=None, base_url=None, host=None, allow_insecure_http=False, allow_private_hosts=False, allow_remote_host=False) -> Dreamer` (raises `DreamDisabledError` while dreaming is off); `resolve_model(name=None) -> ModelProfile`; transports `OllamaDreamer`, `OpenAICompatibleDreamer`, `NullDreamer`; errors `DreamError`, `DreamDisabledError`, `DreamProviderError`.
+- CLI: `mnemocore-v3 dream` plans offline and makes no model calls.
 
 ---
 

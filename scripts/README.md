@@ -6,11 +6,8 @@ engine keeps `dependencies = []`; the release workflow runs exactly one of them
 
 | Script | Purpose | Requires |
 | --- | --- | --- |
-| `ops/agent_memory_release_smoke.py` | Post-publish smoke test invoked by `.github/workflows/release-publish.yml`: exercises the released entry points without installing extra packages. | stdlib |
-| `ops/healthcheck.py` | Container healthcheck for the optional FastAPI v3 app (`GET /health`, exit code drives Docker). | stdlib |
-| `ops/upload_hf.py` | Manual helper that uploads the static demo to the Hugging Face Space. Not used by CI. | `huggingface_hub` (install manually) |
+| `ops/agent_memory_release_smoke.py` | Pre-publish smoke test invoked by `.github/workflows/release-publish.yml`: exercises the released entry points without installing extra packages. | stdlib |
 | `ops/check_links.py` | Resolves every relative Markdown link offline; exits non-zero on a broken target. | stdlib |
-| `docker/entrypoint.sh` | Container entrypoint used by the Docker image. | POSIX shell |
 
 ## Removed in the 2026-12 hygiene pass
 

@@ -8,7 +8,7 @@ SQLite file — no REST server, no API key, no Docker required:
 | Surface | Where it lives | What it is |
 | --- | --- | --- |
 | **Stdio MCP server** | `mnemocore.mcp` (`mnemocore-mcp` / `python -m mnemocore.mcp.v3_stdio`) | JSON-RPC 2.0 over stdio, read-only by default |
-| **v3 CLI** | `mnemocore.cli` (`mnemocore-v3`, also aliased as `mnemocore-cli`) | `remember` / `recall` / `history` / `stats` / `blocks` / `verify` / `export` / `import` |
+| **v3 CLI** | `mnemocore.cli` (`mnemocore-v3`, also aliased as `mnemocore-cli`) | `remember` / `recall` / `history` / `stats` / `blocks` (`list` / `set` / `append`) / `compile-context` / `quarantine` / `restore` / `trace-downstream` / `verify` / `manifest` / `export` / `import` / `dream` / `onboard` / `mcp` |
 | **Framework adapters** | `mnemocore.integrations` (`src/mnemocore/integrations/`) | `AgentMemoryBridge`, `LangGraphMemory`, `CrewAIMemoryTools`, `OpenClawMemory`, `MCPMemoryTools` |
 | **Optional HTTP API** | `mnemocore.api.v3_app.create_v3_app` (`mnemocore[server]`) | Scoped FastAPI `/v3/memories` routes with an injected `ScopeAuthorizer` |
 | **Client templates** | `integrations/claude_code/`, `integrations/codex/` (this directory) | Assisted memory-review subagent templates |
@@ -39,7 +39,10 @@ The full guide with flags and safety invariants is
 ```
 
 Read-only by default (`memory_search`, `memory_get`, `memory_history`,
-`memory_stats`). Add `--allow-write` for `memory_remember` / `memory_forget`,
+`memory_stats`, `memory_verify`, `memory_manifest`, `memory_blocks_list`,
+`memory_compile_cache_context`, `memory_trace_downstream`). Add `--allow-write`
+for `memory_remember`, `memory_forget`, `memory_quarantine`, `memory_restore`,
+`memory_record_outcome`, `memory_block_append` / `memory_block_replace`,
 `--allow-export` for `memory_export`, `--admission strict` for the pre-write
 admission gate, and `--memory-review assisted --workspace <project>` for the
 proposals-only assisted review mode. Without `mnemocore-mcp` on `PATH`, invoke

@@ -134,4 +134,25 @@ Discover multi-hop supporting facts with zero LLM calls:
 - **Retirement & per-model hiding**: Requires `>= 2` distinct harmful tasks and Beta posterior `<= 0.3` (`PrunePolicy`). If a memory helps Model A while harming Model B, global retirement is blocked and the memory is hidden **only** for Model B (`hidden_for`).
 - **Online vs. counterfactual separation**: Unverified online feedback (`OutcomeSource.ONLINE`) has zero ranking, hiding, or retirement weight.
 
+## 7. v6.2 Additions
+
+### Intent-Aware Retrieval Planner (`plan_retrieval`)
+`HybridMemoryRuntime.recall_with_plan()` (and the sync equivalent) runs a deterministic, zero-LLM planner before scoring. `plan_retrieval(query, *, reference_time=None, enable_ppr=True, enable_temporal=True, enable_decay=True) -> RetrievalPlan` (`mnemocore.hybrid.planner`):
+
+- Strips temporal phrases into `effective_query` so FTS5/HDV scoring is not diluted by calendar words, and keeps the parsed window in `plan.temporal`.
+- Classifies `plan.intent` as `"exact_lookup"`, `"temporal"`, or `"associative_multihop"` (two or more entities or a relational cue such as `why` / `caused` / `depends` activates PPR via `plan.use_ppr`).
+- Turns recency decay off for explicit historical queries (`plan.use_decay`) and requests a lexical boost for technical identifiers (`plan.strategy_boosts`, effective in `"rrf"` mode).
+- The chosen intent is surfaced as `RetrievalObservability.intent` (alongside `ppr_used` and `fts_backend`) on `runtime.last_retrieval_observability`, and the full plan is on `PlannedRetrievalResponse.plan`. Disable planning with `HybridMemoryRuntime(..., enable_planning=False)`.
+
+### Warm FTS5 / PPR Runtime Cache
+`HybridMemoryRuntime` keeps the scope's active records, the `ScopedFTSIndex`, the `ScopedHDVCache`, and the `ScopedGraphIndex` warm between calls. They are refreshed only when the exact-scope watermark (`scope_watermark`) changes, and `remember()` patches the cache in place when the watermark advances by exactly one write. Repeated recalls therefore skip FTS5 and graph rebuilds. Reads go through a pooled SQLite connection.
+
+### Hybrid Sidecar & 1-Bit Quantization
+With `persist_projections=True` (or an explicit `ScopedProjectionStore`), the runtime persists derived state to the co-located `<db>.hybrid.db` instead of the authoritative `memory.db`: `quantized_embeddings` (1-bit sign-quantized vectors plus unit-norm `float32` vectors, used for the optional semantic lane), `graph_nodes`, `graph_edges`, and `projection_meta` (monotonic watermark). When an embedder is configured over a larger corpus, retrieval first screens candidates by Hamming similarity on the binary vectors, then reranks the survivors with exact cosine similarity. `mnemocore-mcp` opens the sidecar automatically (read-only unless `--allow-write`). The sidecar is rebuildable and is scrubbed by `erase()`; see [DEPLOYMENT.md](DEPLOYMENT.md).
+
+### Contradiction Detection
+`find_contradictions(content, candidates, *, kind=FACT, config=None)` (pure) and `await detect_contradictions(memory, scope, content, *, kind=FACT, candidate_limit=32, config=None)` (`mnemocore.agent_memory.conflicts`, also exported from `mnemocore`) flag active `FACT` / `PREFERENCE` / `DECISION` / `PROCEDURE` records that a candidate write contradicts, using three explicit signals: `transition_update`, `polarity_inversion`, and `singular_slot_conflict`. Detection never writes. Opt in at write time with `AdmissionConfig(detect_contradictions=True, auto_supersede=True)` in `admit_or_skip()`; see [CONFIGURATION.md](CONFIGURATION.md) and [API.md](API.md).
+
+---
+
 See also: [Quickstart](AGENT_MEMORY_QUICKSTART.md) · [API Reference](API.md) · [Performance](PERFORMANCE.md)

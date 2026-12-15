@@ -24,8 +24,8 @@ Evidence: the full suite (`tests/agent_memory`, `tests/hybrid`, `tests/integrati
 reproducible offline, and the packaging smoke (wheel + sdist, clean venv,
 entry points, `py.typed`) is green.
 
-See [`docs/status/2026-12-14-v6.1.0-status.md`](status/2026-12-14-v6.1.0-status.md)
-for the v6.1.0 baseline snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
+See [`docs/status/2026-12-15-v6.2.0-status.md`](status/2026-12-15-v6.2.0-status.md)
+for the current status snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
 v6.2.0 per-release record.
 
 | Component | Status |
@@ -100,12 +100,12 @@ v6.2.0 per-release record.
 - 1-bit binary semantic quantization screening with persisted float32 + bitmask embeddings and incremental SQLite graph sidecar (`<db>.hybrid.db`) with GDPR erasure scrubbing
 - Zero-LLM write-time contradiction detection (`detect_contradictions` / `find_contradictions` with optional `auto_supersede`)
 - Guided onboarding (`mnemocore.onboarding`, `mnemocore-v3 onboard`): dry-run-first, secret-scanned setup creating pinned core blocks and seed facts
-- Bounded Memory Dreamer (`hybrid/dream.py`, `hybrid/dream_providers.py`, `mnemocore-v3 dream`): opt-in (`MNEMOCORE_DREAM=off` by default) deterministic planner, hard call/token/USD budget ceilings, zero-dependency HTTP proposers, and `gate=` hook for `run_sleep_cycle()`
+- Bounded Memory Dreamer (`hybrid/dream.py`, `hybrid/dream_providers.py`, `mnemocore-v3 dream`): opt-in (off unless `MNEMOCORE_DREAM` is set to `1`) deterministic planner, hard call/token/USD budget ceilings, zero-dependency HTTP proposers, and `gate=` hook for `run_sleep_cycle()`
 - Consistent-snapshot `verify_commitments()`, downstream `derived_from` erasure cascade, supersession trust reset, unsigned bundle protections, and MCP outcome model enforcement
 
 ---
 
-## Planned Roadmap (v6.2+ / v7)
+## Planned Roadmap (v6.3+ / v7)
 
 All future additions preserve the **zero-dependency stdlib core**
 (`dependencies = []`); heavier accelerators or neural components remain strictly
@@ -113,13 +113,14 @@ opt-in extras.
 
 ### Near-term directions
 
+- **Dreamer wiring**: connect the `gate=` hook to the deterministic `run_sleep_cycle()` judge in a shipped entry point and expose dream tools over MCP (see [`specs/2026-12-14-bounded-dreamer.md`](specs/2026-12-14-bounded-dreamer.md) §5). Today the CLI `dream` command is plan-only.
 - **Adapter ecosystem**: additional lightweight framework adapters built strictly on top of `AgentMemory` and `HybridMemoryRuntime`
 - **Multi-agent conformal calibration**: online calibration-drift diagnostics and benchmark suites across larger multilingual corpora
 - **Optional HTTP deployment tooling**: expanded `ScopeAuthorizer` reference implementations for production REST deployments
 
 ### v6.x — Optional Semantic & Scale Extras
 
-- **Optional semantic embeddings & quantized index extra (`mnemocore[semantic]`)**: pluggable dense-embedding + binary/RaBitQ quantization adapters for large corpora (> 10k records) where lexical + BinaryHDV alone is insufficient, keeping exact-scope and bitemporal guarantees intact.
+- ~~Optional semantic embeddings & quantized index extra~~: shipped (`SemanticEmbedder` and `mnemocore[semantic]` in v6.1.0, 1-bit quantization sidecar in v6.2.0). Remaining: RaBitQ-style quantization for corpora above 10k records.
 - **Optional vectorized / accelerated HDV encoding**: optional NumPy/C-accelerated `BinaryHDV.encode` backend behind the existing pure-stdlib interface to eliminate cold-start encoding cost on large rebuilds while remaining bit-identical to the stdlib encoder.
 - **Persistent reviewed-proposal queue with scoped erasure**: durable storage and human-approval workflow for proposals submitted via `--memory-review assisted`, bound to exact `MemoryScope`, revision-checked on apply, and fully covered by `erase()` and `audit_journal`.
 
@@ -127,7 +128,7 @@ opt-in extras.
 
 - **External audit anchoring helpers**: standardized hooks for publishing periodic `StoreManifest` / `audit_journal` head hashes to external append-only logs or transparency anchors.
 - **Expanded multi-session evaluation harness**: larger synthetic and community-contributed multi-hop, temporal-shift, and taint-containment benchmarks runnable offline with zero API cost.
-- **Typed framework adapters**: lightweight, zero-overhead adapter packages for LangGraph, CrewAI, PydanticAI, and coding-agent ecosystems built directly on `SyncAgentMemory` / `AgentMemory` and `mnemocore-mcp`.
+- **Typed framework adapters**: LangGraph and CrewAI adapters already exist in `src/mnemocore/integrations/`; remaining work is PydanticAI and coding-agent ecosystems built directly on `SyncAgentMemory` / `AgentMemory` and `mnemocore-mcp`.
 
 ---
 

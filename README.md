@@ -72,7 +72,7 @@ with SyncAgentMemory.open("demo.db", scope=MemoryScope(user_id="dev", agent_id="
 
 Explore more:
 - **Interactive Browser Demo**: [Hugging Face Space (`Granis87/MnemoCore-Demo`)](https://huggingface.co/spaces/Granis87/MnemoCore-Demo) ([source](spaces/hf_static/index.html))
-- **Runnable Synthetic MCP Review Demo**: `PYTHONIOENCODING=cp1252 PYTHONPATH=src python examples/assisted_memory_review_demo.py`
+- **Runnable Synthetic MCP Review Demo**: `PYTHONPATH=src python examples/assisted_memory_review_demo.py`
 - **Benchmarks & Guides**: [Reproducible Benchmarks](#reproducible-benchmarks) · [Documentation](#documentation--optional-http-api)
 
 ---
@@ -162,8 +162,7 @@ with SyncAgentMemory.open("./memory.db", scope=scope) as memory:
     ext = memory.remember(
         "External webhook reported port 8080 timeout.",
         kind=MemoryKind.OBSERVATION,
-        metadata={"provenance": {"source_trust": "external_untrusted"}},
-    )
+    )  # plain remember() is stored as external_untrusted
     # Monotonic taint: derived summary stays external_untrusted even if USER_DIRECT is requested
     derived = memory.remember_derived(
         "Summary: port 8080 timeout reported.",
@@ -269,7 +268,7 @@ Run a dedicated, read-only review endpoint (`mnemocore-mcp --memory-review assis
 
 - **Claude Code template**: [integrations/claude_code/README.md](integrations/claude_code/README.md) (`memory-reviewer.md`, `mcp.review.example.json`)
 - **Codex template**: [integrations/codex/README.md](integrations/codex/README.md) (`memory-reviewer.toml`)
-- **Runnable synthetic demo**: `PYTHONIOENCODING=cp1252 PYTHONPATH=src python examples/assisted_memory_review_demo.py`
+- **Runnable synthetic demo**: `PYTHONPATH=src python examples/assisted_memory_review_demo.py`
 
 ### 2. Sleep-with-Ground-Truth Consequence Benchmark (`benchmarks/consequence_eval.py`)
 
@@ -303,6 +302,11 @@ PYTHONPATH=src python benchmarks/consequence_eval.py
 - **Roadmap**: [docs/ROADMAP.md](docs/ROADMAP.md)
 - **Test Lanes & CI**: [docs/TEST_LANES.md](docs/TEST_LANES.md)
 - **Glossary**: [docs/GLOSSARY.md](docs/GLOSSARY.md)
+- **Bounded Dreamer**: [docs/DREAM.md](docs/DREAM.md)
+- **Guided Onboarding**: [docs/ONBOARDING.md](docs/ONBOARDING.md)
+- **Status Snapshot**: [docs/status/2026-12-15-v6.2.0-status.md](docs/status/2026-12-15-v6.2.0-status.md)
+- **Security Policy & Beta Policy**: [SECURITY.md](SECURITY.md), [docs/BETA_POLICY.md](docs/BETA_POLICY.md)
+- **Contributing**: [CONTRIBUTING.md](CONTRIBUTING.md)
 - **Archived Pre-v3 Notes**: [docs/archive/README.md](docs/archive/README.md)
 - **Optional v3 REST API**: install `pip install "mnemocore[server]"` and construct `mnemocore.api.create_v3_app(sqlite_path, scope_authorizer=...)`.
 

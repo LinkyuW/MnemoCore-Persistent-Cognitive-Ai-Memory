@@ -29,15 +29,7 @@ decay = DecayConfig.kind_aware(
 )
 ```
 
-| `MemoryKind` | Default Half-Life | Intended Role |
-| --- | ---: | --- |
-| `observation` | `14.0` days | Short-lived runtime observations |
-| `episode` | `21.0` days | Session-level task episodes |
-| `summary` | `45.0` days | Consolidated summaries |
-| `fact` | `90.0` days | Verified repository/environment facts |
-| `decision` | `90.0` days | Architectural or workflow decisions |
-| `procedure` | `180.0` days | Durable playbooks and runbooks |
-| `preference` | `None` (no decay) | Stable user preferences (`1.0` factor at any age) |
+Default per-`MemoryKind` half-lives (only `preference` is non-decaying) are listed in [CONFIGURATION.md](CONFIGURATION.md#2-kind-aware-ebbinghaus-decay-decayconfig).
 
 > **Important**: `AbstentionConfig` runs **before** decay and counterfactual utility adjustments, so aged or high-utility memories cannot surface on irrelevant queries.
 

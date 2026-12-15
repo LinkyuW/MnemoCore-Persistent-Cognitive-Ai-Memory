@@ -211,7 +211,19 @@ mnemocore-v3 dream --db ./memory.db --json
 
 # Stricter clustering, smaller plan, custom budget and model profile
 mnemocore-v3 dream --db ./memory.db --similarity 0.8 --max-clusters 50 --max-usd 0.02 --model mistral-small-latest
+
+# Also consider SUPERSEDED records as consolidation candidates
+mnemocore-v3 dream --db ./memory.db --include-superseded --json
 ```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--similarity FLOAT` | `0.70` (or `MNEMOCORE_DREAM_SIMILARITY`) | Clustering threshold in `(0, 1]`. |
+| `--batch-size N` | `16` (or `MNEMOCORE_DREAM_BATCH_SIZE`) | Clusters per dream batch, recorded in the plan. |
+| `--max-clusters N` | `200` (or `MNEMOCORE_DREAM_MAX_CLUSTERS`) | Maximum consolidated clusters per plan. |
+| `--max-usd FLOAT` | `0.05` (or `MNEMOCORE_DREAM_MAX_USD`) | Budget ceiling for one dream run, used for `budget.within_budget`. |
+| `--model NAME` | `gpt-4.1-nano` (or `MNEMOCORE_DREAM_MODEL`) | Model profile used for cost estimation only. |
+| `--include-superseded` | off (or `MNEMOCORE_DREAM_INCLUDE_SUPERSEDED`) | Include `SUPERSEDED` records, not only `ACTIVE` ones, as consolidation candidates. |
 
 **On/off:** `dream` planning is always offline and read-only. Model-backed
 runs are disabled by default and require an explicit opt-in switch
@@ -229,7 +241,7 @@ threshold: BinaryHDV similarity and content-token Jaccard must both reach it.
 
 Providers (`OllamaDreamer`, `OpenAICompatibleDreamer`) and the gated proposer
 are library APIs for now: see
-[`docs/superpowers/specs/2026-12-14-bounded-dreamer.md`](superpowers/specs/2026-12-14-bounded-dreamer.md).
+[`docs/specs/2026-12-14-bounded-dreamer.md`](specs/2026-12-14-bounded-dreamer.md).
 
 ---
 

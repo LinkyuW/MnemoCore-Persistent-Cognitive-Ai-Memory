@@ -18,7 +18,7 @@ MnemoCore integrates cleanly with coding agents and web services through a **zer
 | `--allow-write` | off | Enables write tools (`memory_remember`, `memory_forget`, `memory_quarantine`, `memory_restore`, `memory_record_outcome`, `memory_block_append`, `memory_block_replace`). |
 | `--allow-export` | off | Enables `memory_export` (portable bundle export). |
 | `--admission off\|content\|strict` | `off` | Pre-write `AdmissionFilter` secret/noise gate (`strict` also deduplicates). |
-| `--model <id>` | `""` | Pins caller model ID for per-model `hidden_for` filtering (falls back to MCP `clientInfo.name`). |
+| `--model <id>` | `None` | Pins caller model ID for per-model `hidden_for` filtering (falls back to MCP `clientInfo.name`). |
 | `--memory-review off\|assisted` | `off` | Dedicated proposals-only assisted review mode. |
 | `--review-approved-ids <csv>` | `None` | Out-of-band comma-separated allowlist of memory IDs eligible for assisted review. |
 | `--review-approved-file <path>` | `None` | Out-of-band newline or JSON-array file of approved memory IDs. |
@@ -65,7 +65,7 @@ Minimal read-only `.mcp.json` example:
 }
 ```
 
-Add `--allow-write --admission strict` only when you want the agent to persist new memories. For explicit, on-demand, proposals-only review, use a **separate** MCP entry pointing at `mnemocore-mcp --memory-review assisted --workspace my-project --review-approved-file .mnemocore/review_approved_ids.txt`.
+Add `--allow-write --admission strict` only when you want the agent to persist new memories. For explicit, on-demand, proposals-only review, use a **separate** MCP entry pointing at `mnemocore-mcp --memory-review assisted --workspace my-project --review-approved-file .mnemocore/review-approved-ids.txt`.
 
 ---
 

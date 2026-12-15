@@ -29,7 +29,7 @@
 | **Prompt-Cache-Stable Context Compiler (`CacheStableContextCompiler`)** | Deterministic context builder (`compile_cache_stable_context()`) that places pinned blocks (bounded by `max_pinned_bytes` / `max_pinned_lines`) and canonical active memories into an append-only prefix before a cache breakpoint, keeping dynamic per-turn retrieval hits in the tail to maximize LLM prompt-cache hit rates. |
 | **Bitemporal PPR (`bitemporal_ppr()`)** | Scope-locked, time-bounded Personalized PageRank over memory relation graphs excluding invalidation edges (`supersedes`, `contradicts`) and reconstructing minimum-hop provenance paths. |
 | **Zero-LLM Graph Builder (`graph_builder`)** | Pure-stdlib entity extractor (`extract_entities()`, Unicode-aware) and associative edge builder (`infer_associative_edges()`) emitting IDF-weighted `co_entity`, chronological session `follows`, and BinaryHDV `similar_to` edges bounded by `max_edges_per_node` and `max_entity_df_ratio`. |
-| **Kind-Aware Decay (`DecayConfig.kind_aware()`)** | Opt-in soft recency and access-aware score multiplier floored at `0.3` with per-`MemoryKind` half-lives (e.g., shorter half-lives for `observation` / `episode`, non-decaying `preference` / `decision` / `procedure`). |
+| **Kind-Aware Decay (`DecayConfig.kind_aware()`)** | Opt-in soft recency and access-aware score multiplier floored at `0.3` with per-`MemoryKind` half-lives (`observation` 14 days, `episode` 21, `summary` 45, `fact` 90, `decision` 90, `procedure` 180). Only `preference` is non-decaying. See [CONFIGURATION.md](CONFIGURATION.md#2-kind-aware-ebbinghaus-decay-decayconfig). |
 
 ---
 
@@ -37,7 +37,7 @@
 
 | Term | Definition |
 | --- | --- |
-| **`SourceTrust`** | Ordered provenance trust tier attached to memories (`system_verified`, `user_direct`, `agent_internal`, `external_untrusted`) governing taint tracking and blast-radius auditing. |
+| **`SourceTrust`** | Ordered provenance trust tier attached to memories, from least to most trusted: `external_untrusted` < `tool_output` = `derived_summary` < `verified_code` < `user_direct` (`tool_output` and `derived_summary` share rank 2). Governs taint tracking and blast-radius auditing. |
 | **Monotonic Taint Propagation** | Invariant enforced by `remember_derived()`: a derived memory's effective trust can never exceed the minimum `SourceTrust` of its source memories, preventing untrusted external content from being laundered into high-trust facts. |
 | **Quarantine (`quarantine()` / `restore()`)** | Reversible containment status (`MemoryStatus.QUARANTINED`) that immediately excludes a suspect record from default recall, `HybridMemoryRuntime`, bundle export, and assisted review without erasing its audit history. |
 | **`DownstreamBlastRadius` (`trace_downstream()`)** | Structured lineage report listing every memory transitively derived from a suspect root memory ID so operators can inspect and quarantine affected downstream summaries. |

@@ -11,9 +11,9 @@ Every lifecycle transition appends a row to `memory_events` with a `MemoryEventT
 | `MemoryEventType` | Triggering Operation | Resulting `MemoryStatus` / Effect |
 | --- | --- | --- |
 | `remembered` | `remember()`, `remember_many()`, `remember_derived()`, `observe()` | Creates `ACTIVE` memory (and `derived_from` relations when derived). |
-| `reinforced` | `reinforce()` / idempotent re-observation | Updates confidence/timestamps without mutating identity. |
+| `reinforced` | *Reserved, not emitted in 6.2.0.* No `reinforce()` method exists and no code path appends this event. | Defined in `MemoryEventType` for forward compatibility only. |
 | `superseded` | `supersede()` | Closes old `[valid_from, valid_to)` window (`SUPERSEDED`) and inserts successor. |
-| `contradicted` | `contradict()` | Marks record `CONTRADICTED` with explicit evidence/reason. |
+| `contradicted` | *Reserved, not emitted in 6.2.0.* No `contradict()` method exists. Contradiction detection (`find_contradictions()` / `detect_contradictions()`) only reports candidates and never appends this event. | Defined in `MemoryEventType` for forward compatibility only. `MemoryStatus.CONTRADICTED` is likewise not set by any 6.2.0 operation. |
 | `quarantined` | `quarantine()` | Partitions record (`QUARANTINED`) out of default `get()`, `recall()`, `list()`, `export_bundle()`, `remember_derived()`, and `MemoryReviewSession`. |
 | `forgotten` | `forget()` | Soft-deletes record (`FORGOTTEN`); still readable with `include_forgotten=True`. |
 | `restored` | `restore()` | Restores `FORGOTTEN` or `QUARANTINED` record back to `ACTIVE`. |
@@ -77,7 +77,7 @@ assert result.valid is True
 
 ## 4. Content-Free Self-Hashing Manifest (`manifest()`)
 
-`await mem.manifest()` (`build_manifest(conn, scope)` / `mnemocore-v3 manifest`) produces a `StoreManifest` (`mnemocore.manifest/1`) containing:
+`await mem.manifest()` (`build_manifest(conn, scope)` / `mnemocore-v3 manifest`) produces a `StoreManifest` (`mnemocore-manifest-1`) containing:
 
 - `schema_version` (`3`), exact `scope`, and counts by `MemoryStatus` (`active`, `superseded`, `contradicted`, `quarantined`, `forgotten`)
 - `journal_valid`, `journal_entry_count`, `journal_head_seq`, `journal_head_hash`, and `commitment_count`

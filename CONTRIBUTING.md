@@ -24,7 +24,7 @@ pip install -e ".[dev]"
 
 ```bash
 # Run the full v3 test suite
-PYTHONPATH=src python -m pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py tests/test_binary_hdv_properties.py -q
+PYTHONPATH=src python -m pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment benchmarks/test_agent_memory_baseline.py tests/test_version_contract.py tests/test_binary_hdv_properties.py -q
 
 # Run with coverage
 PYTHONPATH=src python -m pytest tests/agent_memory tests/hybrid --cov=src/mnemocore --cov-report=html
@@ -51,13 +51,13 @@ mypy src/mnemocore --ignore-missing-imports --no-strict-optional
 
 ### Code Style Guidelines
 
-- Follow PEP 8 with 100-character target formatting (`black --target-version py310`) and max line length 120 (`flake8`).
+- Follow PEP 8. CI formats with `black` and `isort --profile black` (88 characters); `flake8` and `ruff` enforce a 120-character hard limit.
 - Use `from __future__ import annotations` and explicit type hints for all public functions and dataclasses.
 - Write concise docstrings for classes and public functions.
 
 ## Version Numbers
 
-The canonical version authority lives in [`src/mnemocore/_version.py`](src/mnemocore/_version.py) (`__version__ = "5.0.0"`), referenced dynamically by `pyproject.toml`. At runtime, `mnemocore.__version__` and `mnemocore.api.get_version()` report this version.
+The canonical version authority lives in [`src/mnemocore/_version.py`](src/mnemocore/_version.py) (`__version__`, currently 6.2.0), referenced dynamically by `pyproject.toml`. At runtime, `mnemocore.__version__` and `mnemocore.api.get_version()` report this version.
 
 ## Pull Request Process
 

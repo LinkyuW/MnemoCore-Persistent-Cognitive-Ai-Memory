@@ -2,7 +2,7 @@
 
 This guide configures an **opt-in, explicit, proposal-only** memory review subagent inside a single project repository using `mnemocore-mcp --memory-review assisted`.
 
-> **Legacy config notice:** The existing [`integrations/claude_code/mcp_config.json`](mcp_config.json) targets the legacy `mnemocore.mcp.server` HTTP/REST module. Do **not** use that legacy file or global `~/.claude/` hooks for assisted memory review.
+> **Config note:** [`integrations/claude_code/mcp_config.json`](mcp_config.json) is the standard read-only `mnemocore-mcp` config. For assisted review, add [`mcp.review.example.json`](mcp.review.example.json) as a separate server entry. Do **not** use global `~/.claude/` hooks for assisted memory review.
 
 ## What Assisted Review Does
 
