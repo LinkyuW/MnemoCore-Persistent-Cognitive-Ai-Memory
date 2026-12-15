@@ -6,18 +6,18 @@
     "url": "https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory",
     "source": "github"
   },
-  "version": "7.0.0",
+  "version": "7.0.1",
   "packages": [
     {
       "registryType": "pypi",
       "identifier": "mnemocore",
-      "version": "7.0.0",
+      "version": "7.0.1",
       "runtimeHint": "uvx",
       "runtimeArguments": [
         {
           "type": "named",
           "name": "--from",
-          "value": "mnemocore==7.0.0"
+          "value": "mnemocore==7.0.1"
         },
         {
           "type": "positional",

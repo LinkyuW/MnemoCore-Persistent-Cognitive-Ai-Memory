@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [7.0.1] - 2026-12-15
+
+### Changed
+
+- **PyPI classifier graduated to Production/Stable.** Updated `Development Status :: 4 - Beta` to `Development Status :: 5 - Production/Stable` in `pyproject.toml`.
+- **Glama MCP registry badge.** Added the live Glama MCP Server score badge to the top badge row in `README.md`.
+
 ## [7.0.0] - 2026-12-15
 
 Consolidation release. Three retrieval changes were admitted under the roadmap's measured-gap exception (see `docs/ROADMAP.md`); every retrieval number below is an offline retrieval-only replay, not QA accuracy.

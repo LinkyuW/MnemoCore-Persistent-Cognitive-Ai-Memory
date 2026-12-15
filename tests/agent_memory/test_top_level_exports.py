@@ -209,7 +209,7 @@ def test_top_level_exports_identity_and_all() -> None:
         "verify_manifest": manifest_mod.verify_manifest,
     }
 
-    assert __version__ == "7.0.0"
+    assert __version__ == "7.0.1"
     for name, target in expected.items():
         if name in EXPERIMENTAL_FROM_TOP_LEVEL:
             assert name not in mnemocore.__all__, name
