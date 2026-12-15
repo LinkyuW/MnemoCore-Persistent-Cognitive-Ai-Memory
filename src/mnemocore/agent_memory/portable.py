@@ -42,8 +42,8 @@ from .models import (
 )
 from .provenance import MAX_CAVEAT_COUNT, Provenance, SourceTrust
 from .sqlite_codecs import _timestamp_from_storage, _timestamp_to_storage
-from .tx import write_tx
 from .sqlite_writes import _canonical_json, _record_observation_payload
+from .tx import write_tx
 from .utility import UtilityLedger
 
 BUNDLE_FORMAT = "mnemocore.portable/1"

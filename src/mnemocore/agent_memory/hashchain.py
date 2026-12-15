@@ -383,11 +383,7 @@ def append_journal_entry(
     payload_dict: dict[str, Any] = {} if payload is None else dict(payload)
     payload_json = canonical_dumps(payload_dict)
     normalized_payload = canonical_loads(payload_json)
-    timestamp = (
-        created_at
-        if created_at is not None
-        else format_utc_micro(utc_now())
-    )
+    timestamp = created_at if created_at is not None else format_utc_micro(utc_now())
     resolved_entry_id = uuid4().hex if entry_id is None else entry_id
     prev_seq, prev_hash = journal_head(conn, scope_key)
     seq = prev_seq + 1

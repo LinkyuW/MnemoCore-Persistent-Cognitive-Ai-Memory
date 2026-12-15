@@ -154,7 +154,11 @@ class BenchmarkSpec:
 
 
 def iso_utc(moment: datetime) -> str:
-    return moment.astimezone(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+    return (
+        moment.astimezone(timezone.utc)
+        .isoformat(timespec="seconds")
+        .replace("+00:00", "Z")
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -331,7 +335,9 @@ class EvalMemory:
         semantic_weight: float,
     ) -> None:
         safe = re.sub(r"[^A-Za-z0-9_.:-]", "_", instance_id)[:200] or "instance"
-        self.scope = MemoryScope(tenant_id="public-eval", user_id=safe, agent_id="eval-agent")
+        self.scope = MemoryScope(
+            tenant_id="public-eval", user_id=safe, agent_id="eval-agent"
+        )
         self.mode = mode
         self.facts_only = mode == "hybrid_fts5_extract"
         self.memory = SyncAgentMemory.open(db_path, scope=self.scope)
@@ -412,8 +418,18 @@ class EvalMemory:
     def retrieve(self, question: Question, top_k: int) -> list[Candidate]:
         kind = MemoryKind.FACT if self.facts_only else None
         if self.runtime is None:
-            results = self.memory.recall(question.question, limit=top_k, kinds=(kind,) if kind else ())
-            return [Candidate(r.memory.id, r.memory.content, float(r.score), dict(r.memory.metadata)) for r in results]
+            results = self.memory.recall(
+                question.question, limit=top_k, kinds=(kind,) if kind else ()
+            )
+            return [
+                Candidate(
+                    r.memory.id,
+                    r.memory.content,
+                    float(r.score),
+                    dict(r.memory.metadata),
+                )
+                for r in results
+            ]
         response = self.runtime.recall_with_plan(
             self.scope,
             question.question,
@@ -422,7 +438,10 @@ class EvalMemory:
             reference_time=question.reference_time,
         )
         return [
-            Candidate(r.memory.id, r.memory.content, float(r.score), dict(r.memory.metadata)) for r in response.results
+            Candidate(
+                r.memory.id, r.memory.content, float(r.score), dict(r.memory.metadata)
+            )
+            for r in response.results
         ]
 
 
@@ -452,7 +471,11 @@ def pack_candidates(
 
     ordered = tuple(sorted(packed.items, key=order_key))
     context = dataclasses.replace(packed, items=ordered).render(separator="\n\n")
-    return context, [i.item_id for i in ordered], {i.item_id: i.metadata for i in ordered}
+    return (
+        context,
+        [i.item_id for i in ordered],
+        {i.item_id: i.metadata for i in ordered},
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -486,9 +509,13 @@ def summarize(
     for t in ordered_types:
         score_keys = sorted({k for r in by_type[t] for k in r.get("scores", {})})
         for key in score_keys:
-            per_type[t][f"mean_{key}"] = _mean([r["scores"][key] for r in by_type[t] if key in r.get("scores", {})])
+            per_type[t][f"mean_{key}"] = _mean(
+                [r["scores"][key] for r in by_type[t] if key in r.get("scores", {})]
+            )
 
-    headline_rows = [r for r in records if str(r["type"]) not in spec.headline_excluded_types]
+    headline_rows = [
+        r for r in records if str(r["type"]) not in spec.headline_excluded_types
+    ]
     abstention_rows = [r for r in records if r.get("abstention")]
     accuracies = [v["accuracy"] for v in per_type.values() if v["accuracy"] is not None]
     summary: dict[str, Any] = {
@@ -498,16 +525,28 @@ def summarize(
             "excluded_types": sorted(spec.headline_excluded_types),
         },
         "accuracy_all_questions": block(records)["accuracy"],
-        "task_averaged_accuracy": round(sum(accuracies) / len(accuracies), 6) if accuracies else None,
+        "task_averaged_accuracy": round(sum(accuracies) / len(accuracies), 6)
+        if accuracies
+        else None,
         "per_type": per_type,
         "abstention": block(abstention_rows) if abstention_rows else None,
         "mean_context_tokens": _mean([float(r["context_tokens"]) for r in records]),
-        "mean_answer_prompt_tokens": _mean([float(r["answer_prompt_tokens"]) for r in records]),
-        "mean_evidence_session_recall": _mean(
-            [float(r["evidence_session_recall"]) for r in records if r["evidence_session_recall"] is not None]
+        "mean_answer_prompt_tokens": _mean(
+            [float(r["answer_prompt_tokens"]) for r in records]
         ),
-        "retrieval_latency_ms": latency_stats([r["latency_ms"]["retrieval"] for r in records]),
-        "end_to_end_latency_ms": latency_stats([r["latency_ms"]["end_to_end"] for r in records]),
+        "mean_evidence_session_recall": _mean(
+            [
+                float(r["evidence_session_recall"])
+                for r in records
+                if r["evidence_session_recall"] is not None
+            ]
+        ),
+        "retrieval_latency_ms": latency_stats(
+            [r["latency_ms"]["retrieval"] for r in records]
+        ),
+        "end_to_end_latency_ms": latency_stats(
+            [r["latency_ms"]["end_to_end"] for r in records]
+        ),
         "judge_latency_ms": latency_stats([r["latency_ms"]["judge"] for r in records]),
         "latency_definition": (
             "retrieval = retrieve + pack_context; end_to_end = retrieval + answer-LLM call "
@@ -549,7 +588,11 @@ def render_markdown(spec: BenchmarkSpec, report: Mapping[str, Any]) -> str:
     cells.append(_pct(summary["headline"]["accuracy"]))
     lines = [
         f"### {spec.name}: accuracy (LLM judge, %)"
-        + (" [DRY RUN, MockLLM: pipeline check only, not a result]" if report["config"]["dry_run"] else ""),
+        + (
+            " [DRY RUN, MockLLM: pipeline check only, not a result]"
+            if report["config"]["dry_run"]
+            else ""
+        ),
         "",
         "| " + " | ".join(headers) + " |",
         "| " + " | ".join(["---"] * len(headers)) + " |",
@@ -597,28 +640,61 @@ def render_markdown(spec: BenchmarkSpec, report: Mapping[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 
 
-def add_common_arguments(parser: argparse.ArgumentParser, *, default_granularity: str) -> None:
-    parser.add_argument("--data", default=None, help="path to the local official dataset file")
+def add_common_arguments(
+    parser: argparse.ArgumentParser, *, default_granularity: str
+) -> None:
+    parser.add_argument(
+        "--data", default=None, help="path to the local official dataset file"
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="use the built-in synthetic fixture and MockLLM: fully offline, no key, no cost",
     )
     parser.add_argument("--mode", choices=MODES, default="hybrid_fts5")
-    parser.add_argument("--out", default="benchmark_results/public", help="directory for the result JSON")
-    parser.add_argument("--token-budget", type=int, default=2000, help="pack_context budget per question")
-    parser.add_argument("--top-k", type=int, default=30, help="candidates retrieved before packing")
-    parser.add_argument("--granularity", choices=GRANULARITIES, default=default_granularity)
-    parser.add_argument("--seed", type=int, default=0, help="sampling seed and LLM seed")
-    parser.add_argument("--limit", type=int, default=None, help="evaluate a seeded random sample of N questions")
-    parser.add_argument("--types", nargs="+", default=None, help="only these question types/categories")
     parser.add_argument(
-        "--enable-planning", action="store_true", help="enable temporal query planning in the hybrid runtime"
+        "--out",
+        default="benchmark_results/public",
+        help="directory for the result JSON",
+    )
+    parser.add_argument(
+        "--token-budget",
+        type=int,
+        default=2000,
+        help="pack_context budget per question",
+    )
+    parser.add_argument(
+        "--top-k", type=int, default=30, help="candidates retrieved before packing"
+    )
+    parser.add_argument(
+        "--granularity", choices=GRANULARITIES, default=default_granularity
+    )
+    parser.add_argument(
+        "--seed", type=int, default=0, help="sampling seed and LLM seed"
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=None,
+        help="evaluate a seeded random sample of N questions",
+    )
+    parser.add_argument(
+        "--types", nargs="+", default=None, help="only these question types/categories"
+    )
+    parser.add_argument(
+        "--enable-planning",
+        action="store_true",
+        help="enable temporal query planning in the hybrid runtime",
     )
     parser.add_argument("--candidate-budget", type=int, default=5000)
     parser.add_argument("--semantic-weight", type=float, default=0.5)
     parser.add_argument("--embedder-model", default="BAAI/bge-small-en-v1.5")
-    parser.add_argument("--checkpoint-every", type=int, default=10, help="rewrite the result JSON every N questions")
+    parser.add_argument(
+        "--checkpoint-every",
+        type=int,
+        default=10,
+        help="rewrite the result JSON every N questions",
+    )
     parser.add_argument("--quiet", action="store_true")
     add_llm_arguments(parser)
 
@@ -665,7 +741,9 @@ def select_questions(
     ]
 
 
-def _evidence_recall(question: Question, packed_meta: Mapping[str, Mapping[str, Any]]) -> float | None:
+def _evidence_recall(
+    question: Question, packed_meta: Mapping[str, Mapping[str, Any]]
+) -> float | None:
     gold = set(question.evidence_session_ids)
     if not gold:
         return None
@@ -694,8 +772,12 @@ def _build_report(
         "top_k": args.top_k,
         "candidate_budget": args.candidate_budget,
         "planning_enabled": bool(args.enable_planning),
-        "semantic_weight": args.semantic_weight if args.mode == "hybrid_fts5_semantic" else None,
-        "embedder_model": args.embedder_model if args.mode == "hybrid_fts5_semantic" else None,
+        "semantic_weight": args.semantic_weight
+        if args.mode == "hybrid_fts5_semantic"
+        else None,
+        "embedder_model": args.embedder_model
+        if args.mode == "hybrid_fts5_semantic"
+        else None,
         "fts_backend_observed": fts_backend,
         "limit": args.limit,
         "types": list(args.types) if args.types else None,
@@ -718,7 +800,9 @@ def _build_report(
         "protocol": dict(spec.protocol),
         "aborted": dict(aborted) if aborted else None,
         "records": records,
-        "summary": summarize(spec, records, ingest=ingest, ledger=llm.ledger.snapshot()),
+        "summary": summarize(
+            spec, records, ingest=ingest, ledger=llm.ledger.snapshot()
+        ),
     }
 
 
@@ -802,7 +886,9 @@ def run_eval(
                     memory.ingest(
                         instance.sessions,
                         granularity=args.granularity,
-                        extractor=extractor if args.mode == "hybrid_fts5_extract" else None,
+                        extractor=extractor
+                        if args.mode == "hybrid_fts5_extract"
+                        else None,
                         origin=extractor_origin,
                     )
                     ingest["ingest_seconds"] += time.perf_counter() - t0
@@ -811,12 +897,19 @@ def run_eval(
                     ingest["derived_facts_written"] += memory.facts_written
                     # Untimed warm-up so index/embedding construction is not charged to question 1.
                     w0 = time.perf_counter()
-                    memory.retrieve(Question("warmup", "warmup", "memory warm up query", ""), args.top_k)
-                    ingest["index_warmup_ms"].append((time.perf_counter() - w0) * 1000.0)
+                    memory.retrieve(
+                        Question("warmup", "warmup", "memory warm up query", ""),
+                        args.top_k,
+                    )
+                    ingest["index_warmup_ms"].append(
+                        (time.perf_counter() - w0) * 1000.0
+                    )
                     fts_backend = memory.fts_backend() or fts_backend
 
                     for question in instance.questions:
-                        record = _answer_question(spec, args, memory, question, llm, instance.instance_id)
+                        record = _answer_question(
+                            spec, args, memory, question, llm, instance.instance_id
+                        )
                         records.append(record)
                         if not args.quiet:
                             mark = "ok " if record["verdict"] else "bad"
@@ -863,7 +956,9 @@ def _answer_question(
     retrieval_ms = (time.perf_counter() - t0) * 1000.0
 
     system, user = spec.answer_prompt(question, context)
-    answer = llm.answer.complete(system, user, meta={"question": question.question, "context": context})
+    answer = llm.answer.complete(
+        system, user, meta={"question": question.question, "context": context}
+    )
     judged = spec.judge(question, answer.text, llm.judge)
     judge_ms = float(judged.extra.get("judge_latency_ms", 0.0))
     answer_ms = answer.latency_s * 1000.0
@@ -882,7 +977,9 @@ def _answer_question(
         "answer": answer.text,
         "verdict": bool(judged.correct),
         "judge_raw": judged.raw,
-        "judge_detail": {k: v for k, v in judged.extra.items() if k != "judge_latency_ms"},
+        "judge_detail": {
+            k: v for k, v in judged.extra.items() if k != "judge_latency_ms"
+        },
         "scores": scores,
         "evidence_session_recall": _evidence_recall(question, packed_meta),
         "latency_ms": {
@@ -909,7 +1006,11 @@ def execute(
             raise LLMConfigError(
                 "this SQLite build has no FTS5; hybrid_fts5* modes would silently fall back, so they are refused"
             )
-        embedder = build_embedder(args.embedder_model) if args.mode == "hybrid_fts5_semantic" else None
+        embedder = (
+            build_embedder(args.embedder_model)
+            if args.mode == "hybrid_fts5_semantic"
+            else None
+        )
         llm = build_llm_stack(args, dry_run=args.dry_run)
         if args.dry_run:
             instances = fixture()
@@ -921,17 +1022,27 @@ def execute(
         else:
             path = Path(args.data)
             instances = load(path)
-            dataset = {"path": str(path), "source": "local-file", "sha256": sha256_file(path)}
+            dataset = {
+                "path": str(path),
+                "source": "local-file",
+                "sha256": sha256_file(path),
+            }
     except (LLMConfigError, DatasetFormatError, SemanticBackendMissing, OSError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return EXIT_USAGE
 
-    instances = select_questions(instances, types=args.types, limit=args.limit, seed=args.seed)
+    instances = select_questions(
+        instances, types=args.types, limit=args.limit, seed=args.seed
+    )
     n_questions = sum(len(i.questions) for i in instances)
     if n_questions == 0:
         print("error: no questions selected (check --types / --limit)", file=sys.stderr)
         return EXIT_USAGE
-    dataset = {**dataset, "instances_evaluated": len(instances), "questions_evaluated": n_questions}
+    dataset = {
+        **dataset,
+        "instances_evaluated": len(instances),
+        "questions_evaluated": n_questions,
+    }
 
     report, path, code = run_eval(spec, args, instances, dataset, llm, embedder)
     print(render_markdown(spec, report))

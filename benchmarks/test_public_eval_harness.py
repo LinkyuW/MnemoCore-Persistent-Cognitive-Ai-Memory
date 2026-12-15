@@ -65,9 +65,13 @@ RECORD_KEYS = {
 }
 
 
-def run_dry(module, tmp_path: Path, *extra: str, mode: str = "hybrid_fts5") -> tuple[int, dict | None]:
+def run_dry(
+    module, tmp_path: Path, *extra: str, mode: str = "hybrid_fts5"
+) -> tuple[int, dict | None]:
     out = tmp_path / "out"
-    code = module.main(["--dry-run", "--mode", mode, "--out", str(out), "--quiet", *extra])
+    code = module.main(
+        ["--dry-run", "--mode", mode, "--out", str(out), "--quiet", *extra]
+    )
     files = sorted(out.glob("*.json")) if out.exists() else []
     report = json.loads(files[-1].read_text(encoding="utf-8")) if files else None
     return code, report
@@ -81,7 +85,9 @@ def dry_reports(tmp_path_factory):
     def get(name: str, mode: str) -> tuple[int, dict | None]:
         key = (name, mode)
         if key not in cache:
-            cache[key] = run_dry(BENCHMARKS[name], tmp_path_factory.mktemp(f"{name}-{mode}"), mode=mode)
+            cache[key] = run_dry(
+                BENCHMARKS[name], tmp_path_factory.mktemp(f"{name}-{mode}"), mode=mode
+            )
         return cache[key]
 
     return get
@@ -121,7 +127,9 @@ def test_dry_run_schema_and_per_type_accuracy(name, mode, dry_reports):
         expected = [r["verdict"] for r in records if r["type"] == type_name]
         assert block["n"] == len(expected)
         assert block["correct"] == sum(expected)
-        assert block["accuracy"] == pytest.approx(sum(expected) / len(expected), abs=1e-6)
+        assert block["accuracy"] == pytest.approx(
+            sum(expected) / len(expected), abs=1e-6
+        )
     assert summary["accuracy_all_questions"] is not None
     assert summary["mean_context_tokens"] is not None
     for key in ("retrieval_latency_ms", "end_to_end_latency_ms"):
@@ -130,13 +138,20 @@ def test_dry_run_schema_and_per_type_accuracy(name, mode, dry_reports):
     assert llm["total_calls"] == sum(role["calls"] for role in llm["per_role"].values())
     assert llm["cost_is_estimate"] is True and llm["estimated_cost_usd"] == 0.0
     assert (llm["per_role"]["extract"]["calls"] > 0) == (mode == "hybrid_fts5_extract")
-    assert (summary["ingest"]["derived_facts_written"] > 0) == (mode == "hybrid_fts5_extract")
+    assert (summary["ingest"]["derived_facts_written"] > 0) == (
+        mode == "hybrid_fts5_extract"
+    )
     if mode != "lexical":
         assert report["config"]["fts_backend_observed"] == "fts5"
 
     spec = BENCHMARK_SPECS[name]
     table = _public_eval.render_markdown(spec, report)
-    assert "| Method |" in table and "p50" in table and "p95" in table and "DRY RUN" in table
+    assert (
+        "| Method |" in table
+        and "p50" in table
+        and "p95" in table
+        and "DRY RUN" in table
+    )
 
 
 def test_dry_run_covers_required_question_kinds(dry_reports):
@@ -147,12 +162,19 @@ def test_dry_run_covers_required_question_kinds(dry_reports):
     assert lme["summary"]["abstention"]["n"] >= 1
 
     _, loc = dry_reports("locomo", "hybrid_fts5")
-    assert {"single-hop", "multi-hop", "open-domain", "temporal", "adversarial"} == {r["type"] for r in loc["records"]}
+    assert {"single-hop", "multi-hop", "open-domain", "temporal", "adversarial"} == {
+        r["type"] for r in loc["records"]
+    }
     summary = loc["summary"]
     # adversarial is reported on its own and excluded from the headline number
     assert "adversarial" in summary["headline"]["excluded_types"]
-    assert summary["headline"]["n"] == summary["questions"] - summary["per_type"]["adversarial"]["n"]
-    assert all("f1" in r["scores"] for r in loc["records"] if r["type"] != "adversarial")
+    assert (
+        summary["headline"]["n"]
+        == summary["questions"] - summary["per_type"]["adversarial"]["n"]
+    )
+    assert all(
+        "f1" in r["scores"] for r in loc["records"] if r["type"] != "adversarial"
+    )
 
 
 def test_empty_context_makes_accuracy_differ_per_type(tmp_path):
@@ -170,11 +192,17 @@ def test_empty_context_makes_accuracy_differ_per_type(tmp_path):
 
 
 def test_type_filter_and_seeded_limit_are_deterministic(tmp_path):
-    _, only = run_dry(locomo_eval, tmp_path / "t", "--types", "temporal", mode="lexical")
+    _, only = run_dry(
+        locomo_eval, tmp_path / "t", "--types", "temporal", mode="lexical"
+    )
     assert {r["type"] for r in only["records"]} == {"temporal"}
 
-    _, first = run_dry(locomo_eval, tmp_path / "x", "--limit", "3", "--seed", "7", mode="lexical")
-    _, second = run_dry(locomo_eval, tmp_path / "y", "--limit", "3", "--seed", "7", mode="lexical")
+    _, first = run_dry(
+        locomo_eval, tmp_path / "x", "--limit", "3", "--seed", "7", mode="lexical"
+    )
+    _, second = run_dry(
+        locomo_eval, tmp_path / "y", "--limit", "3", "--seed", "7", mode="lexical"
+    )
     ids = [r["question_id"] for r in first["records"]]
     assert len(ids) == 3
     assert ids == [r["question_id"] for r in second["records"]]
@@ -194,7 +222,9 @@ def test_budget_max_calls_aborts_cleanly_before_exceeding(tmp_path, capsys):
 def test_data_and_dry_run_are_exclusive_and_loader_reads_real_file(tmp_path):
     raw = tmp_path / "locomo10.json"
     raw.write_text(json.dumps(locomo_eval.synthetic_raw_fixture()), encoding="utf-8")
-    code = locomo_eval.main(["--data", str(raw), "--out", str(tmp_path / "o"), "--quiet", "--dry-run"])
+    code = locomo_eval.main(
+        ["--data", str(raw), "--out", str(tmp_path / "o"), "--quiet", "--dry-run"]
+    )
     assert code == 2
 
     instances = locomo_eval.load_locomo(raw)
@@ -209,7 +239,16 @@ def test_semantic_mode_exits_clearly_when_backend_missing(tmp_path, capsys):
         pass
     else:  # pragma: no cover - only when the optional extra is installed
         pytest.skip("fastembed is installed")
-    code = locomo_eval.main(["--dry-run", "--mode", "hybrid_fts5_semantic", "--out", str(tmp_path), "--quiet"])
+    code = locomo_eval.main(
+        [
+            "--dry-run",
+            "--mode",
+            "hybrid_fts5_semantic",
+            "--out",
+            str(tmp_path),
+            "--quiet",
+        ]
+    )
     assert code == 2
     assert "mnemocore[semantic]" in capsys.readouterr().err
 
@@ -224,7 +263,9 @@ def test_semantic_mode_wiring_with_injected_embedder(tmp_path, monkeypatch):
         return vec if any(vec) else [1.0] + [0.0] * 31
 
     monkeypatch.setattr(
-        _public_eval, "build_embedder", lambda model: CallableEmbedder(embed, model_name="test-embedder")
+        _public_eval,
+        "build_embedder",
+        lambda model: CallableEmbedder(embed, model_name="test-embedder"),
     )
     code, report = run_dry(locomo_eval, tmp_path, mode="hybrid_fts5_semantic")
     assert code == 0
@@ -281,7 +322,16 @@ def test_date_parsing_and_session_mapping():
 
 
 def test_cli_reports_clear_errors_for_missing_or_malformed_data(tmp_path, capsys):
-    code = longmemeval_eval.main(["--data", str(tmp_path / "nope.json"), "--out", str(tmp_path), "--answer-model", "m"])
+    code = longmemeval_eval.main(
+        [
+            "--data",
+            str(tmp_path / "nope.json"),
+            "--out",
+            str(tmp_path),
+            "--answer-model",
+            "m",
+        ]
+    )
     assert code == 2 and "error:" in capsys.readouterr().err
 
     bad = tmp_path / "bad.json"
@@ -292,7 +342,16 @@ def test_cli_reports_clear_errors_for_missing_or_malformed_data(tmp_path, capsys
     os.environ[monkey_env] = "k"
     try:
         code = longmemeval_eval.main(
-            ["--data", str(bad), "--out", str(tmp_path), "--answer-model", "m", "--api-key-env", monkey_env]
+            [
+                "--data",
+                str(bad),
+                "--out",
+                str(tmp_path),
+                "--answer-model",
+                "m",
+                "--api-key-env",
+                monkey_env,
+            ]
         )
     finally:
         del os.environ[monkey_env]
@@ -300,10 +359,21 @@ def test_cli_reports_clear_errors_for_missing_or_malformed_data(tmp_path, capsys
 
 
 def test_missing_key_and_missing_prices_are_clear_config_errors(tmp_path, capsys):
-    code = locomo_eval.main(["--data", "x.json", "--answer-model", "m", "--api-key-env", "MNEMO_TEST_NO_SUCH_KEY_VAR"])
+    code = locomo_eval.main(
+        [
+            "--data",
+            "x.json",
+            "--answer-model",
+            "m",
+            "--api-key-env",
+            "MNEMO_TEST_NO_SUCH_KEY_VAR",
+        ]
+    )
     assert code == 2 and "MNEMO_TEST_NO_SUCH_KEY_VAR" in capsys.readouterr().err
 
-    code = locomo_eval.main(["--data", "x.json", "--answer-model", "m", "--max-usd", "1"])
+    code = locomo_eval.main(
+        ["--data", "x.json", "--answer-model", "m", "--max-usd", "1"]
+    )
     assert code == 2 and "prices" in capsys.readouterr().err
 
 
@@ -328,7 +398,9 @@ class _FakeHTTPResponse:
 
 def _http_error(code: int, retry_after: str | None = None) -> urllib.error.HTTPError:
     headers = {"Retry-After": retry_after} if retry_after else {}
-    return urllib.error.HTTPError("http://x", code, "err", headers, io.BytesIO(b'{"error":"boom"}'))  # type: ignore[arg-type]
+    return urllib.error.HTTPError(
+        "http://x", code, "err", headers, io.BytesIO(b'{"error":"boom"}')
+    )  # type: ignore[arg-type]
 
 
 def _ok(text: str = "hi", prompt: int = 11, completion: int = 3) -> _FakeHTTPResponse:
@@ -365,7 +437,9 @@ def _client(script: list, **kwargs) -> tuple[OpenAICompatibleClient, list, list]
 
 
 def test_client_retries_with_backoff_and_captures_usage():
-    client, calls, sleeps = _client([_http_error(429, "2"), urllib.error.URLError("down"), _ok("answer")])
+    client, calls, sleeps = _client(
+        [_http_error(429, "2"), urllib.error.URLError("down"), _ok("answer")]
+    )
     response = client.complete("answer", "sys", "user", max_tokens=16)
 
     assert response.text == "answer"
@@ -374,7 +448,9 @@ def test_client_retries_with_backoff_and_captures_usage():
     assert len(calls) == 3 and len(sleeps) == 2
     assert sleeps[0] == 2.0  # honours Retry-After
     sent = json.loads(calls[-1].data)
-    assert sent["temperature"] == 0.0 and sent["seed"] == 42 and sent["max_tokens"] == 16
+    assert (
+        sent["temperature"] == 0.0 and sent["seed"] == 42 and sent["max_tokens"] == 16
+    )
     assert sent["messages"][0] == {"role": "system", "content": "sys"}
     assert calls[-1].full_url == "https://example.invalid/v1/chat/completions"
     assert calls[-1].get_header("Authorization") == "Bearer sk-secret-value"
@@ -426,7 +502,9 @@ def test_budget_guard_blocks_before_a_call_could_exceed_max_usd():
     metered = MeteredLLM(
         role="answer",
         backend=Backend(),
-        price=Price(10.0, 30.0),  # worst case for max_tokens=1000: 0.03 USD for output alone
+        price=Price(
+            10.0, 30.0
+        ),  # worst case for max_tokens=1000: 0.03 USD for output alone
         guard=guard,
         ledger=UsageLedger(),
         max_tokens=1000,
@@ -468,9 +546,13 @@ def test_real_client_path_end_to_end_with_prices_and_budget(tmp_path, monkeypatc
     ]  # fmt: skip
 
     code = locomo_eval.main([*base, "--out", str(tmp_path / "full")])
-    report = json.loads(next((tmp_path / "full").glob("*.json")).read_text(encoding="utf-8"))
+    report = json.loads(
+        next((tmp_path / "full").glob("*.json")).read_text(encoding="utf-8")
+    )
     assert code == 0 and report["status"] == "complete"
-    assert report["dataset"]["path"] == str(raw) and len(report["dataset"]["sha256"]) == 64
+    assert (
+        report["dataset"]["path"] == str(raw) and len(report["dataset"]["sha256"]) == 64
+    )
     assert report["config"]["dry_run"] is False
     assert report["config"]["llm"]["api_key_env"] == "MNEMO_TEST_API_KEY"
     assert "sk-test-not-real" not in json.dumps(report)
@@ -480,8 +562,12 @@ def test_real_client_path_end_to_end_with_prices_and_budget(tmp_path, monkeypatc
     assert all(body["temperature"] == 0.0 and body["seed"] == 0 for body in seen)
 
     seen.clear()
-    code = locomo_eval.main([*base, "--out", str(tmp_path / "capped"), "--max-usd", "0.0012"])
-    capped = json.loads(next((tmp_path / "capped").glob("*.json")).read_text(encoding="utf-8"))
+    code = locomo_eval.main(
+        [*base, "--out", str(tmp_path / "capped"), "--max-usd", "0.0012"]
+    )
+    capped = json.loads(
+        next((tmp_path / "capped").glob("*.json")).read_text(encoding="utf-8")
+    )
     assert code == _public_eval.EXIT_BUDGET and capped["aborted"]["kind"] == "budget"
     assert 0 < capped["summary"]["llm"]["total_calls"] < 16
     assert capped["summary"]["llm"]["estimated_cost_usd"] <= 0.0012
@@ -512,9 +598,14 @@ def test_response_cache_replays_original_latency_and_costs_nothing(tmp_path):
         max_tokens=16,
         cache=ResponseCache(tmp_path / "cache"),
     )
-    meta = {"question": "Where do I live?", "context": "[d] user: I live in Berlin and work."}
+    meta = {
+        "question": "Where do I live?",
+        "context": "[d] user: I live in Berlin and work.",
+    }
     first = metered.complete("s", "u", meta=meta)
-    second = metered.complete("s", "u", meta=meta)  # would exceed --max-calls 1 if billed
+    second = metered.complete(
+        "s", "u", meta=meta
+    )  # would exceed --max-calls 1 if billed
     assert first.cached is False and second.cached is True
     assert second.text == first.text
     assert ledger.roles["answer"].calls == 1 and ledger.roles["answer"].cache_hits == 1
@@ -522,14 +613,24 @@ def test_response_cache_replays_original_latency_and_costs_nothing(tmp_path):
 
 def test_mock_llm_is_deterministic_and_abstains_without_support():
     mock = MockLLM()
-    context = "[d1] user: I adopted a greyhound named Biscuit.\n\n[d2] user: I like pasta."
+    context = (
+        "[d1] user: I adopted a greyhound named Biscuit.\n\n[d2] user: I like pasta."
+    )
     meta = {"question": "Which greyhound did I adopt?", "context": context}
     one = mock.complete("answer", "", "", max_tokens=8, meta=meta)
     two = mock.complete("answer", "", "", max_tokens=8, meta=meta)
     assert one.text == two.text and "Biscuit" in one.text
-    none = mock.complete("answer", "", "", max_tokens=8, meta={"question": "Tell me about quasars", "context": context})
+    none = mock.complete(
+        "answer",
+        "",
+        "",
+        max_tokens=8,
+        meta={"question": "Tell me about quasars", "context": context},
+    )
     assert _llm_eval.is_abstention(none.text)
-    verdict = mock.complete("judge", "", "", max_tokens=8, meta={"gold": "Biscuit", "response": one.text})
+    verdict = mock.complete(
+        "judge", "", "", max_tokens=8, meta={"gold": "Biscuit", "response": one.text}
+    )
     assert verdict.text == "yes"
     with pytest.raises(ValueError):
         mock.complete("answer", "", "", max_tokens=8)
@@ -544,7 +645,12 @@ def test_mock_llm_is_deterministic_and_abstains_without_support():
 def test_longmemeval_judge_prompt_per_type_and_abstention(qtype):
     question = longmemeval_eval.Question("q1", qtype, "Q?", "GOLD", abstention=False)
     prompt = longmemeval_eval.build_judge_prompt(question, "RESP")
-    assert "Q?" in prompt and "GOLD" in prompt and "RESP" in prompt and "yes or no" in prompt
+    assert (
+        "Q?" in prompt
+        and "GOLD" in prompt
+        and "RESP" in prompt
+        and "yes or no" in prompt
+    )
     assert ("off-by-one" in prompt) == (qtype == "temporal-reasoning")
     assert ("updated answer" in prompt) == (qtype == "knowledge-update")
     assert ("Rubric" in prompt) == (qtype == "single-session-preference")

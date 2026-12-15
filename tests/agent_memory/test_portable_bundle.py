@@ -671,9 +671,9 @@ def test_bundle_large_content_depth_overflow_stability_and_self_import(
 
     # 2. allow_secrets=True opt-out works symmetrically on import_bundle.
     secret_bundle = copy.deepcopy(bundle1)
-    secret_bundle["body"]["memories"][0][
-        "content"
-    ] = f"Legacy secret {_synthetic_openai_token()}"
+    secret_bundle["body"]["memories"][0]["content"] = (
+        f"Legacy secret {_synthetic_openai_token()}"
+    )
     secret_bundle["body_sha256"] = canonical_sha256(secret_bundle["body"])
     with sqlite3.connect(tmp_path / "optout_dst.db") as opt_conn:
         with SyncAgentMemory.open(tmp_path / "optout_dst.db", scope=scope):

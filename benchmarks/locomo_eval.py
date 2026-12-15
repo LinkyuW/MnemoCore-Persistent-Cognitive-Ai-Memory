@@ -76,7 +76,9 @@ TYPE_ORDER: tuple[str, ...] = (
 _MONTHS = {
     name: index
     for index, name in enumerate(
-        ("january february march april may june july august september october november december").split(),
+        (
+            "january february march april may june july august september october november december"
+        ).split(),
         start=1,
     )
 }
@@ -92,17 +94,23 @@ _EVIDENCE_RE = re.compile(r"D(\d+):\d+")
 def parse_date(value: Any, where: str) -> datetime:
     """Parse ``1:56 pm on 8 May, 2023`` into an aware UTC datetime."""
     if not isinstance(value, str):
-        raise DatasetFormatError(f"{where}: date must be a string, got {type(value).__name__}")
+        raise DatasetFormatError(
+            f"{where}: date must be a string, got {type(value).__name__}"
+        )
     match = _DATE_RE.match(value)
     if not match:
-        raise DatasetFormatError(f"{where}: unrecognised date {value!r} (expected like '1:56 pm on 8 May, 2023')")
+        raise DatasetFormatError(
+            f"{where}: unrecognised date {value!r} (expected like '1:56 pm on 8 May, 2023')"
+        )
     hour, minute, meridiem, day, month_name, year = match.groups()
     month = _MONTHS.get(month_name.casefold())
     if month is None:
         raise DatasetFormatError(f"{where}: unknown month {month_name!r} in {value!r}")
     hour_24 = int(hour) % 12 + (12 if meridiem.casefold() == "pm" else 0)
     try:
-        return datetime(int(year), month, int(day), hour_24, int(minute), tzinfo=timezone.utc)
+        return datetime(
+            int(year), month, int(day), hour_24, int(minute), tzinfo=timezone.utc
+        )
     except ValueError as exc:
         raise DatasetFormatError(f"{where}: invalid date {value!r}") from exc
 
@@ -117,7 +125,9 @@ def parse_instances(data: Any) -> list[Instance]:
     instances: list[Instance] = []
     for index, item in enumerate(data):
         if not isinstance(item, dict):
-            raise DatasetFormatError(f"item {index}: expected an object, got {type(item).__name__}")
+            raise DatasetFormatError(
+                f"item {index}: expected an object, got {type(item).__name__}"
+            )
         for key in ("sample_id", "conversation", "qa"):
             if key not in item:
                 raise DatasetFormatError(
@@ -126,14 +136,18 @@ def parse_instances(data: Any) -> list[Instance]:
         sample_id = str(item["sample_id"])
         conversation = item["conversation"]
         if not isinstance(conversation, dict) or not isinstance(item["qa"], list):
-            raise DatasetFormatError(f"{sample_id}: 'conversation' must be an object and 'qa' a list")
+            raise DatasetFormatError(
+                f"{sample_id}: 'conversation' must be an object and 'qa' a list"
+            )
         numbers = sorted(
             int(m.group(1))
             for key, value in conversation.items()
             if (m := _SESSION_KEY_RE.match(key)) and isinstance(value, list)
         )
         if not numbers:
-            raise DatasetFormatError(f"{sample_id}: no session_N lists found in 'conversation'")
+            raise DatasetFormatError(
+                f"{sample_id}: no session_N lists found in 'conversation'"
+            )
         sessions: list[Session] = []
         for number in numbers:
             sid = f"session_{number}"
@@ -142,8 +156,14 @@ def parse_instances(data: Any) -> list[Instance]:
                 raise DatasetFormatError(f"{sample_id}: missing {date_key!r}")
             turns: list[Turn] = []
             for t_index, turn in enumerate(conversation[sid]):
-                if not isinstance(turn, dict) or "speaker" not in turn or "text" not in turn:
-                    raise DatasetFormatError(f"{sample_id}: {sid} turn {t_index} needs 'speaker' and 'text'")
+                if (
+                    not isinstance(turn, dict)
+                    or "speaker" not in turn
+                    or "text" not in turn
+                ):
+                    raise DatasetFormatError(
+                        f"{sample_id}: {sid} turn {t_index} needs 'speaker' and 'text'"
+                    )
                 text = str(turn["text"])
                 caption = turn.get("blip_caption")
                 if caption:
@@ -158,7 +178,9 @@ def parse_instances(data: Any) -> list[Instance]:
             sessions.append(
                 Session(
                     session_id=sid,
-                    started_at=parse_date(conversation[date_key], f"{sample_id} {date_key}"),
+                    started_at=parse_date(
+                        conversation[date_key], f"{sample_id} {date_key}"
+                    ),
                     date_label=str(conversation[date_key]),
                     turns=tuple(turns),
                 )
@@ -167,10 +189,14 @@ def parse_instances(data: Any) -> list[Instance]:
         questions: list[Question] = []
         for q_index, qa in enumerate(item["qa"]):
             if not isinstance(qa, dict) or "question" not in qa or "category" not in qa:
-                raise DatasetFormatError(f"{sample_id}: qa[{q_index}] needs 'question' and 'category'")
+                raise DatasetFormatError(
+                    f"{sample_id}: qa[{q_index}] needs 'question' and 'category'"
+                )
             category = qa["category"]
             if category not in CATEGORY_NAMES:
-                raise DatasetFormatError(f"{sample_id}: qa[{q_index}] has unknown category {category!r}; expected 1-5")
+                raise DatasetFormatError(
+                    f"{sample_id}: qa[{q_index}] has unknown category {category!r}; expected 1-5"
+                )
             adversarial = CATEGORY_NAMES[category] == "adversarial"
             if "answer" not in qa and not adversarial:
                 raise DatasetFormatError(f"{sample_id}: qa[{q_index}] has no 'answer'")
@@ -197,7 +223,13 @@ def parse_instances(data: Any) -> list[Instance]:
                     },
                 )
             )
-        instances.append(Instance(instance_id=sample_id, sessions=tuple(sessions), questions=tuple(questions)))
+        instances.append(
+            Instance(
+                instance_id=sample_id,
+                sessions=tuple(sessions),
+                questions=tuple(questions),
+            )
+        )
     return instances
 
 
@@ -259,9 +291,7 @@ def extra_scores(question: Question, answer: str) -> Mapping[str, float]:
 # Prompts. verify against the official repo prompt before publishing numbers.
 # ---------------------------------------------------------------------------
 
-ANSWER_SYSTEM = (
-    "You answer questions about a long conversation between two people, using only the dated memories you are given."
-)
+ANSWER_SYSTEM = "You answer questions about a long conversation between two people, using only the dated memories you are given."
 # verify against the official repo prompt before publishing numbers
 ANSWER_TEMPLATE = (
     "Memories (each starts with the date of the conversation session it came from):\n\n"
@@ -330,7 +360,9 @@ def parse_label(text: str) -> bool | None:
 
 def answer_prompt(question: Question, context: str) -> tuple[str, str]:
     body = context if context else "(no memories were retrieved)"
-    return ANSWER_SYSTEM, ANSWER_TEMPLATE.format(context=body, question=question.question)
+    return ANSWER_SYSTEM, ANSWER_TEMPLATE.format(
+        context=body, question=question.question
+    )
 
 
 def judge(question: Question, response: str, judge_llm: MeteredLLM) -> JudgeResult:
@@ -342,7 +374,9 @@ def judge(question: Question, response: str, judge_llm: MeteredLLM) -> JudgeResu
             response=response,
         )
     else:
-        prompt = JUDGE_TEMPLATE.format(question=question.question, gold=question.gold, response=response)
+        prompt = JUDGE_TEMPLATE.format(
+            question=question.question, gold=question.gold, response=response
+        )
     result = judge_llm.complete(
         "",
         prompt,
@@ -416,14 +450,26 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
         ],
         "session_2_date_time": "3:30 pm on 20 June, 2023",
         "session_2": [
-            turn("Jonas", "D2:1", "I started learning the cello, it is the instrument I play every evening."),
+            turn(
+                "Jonas",
+                "D2:1",
+                "I started learning the cello, it is the instrument I play every evening.",
+            ),
             turn("Maya", "D2:2", "That sounds wonderful."),
-            turn("Maya", "D2:3", "I am training for a marathon in October, my main sport now."),
+            turn(
+                "Maya",
+                "D2:3",
+                "I am training for a marathon in October, my main sport now.",
+            ),
         ],
         "session_3_date_time": "6:00 pm on 15 August, 2023",
         "session_3": [
             turn("Jonas", "D3:1", "I am moving to Lisbon next month for a new job."),
-            turn("Maya", "D3:2", "Lisbon is lovely, I visited Lisbon during my honeymoon."),
+            turn(
+                "Maya",
+                "D3:2",
+                "Lisbon is lovely, I visited Lisbon during my honeymoon.",
+            ),
         ],
     }
     conv2 = {
@@ -436,7 +482,11 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
         ],
         "session_2_date_time": "7:15 pm on 11 April, 2023",
         "session_2": [
-            turn("Tomas", "D2:1", "I broke my wrist skiing, so I am wearing a cast for six weeks."),
+            turn(
+                "Tomas",
+                "D2:1",
+                "I broke my wrist skiing, so I am wearing a cast for six weeks.",
+            ),
             turn("Priya", "D2:2", "Ouch, I will bring you dinner on Friday."),
         ],
     }
@@ -445,7 +495,12 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
             "sample_id": "fx-conv-1",
             "conversation": conv1,
             "qa": [
-                {"question": "What breed is Maya's puppy?", "answer": "greyhound", "evidence": ["D1:3"], "category": 4},
+                {
+                    "question": "What breed is Maya's puppy?",
+                    "answer": "greyhound",
+                    "evidence": ["D1:3"],
+                    "category": 4,
+                },
                 {
                     "question": "When did Maya adopt her puppy?",
                     "answer": "8 May 2023",
@@ -458,7 +513,12 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
                     "evidence": ["D2:1", "D2:3"],
                     "category": 1,
                 },
-                {"question": "Which city is Jonas moving to?", "answer": "Lisbon", "evidence": ["D3:1"], "category": 3},
+                {
+                    "question": "Which city is Jonas moving to?",
+                    "answer": "Lisbon",
+                    "evidence": ["D3:1"],
+                    "category": 3,
+                },
                 {
                     "question": "What did Jonas adopt on 8 May?",
                     "adversarial_answer": "a puppy named Biscuit",
@@ -471,7 +531,12 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
             "sample_id": "fx-conv-2",
             "conversation": conv2,
             "qa": [
-                {"question": "What was Priya promoted to?", "answer": "team lead", "evidence": ["D1:1"], "category": 4},
+                {
+                    "question": "What was Priya promoted to?",
+                    "answer": "team lead",
+                    "evidence": ["D1:1"],
+                    "category": 4,
+                },
                 {
                     "question": "When did Tomas break his wrist?",
                     "answer": "11 April 2023",

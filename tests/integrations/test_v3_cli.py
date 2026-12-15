@@ -875,7 +875,9 @@ def test_cli_compile_context_shares_mcp_options_and_output(tmp_path: Path) -> No
         tenant_id="local", user_id="default", agent_id="default", project_id="proj"
     )
     with SyncAgentMemory.open(db_path, scope=scope) as memory:
-        harmful = memory.remember("Stale deploy trick for postgres.", kind=MemoryKind.FACT)
+        harmful = memory.remember(
+            "Stale deploy trick for postgres.", kind=MemoryKind.FACT
+        )
         memory.remember("Port 5432 is the primary postgres.", kind=MemoryKind.FACT)
         for index in (1, 2):
             memory.record_outcome(
@@ -918,7 +920,12 @@ def test_cli_compile_context_shares_mcp_options_and_output(tmp_path: Path) -> No
 
     # Config flags use the shared bounds.
     rc, tuned, err = _run_cli_json(
-        db_path, "compile-context", "--tail-token-budget", "50", "--max-pinned-lines", "5"
+        db_path,
+        "compile-context",
+        "--tail-token-budget",
+        "50",
+        "--max-pinned-lines",
+        "5",
     )
     assert rc == 0, err
     assert tuned == _mcp(None, {"tail_token_budget": 50, "max_pinned_lines": 5})

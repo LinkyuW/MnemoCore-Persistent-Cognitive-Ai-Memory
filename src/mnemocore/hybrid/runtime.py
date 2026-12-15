@@ -1277,9 +1277,7 @@ class SyncHybridMemoryRuntime:
 
     def forget(self, memory_id: str, *, reason: str | None = None) -> MemoryRecord:
         """Forget one record in this runtime's exact scope."""
-        return self._memory._run(
-            lambda: self._runtime.forget(memory_id, reason=reason)
-        )
+        return self._memory._run(lambda: self._runtime.forget(memory_id, reason=reason))
 
     def apply(self, plan: CognitivePlan | ValidatedPlan) -> PlanApplyReceipt:
         """Synchronously validate and atomically apply a remember-only plan."""

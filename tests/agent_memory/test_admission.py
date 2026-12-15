@@ -619,9 +619,9 @@ class TestAdmitOrSkipIntegration:
         self, coding_agent_note: str
     ) -> None:
         decision = AdmissionFilter().evaluate_content(coding_agent_note)
-        assert (
-            decision.admitted is True
-        ), f"Unexpected rejection ({decision.reason}) for: {coding_agent_note}"
+        assert decision.admitted is True, (
+            f"Unexpected rejection ({decision.reason}) for: {coding_agent_note}"
+        )
 
     def test_real_hex_and_config_secrets_still_rejected(self) -> None:
         flt = AdmissionFilter()

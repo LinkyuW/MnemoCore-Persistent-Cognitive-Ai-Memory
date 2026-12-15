@@ -40,9 +40,9 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from ._util import is_positive_int
 from .blocks import MemoryBlock, render_blocks_prompt
 from .context import estimate_tokens
-from ._util import is_positive_int
 from .errors import ValidationError
 from .models import (
     MemoryEventType,

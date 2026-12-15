@@ -167,9 +167,9 @@ def test_erasure_delete_statements_are_scope_filtered():
     for stmt in delete_statements:
         # Take SQL up to the next execute call
         sql_chunk = stmt.split("rewritten.execute", 1)[0]
-        assert (
-            "scope_key = ?" in sql_chunk
-        ), f"DELETE statement missing scope_key filter: {sql_chunk!r}"
+        assert "scope_key = ?" in sql_chunk, (
+            f"DELETE statement missing scope_key filter: {sql_chunk!r}"
+        )
 
 
 # ---------------------------------------------------------------------------

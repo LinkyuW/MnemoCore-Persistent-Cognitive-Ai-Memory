@@ -121,3 +121,4 @@ phase*.md.md
 /test_benchmark_results/
 .pytest_cache/
 pytest-tmp*/
+coverage-v3.xml

@@ -56,7 +56,15 @@ def test_reject_surrogates_formats_message_and_chains_cause() -> None:
 
 @pytest.mark.parametrize(
     ("value", "expected"),
-    [(1, True), (10**9, True), (0, False), (-1, False), (True, False), (1.0, False), ("1", False)],
+    [
+        (1, True),
+        (10**9, True),
+        (0, False),
+        (-1, False),
+        (True, False),
+        (1.0, False),
+        ("1", False),
+    ],
 )
 def test_is_positive_int(value: object, expected: bool) -> None:
     assert is_positive_int(value) is expected

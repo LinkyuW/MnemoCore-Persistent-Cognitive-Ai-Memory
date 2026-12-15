@@ -474,11 +474,15 @@ class TestContextPackHardening:
             compile_context_pack("q", token_budget=50, results_by_level=[])  # type: ignore[arg-type]
         with pytest.raises(ValidationError, match="sequence"):
             compile_context_pack(
-                "q", token_budget=50, results_by_level={"semantic": "bad"}  # type: ignore[dict-item]
+                "q",
+                token_budget=50,
+                results_by_level={"semantic": "bad"},  # type: ignore[dict-item]
             )
         with pytest.raises(ValidationError, match="RecallResult"):
             compile_context_pack(
-                "q", token_budget=50, results_by_level={"semantic": ["not-a-result"]}  # type: ignore[list-item]
+                "q",
+                token_budget=50,
+                results_by_level={"semantic": ["not-a-result"]},  # type: ignore[list-item]
             )
 
         active = _record("a1", "Active fact")

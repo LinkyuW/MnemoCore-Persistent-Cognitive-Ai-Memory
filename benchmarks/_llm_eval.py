@@ -121,11 +121,18 @@ class Price:
     def __post_init__(self) -> None:
         for name in ("input_per_mtok", "output_per_mtok"):
             value = getattr(self, name)
-            if not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            if (
+                not isinstance(value, (int, float))
+                or not math.isfinite(value)
+                or value < 0
+            ):
                 raise LLMConfigError(f"{name} must be a non-negative finite number")
 
     def cost(self, prompt_tokens: int, completion_tokens: int) -> float:
-        return (prompt_tokens * self.input_per_mtok + completion_tokens * self.output_per_mtok) / 1_000_000.0
+        return (
+            prompt_tokens * self.input_per_mtok
+            + completion_tokens * self.output_per_mtok
+        ) / 1_000_000.0
 
     @property
     def is_zero(self) -> bool:
@@ -187,7 +194,9 @@ class OpenAICompatibleClient:
         if not api_key:
             raise LLMConfigError("API key is empty")
         if token_param not in {"max_tokens", "max_completion_tokens"}:
-            raise LLMConfigError("token_param must be max_tokens or max_completion_tokens")
+            raise LLMConfigError(
+                "token_param must be max_tokens or max_completion_tokens"
+            )
         if max_retries < 0:
             raise LLMConfigError("max_retries must be >= 0")
         self.base_url = base_url.rstrip("/")
@@ -206,10 +215,14 @@ class OpenAICompatibleClient:
         self._jitter = random.Random(self.seed)
 
     def __repr__(self) -> str:  # never leak the key
-        return f"OpenAICompatibleClient(base_url={self.base_url!r}, model={self.model!r})"
+        return (
+            f"OpenAICompatibleClient(base_url={self.base_url!r}, model={self.model!r})"
+        )
 
     @classmethod
-    def from_env(cls, *, base_url: str, model: str, api_key_env: str, **kwargs: Any) -> OpenAICompatibleClient:
+    def from_env(
+        cls, *, base_url: str, model: str, api_key_env: str, **kwargs: Any
+    ) -> OpenAICompatibleClient:
         key = os.environ.get(api_key_env, "").strip()
         if not key:
             raise LLMConfigError(
@@ -269,7 +282,9 @@ class OpenAICompatibleClient:
         opener = self._opener or urllib.request.urlopen
         last_error = "unknown error"
         for attempt in range(self.max_retries + 1):
-            request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
+            request = urllib.request.Request(
+                url, data=payload, headers=headers, method="POST"
+            )
             started = time.perf_counter()
             retry_after: float | None = None
             try:
@@ -288,12 +303,19 @@ class OpenAICompatibleClient:
                     retry_after = float(header) if header is not None else None
                 except ValueError:
                     retry_after = None
-            except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as exc:
+            except (
+                urllib.error.URLError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+            ) as exc:
                 last_error = f"{type(exc).__name__}: {exc}"
             if attempt >= self.max_retries:
                 break
             self._sleep(self._delay(attempt, retry_after))
-        raise LLMError(f"giving up after {self.max_retries + 1} attempts ({last_error})")
+        raise LLMError(
+            f"giving up after {self.max_retries + 1} attempts ({last_error})"
+        )
 
     def _parse(self, raw: bytes, latency: float, user: str, system: str) -> LLMResponse:
         try:
@@ -351,7 +373,9 @@ _ABSTAIN_PHRASES = (
     "unanswerable",
     "not enough information",
 )
-MOCK_ABSTENTION_TEXT = "No information available. I don't have enough information to answer that question."
+MOCK_ABSTENTION_TEXT = (
+    "No information available. I don't have enough information to answer that question."
+)
 _DATE_PREFIX_RE = re.compile(r"^\[[^\]]*\]\s*")
 _SENTENCE_SPLIT_RE = re.compile(r"(?<=[.!?])\s+")
 _TURN_LINE_RE = re.compile(r"^(?:\[[^\]]*\]\s*)?([^:\n]{1,40}):\s*(.+)$")
@@ -366,7 +390,9 @@ def _mock_stem(token: str) -> str:
 
 def _mock_tokens(text: str) -> frozenset[str]:
     return frozenset(
-        _mock_stem(tok) for tok in normalize_text(text).split() if len(tok) >= 2 and tok not in _MOCK_STOPWORDS
+        _mock_stem(tok)
+        for tok in normalize_text(text).split()
+        if len(tok) >= 2 and tok not in _MOCK_STOPWORDS
     )
 
 
@@ -469,7 +495,9 @@ class MockLLM:
 class BudgetGuard:
     """Shared ``--max-usd`` / ``--max-calls`` limit across all roles."""
 
-    def __init__(self, max_usd: float | None = None, max_calls: int | None = None) -> None:
+    def __init__(
+        self, max_usd: float | None = None, max_calls: int | None = None
+    ) -> None:
         if max_usd is not None and (not math.isfinite(max_usd) or max_usd < 0):
             raise LLMConfigError("--max-usd must be a non-negative finite number")
         if max_calls is not None and max_calls < 0:
@@ -481,8 +509,13 @@ class BudgetGuard:
 
     def reserve(self, worst_case_usd: float) -> None:
         if self.max_calls is not None and self.calls + 1 > self.max_calls:
-            raise BudgetExceeded(f"--max-calls {self.max_calls} reached", calls=self.calls, usd=self.usd)
-        if self.max_usd is not None and self.usd + worst_case_usd > self.max_usd + 1e-12:
+            raise BudgetExceeded(
+                f"--max-calls {self.max_calls} reached", calls=self.calls, usd=self.usd
+            )
+        if (
+            self.max_usd is not None
+            and self.usd + worst_case_usd > self.max_usd + 1e-12
+        ):
             raise BudgetExceeded(
                 f"next call could exceed --max-usd {self.max_usd:.4f} "
                 f"(spent {self.usd:.4f}, worst case for this call {worst_case_usd:.4f})",
@@ -554,8 +587,14 @@ class ResponseCache:
         self.directory.mkdir(parents=True, exist_ok=True)
 
     @staticmethod
-    def key(identity: Mapping[str, Any], system: str, user: str, max_tokens: int) -> str:
-        blob = json.dumps([dict(identity), system, user, int(max_tokens)], sort_keys=True, ensure_ascii=False)
+    def key(
+        identity: Mapping[str, Any], system: str, user: str, max_tokens: int
+    ) -> str:
+        blob = json.dumps(
+            [dict(identity), system, user, int(max_tokens)],
+            sort_keys=True,
+            ensure_ascii=False,
+        )
         return hashlib.sha256(blob.encode("utf-8")).hexdigest()
 
     def _path(self, key: str) -> Path:
@@ -611,17 +650,25 @@ class MeteredLLM:
     cache: ResponseCache | None = None
     label: str = field(default="")
 
-    def complete(self, system: str, user: str, *, meta: Mapping[str, Any] | None = None) -> LLMResponse:
+    def complete(
+        self, system: str, user: str, *, meta: Mapping[str, Any] | None = None
+    ) -> LLMResponse:
         key = None
         if self.cache is not None:
-            key = ResponseCache.key(self.backend.identity(), system, user, self.max_tokens)
+            key = ResponseCache.key(
+                self.backend.identity(), system, user, self.max_tokens
+            )
             hit = self.cache.get(key)
             if hit is not None:
                 self.ledger.record_cache_hit(self.role)
                 return hit
-        worst = self.price.cost(conservative_prompt_tokens(system + user), self.max_tokens)
+        worst = self.price.cost(
+            conservative_prompt_tokens(system + user), self.max_tokens
+        )
         self.guard.reserve(worst)
-        response = self.backend.complete(self.role, system, user, max_tokens=self.max_tokens, meta=meta)
+        response = self.backend.complete(
+            self.role, system, user, max_tokens=self.max_tokens, meta=meta
+        )
         usd = self.price.cost(response.prompt_tokens, response.completion_tokens)
         self.guard.commit(usd)
         self.ledger.record(self.role, response, usd)
@@ -650,25 +697,52 @@ class LLMStack:
 
 def add_llm_arguments(parser: argparse.ArgumentParser) -> None:
     """Register the LLM, pricing and budget flags shared by both harnesses."""
-    group = parser.add_argument_group("LLM endpoint (OpenAI-compatible /chat/completions)")
-    group.add_argument("--base-url", default=DEFAULT_BASE_URL, help="API root for the answer/extract model")
+    group = parser.add_argument_group(
+        "LLM endpoint (OpenAI-compatible /chat/completions)"
+    )
+    group.add_argument(
+        "--base-url",
+        default=DEFAULT_BASE_URL,
+        help="API root for the answer/extract model",
+    )
     group.add_argument(
         "--api-key-env",
         default=DEFAULT_API_KEY_ENV,
         help="NAME of the environment variable holding the API key (the key itself is never a flag)",
     )
-    group.add_argument("--answer-model", default=None, help="model that answers questions (required unless --dry-run)")
-    group.add_argument("--judge-model", default=None, help="model that grades answers (default: --answer-model)")
     group.add_argument(
-        "--extract-model", default=None, help="model for write-time fact extraction (default: --answer-model)"
+        "--answer-model",
+        default=None,
+        help="model that answers questions (required unless --dry-run)",
     )
-    group.add_argument("--judge-base-url", default=None, help="API root for the judge (default: --base-url)")
     group.add_argument(
-        "--judge-api-key-env", default=None, help="env var NAME for the judge key (default: --api-key-env)"
+        "--judge-model",
+        default=None,
+        help="model that grades answers (default: --answer-model)",
     )
-    group.add_argument("--timeout", type=float, default=120.0, help="per-request timeout in seconds")
     group.add_argument(
-        "--max-retries", type=int, default=5, help="retries with exponential backoff on 429/5xx/timeouts"
+        "--extract-model",
+        default=None,
+        help="model for write-time fact extraction (default: --answer-model)",
+    )
+    group.add_argument(
+        "--judge-base-url",
+        default=None,
+        help="API root for the judge (default: --base-url)",
+    )
+    group.add_argument(
+        "--judge-api-key-env",
+        default=None,
+        help="env var NAME for the judge key (default: --api-key-env)",
+    )
+    group.add_argument(
+        "--timeout", type=float, default=120.0, help="per-request timeout in seconds"
+    )
+    group.add_argument(
+        "--max-retries",
+        type=int,
+        default=5,
+        help="retries with exponential backoff on 429/5xx/timeouts",
     )
     group.add_argument(
         "--token-param",
@@ -684,22 +758,40 @@ def add_llm_arguments(parser: argparse.ArgumentParser) -> None:
     group.add_argument("--answer-max-tokens", type=int, default=256)
     group.add_argument("--judge-max-tokens", type=int, default=128)
     group.add_argument("--extract-max-tokens", type=int, default=1024)
-    group.add_argument("--cache-dir", default=None, help="reuse identical LLM responses across runs (zero cost on hit)")
+    group.add_argument(
+        "--cache-dir",
+        default=None,
+        help="reuse identical LLM responses across runs (zero cost on hit)",
+    )
 
-    prices = parser.add_argument_group("pricing and budget (USD per 1M tokens; supplied by you, nothing is hard-coded)")
+    prices = parser.add_argument_group(
+        "pricing and budget (USD per 1M tokens; supplied by you, nothing is hard-coded)"
+    )
     for role in ROLES:
         suffix = "" if role == "answer" else " (default: answer price)"
         prices.add_argument(
-            f"--{role}-price-in", type=float, default=None, help=f"{role} input USD per 1M tokens{suffix}"
+            f"--{role}-price-in",
+            type=float,
+            default=None,
+            help=f"{role} input USD per 1M tokens{suffix}",
         )
         prices.add_argument(
-            f"--{role}-price-out", type=float, default=None, help=f"{role} output USD per 1M tokens{suffix}"
+            f"--{role}-price-out",
+            type=float,
+            default=None,
+            help=f"{role} output USD per 1M tokens{suffix}",
         )
     prices.add_argument(
-        "--max-usd", type=float, default=None, help="abort cleanly before a call could exceed this spend"
+        "--max-usd",
+        type=float,
+        default=None,
+        help="abort cleanly before a call could exceed this spend",
     )
     prices.add_argument(
-        "--max-calls", type=int, default=None, help="abort cleanly before exceeding this many billable calls"
+        "--max-calls",
+        type=int,
+        default=None,
+        help="abort cleanly before exceeding this many billable calls",
     )
 
 
@@ -755,23 +847,40 @@ def build_llm_stack(args: argparse.Namespace, *, dry_run: bool) -> LLMStack:
             "token_param": args.token_param,
         }
         answer_client = OpenAICompatibleClient.from_env(
-            base_url=args.base_url, model=models["answer"], api_key_env=args.api_key_env, **common
+            base_url=args.base_url,
+            model=models["answer"],
+            api_key_env=args.api_key_env,
+            **common,
         )
         extract_client = (
             answer_client
             if models["extract"] == models["answer"]
             else OpenAICompatibleClient.from_env(
-                base_url=args.base_url, model=models["extract"], api_key_env=args.api_key_env, **common
+                base_url=args.base_url,
+                model=models["extract"],
+                api_key_env=args.api_key_env,
+                **common,
             )
         )
         judge_client = (
             answer_client
-            if (models["judge"] == models["answer"] and judge_url == args.base_url and judge_env == args.api_key_env)
+            if (
+                models["judge"] == models["answer"]
+                and judge_url == args.base_url
+                and judge_env == args.api_key_env
+            )
             else OpenAICompatibleClient.from_env(
-                base_url=judge_url, model=models["judge"], api_key_env=judge_env, **common
+                base_url=judge_url,
+                model=models["judge"],
+                api_key_env=judge_env,
+                **common,
             )
         )
-        backends = {"answer": answer_client, "judge": judge_client, "extract": extract_client}
+        backends = {
+            "answer": answer_client,
+            "judge": judge_client,
+            "extract": extract_client,
+        }
 
     metered = {
         role: MeteredLLM(

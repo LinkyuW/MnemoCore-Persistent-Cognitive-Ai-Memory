@@ -680,7 +680,9 @@ def benchmark_adversarial_guards() -> tuple[AdversarialGuardMetric, ...]:
         _measure_guard(
             'parse_temporal_query("today " * 2000)',
             len(temporal_repeat.encode("utf-8")),
-            lambda: f"phrases={len(parse_temporal_query(temporal_repeat).matched_phrases)}",
+            lambda: (
+                f"phrases={len(parse_temporal_query(temporal_repeat).matched_phrases)}"
+            ),
         ),
         _measure_guard(
             'parse_temporal_query("on 9999-12-31")',
@@ -690,7 +692,9 @@ def benchmark_adversarial_guards() -> tuple[AdversarialGuardMetric, ...]:
         _measure_guard(
             "AdmissionFilter.evaluate_content(100 KB)",
             len(admission_100k.encode("utf-8")),
-            lambda: f"admitted={admission_filter.evaluate_content(admission_100k).admitted}",
+            lambda: (
+                f"admitted={admission_filter.evaluate_content(admission_100k).admitted}"
+            ),
         ),
         _measure_guard(
             "compile_cache_stable_context() + prefix stability",

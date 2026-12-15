@@ -27,11 +27,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ._util import is_positive_int
 from .admission import AdmissionFilter
 from .canonical import canonical_sha256
 from .client import AgentMemory
 from .context import estimate_tokens
-from ._util import is_positive_int
 from .errors import (
     MemoryConflictError,
     MemoryNotFoundError,

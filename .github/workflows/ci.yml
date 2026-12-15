@@ -40,11 +40,7 @@ jobs:
       - name: Run Ruff lint (includes import sorting)
         run: ruff check src tests benchmarks
 
-      # TODO: remove continue-on-error once the one-time `ruff format` pass
-      # (line-length 88) has been applied to the tree. Until then this step
-      # reports drift without blocking.
       - name: Run Ruff format check
-        continue-on-error: true
         run: ruff format --check --diff src tests benchmarks
 
       - name: Run mypy (configuration in pyproject.toml)

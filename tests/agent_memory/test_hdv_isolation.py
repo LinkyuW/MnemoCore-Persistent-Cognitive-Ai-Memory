@@ -8,7 +8,7 @@ REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
 
 
 def test_hdv_rerank_stays_inside_agent_memory_dependency_boundary(tmp_path):
-    script = r'''
+    script = r"""
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import json
@@ -67,7 +67,7 @@ result["threads_after_shutdown"] = [thread.name for thread in threading.enumerat
 print(json.dumps(result))
 sys.stdout.flush()
 os._exit(0)
-'''
+"""
     environment = dict(os.environ)
     environment["PYTHONPATH"] = str(REPOSITORY_ROOT / "src")
     environment["PYTHONDONTWRITEBYTECODE"] = "1"

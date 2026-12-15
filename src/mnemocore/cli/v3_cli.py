@@ -894,11 +894,13 @@ def main(
 
                         receipt = apply_onboarding(
                             onboarding_plan,
-                            upsert_block=lambda label, value, **kwargs: memory.upsert_block(
-                                label,
-                                value,
-                                caller_agent_id=scope.agent_id,
-                                **kwargs,
+                            upsert_block=lambda label, value, **kwargs: (
+                                memory.upsert_block(
+                                    label,
+                                    value,
+                                    caller_agent_id=scope.agent_id,
+                                    **kwargs,
+                                )
                             ),
                             remember=_remember_seed_fact,
                         )

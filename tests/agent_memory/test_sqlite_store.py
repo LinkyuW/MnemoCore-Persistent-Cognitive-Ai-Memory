@@ -533,16 +533,13 @@ async def test_forget_rolls_back_ledger_and_projections_on_failure(tmp_path, sco
             ).fetchone()[0]
             == 1
         )
-        assert (
-            conn.execute(
-                """
+        assert conn.execute(
+            """
             SELECT status, known_to FROM memory_lifecycle
             WHERE memory_id = ? ORDER BY known_from
             """,
-                (record.id,),
-            ).fetchall()
-            == [("active", None)]
-        )
+            (record.id,),
+        ).fetchall() == [("active", None)]
 
 
 @pytest.mark.asyncio

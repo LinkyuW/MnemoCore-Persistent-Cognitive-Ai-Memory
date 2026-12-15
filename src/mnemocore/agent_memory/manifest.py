@@ -200,9 +200,7 @@ def build_manifest(
         raise
 
     timestamp = (
-        generated_at
-        if generated_at is not None
-        else format_utc_micro(utc_now())
+        generated_at if generated_at is not None else format_utc_micro(utc_now())
     )
     body = _manifest_body(
         format=MANIFEST_FORMAT,

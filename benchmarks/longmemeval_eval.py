@@ -73,18 +73,29 @@ _REQUIRED_KEYS = (
     "haystack_dates",
     "haystack_sessions",
 )
-_DATE_RE = re.compile(r"^\s*(\d{4})/(\d{1,2})/(\d{1,2})(?:\s*\([A-Za-z]{3}\))?\s*(?:(\d{1,2}):(\d{2}))?\s*$")
+_DATE_RE = re.compile(
+    r"^\s*(\d{4})/(\d{1,2})/(\d{1,2})(?:\s*\([A-Za-z]{3}\))?\s*(?:(\d{1,2}):(\d{2}))?\s*$"
+)
 
 
 def parse_date(value: Any, where: str) -> datetime:
     """Parse ``2023/05/20 (Sat) 02:21`` (or ISO-8601) into an aware UTC datetime."""
     if not isinstance(value, str):
-        raise DatasetFormatError(f"{where}: date must be a string, got {type(value).__name__}")
+        raise DatasetFormatError(
+            f"{where}: date must be a string, got {type(value).__name__}"
+        )
     match = _DATE_RE.match(value)
     try:
         if match:
             year, month, day, hour, minute = match.groups()
-            return datetime(int(year), int(month), int(day), int(hour or 0), int(minute or 0), tzinfo=timezone.utc)
+            return datetime(
+                int(year),
+                int(month),
+                int(day),
+                int(hour or 0),
+                int(minute or 0),
+                tzinfo=timezone.utc,
+            )
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
         return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
     except ValueError as exc:
@@ -103,7 +114,9 @@ def parse_instances(data: Any) -> list[Instance]:
     instances: list[Instance] = []
     for index, item in enumerate(data):
         if not isinstance(item, dict):
-            raise DatasetFormatError(f"item {index}: expected an object, got {type(item).__name__}")
+            raise DatasetFormatError(
+                f"item {index}: expected an object, got {type(item).__name__}"
+            )
         missing = [key for key in _REQUIRED_KEYS if key not in item]
         if missing:
             raise DatasetFormatError(
@@ -114,13 +127,19 @@ def parse_instances(data: Any) -> list[Instance]:
         where = f"item {index} ({qid})"
         qtype = item["question_type"]
         if qtype not in QUESTION_TYPES:
-            raise DatasetFormatError(f"{where}: unknown question_type {qtype!r}; expected one of {QUESTION_TYPES}")
+            raise DatasetFormatError(
+                f"{where}: unknown question_type {qtype!r}; expected one of {QUESTION_TYPES}"
+            )
         ids, dates, sessions = (
             item["haystack_session_ids"],
             item["haystack_dates"],
             item["haystack_sessions"],
         )
-        if not (isinstance(ids, list) and isinstance(dates, list) and isinstance(sessions, list)):
+        if not (
+            isinstance(ids, list)
+            and isinstance(dates, list)
+            and isinstance(sessions, list)
+        ):
             raise DatasetFormatError(f"{where}: haystack_* fields must be lists")
         if not (len(ids) == len(dates) == len(sessions)):
             raise DatasetFormatError(
@@ -129,11 +148,19 @@ def parse_instances(data: Any) -> list[Instance]:
         parsed_sessions: list[Session] = []
         for s_index, (sid, date, turns) in enumerate(zip(ids, dates, sessions)):
             if not isinstance(turns, list):
-                raise DatasetFormatError(f"{where}: session {s_index} must be a list of turns")
+                raise DatasetFormatError(
+                    f"{where}: session {s_index} must be a list of turns"
+                )
             parsed_turns: list[Turn] = []
             for t_index, turn in enumerate(turns):
-                if not isinstance(turn, dict) or "role" not in turn or "content" not in turn:
-                    raise DatasetFormatError(f"{where}: session {s_index} turn {t_index} needs 'role' and 'content'")
+                if (
+                    not isinstance(turn, dict)
+                    or "role" not in turn
+                    or "content" not in turn
+                ):
+                    raise DatasetFormatError(
+                        f"{where}: session {s_index} turn {t_index} needs 'role' and 'content'"
+                    )
                 parsed_turns.append(
                     Turn(
                         speaker=str(turn["role"]),
@@ -158,10 +185,16 @@ def parse_instances(data: Any) -> list[Instance]:
             gold=str(item["answer"]),
             reference_time=parse_date(question_date, f"{where} question_date"),
             date_label=str(question_date),
-            evidence_session_ids=tuple(str(s) for s in item.get("answer_session_ids", []) or []),
+            evidence_session_ids=tuple(
+                str(s) for s in item.get("answer_session_ids", []) or []
+            ),
             abstention=qid.endswith("_abs"),
         )
-        instances.append(Instance(instance_id=qid, sessions=tuple(parsed_sessions), questions=(question,)))
+        instances.append(
+            Instance(
+                instance_id=qid, sessions=tuple(parsed_sessions), questions=(question,)
+            )
+        )
     return instances
 
 
@@ -200,7 +233,8 @@ JUDGE_TEMPLATES: dict[str, str] = {
     "single-session-user": _BASE + _TAIL,
     "single-session-assistant": _BASE + _TAIL,
     "multi-session": _BASE + _TAIL,
-    "temporal-reasoning": _BASE + " In addition, do not penalize off-by-one errors for the number of days. If the "
+    "temporal-reasoning": _BASE
+    + " In addition, do not penalize off-by-one errors for the number of days. If the "
     "question asks for the number of days/weeks/months, etc., and the model makes "
     "off-by-one errors (e.g., predicting 19 days when the answer is 18), the model's "
     "response is still correct." + _TAIL,
@@ -234,12 +268,20 @@ ABSTENTION_JUDGE_TEMPLATE = (
 
 def answer_prompt(question: Question, context: str) -> tuple[str, str]:
     body = context if context else "(no relevant chat history was retrieved)"
-    return "", ANSWER_TEMPLATE.format(context=body, date=question.date_label or "unknown", question=question.question)
+    return "", ANSWER_TEMPLATE.format(
+        context=body, date=question.date_label or "unknown", question=question.question
+    )
 
 
 def build_judge_prompt(question: Question, response: str) -> str:
-    template = ABSTENTION_JUDGE_TEMPLATE if question.abstention else JUDGE_TEMPLATES[question.qtype]
-    return template.format(question=question.question, gold=question.gold, response=response)
+    template = (
+        ABSTENTION_JUDGE_TEMPLATE
+        if question.abstention
+        else JUDGE_TEMPLATES[question.qtype]
+    )
+    return template.format(
+        question=question.question, gold=question.gold, response=response
+    )
 
 
 def judge(question: Question, response: str, judge_llm: MeteredLLM) -> JudgeResult:
@@ -257,7 +299,10 @@ def judge(question: Question, response: str, judge_llm: MeteredLLM) -> JudgeResu
     return JudgeResult(
         correct="yes" in result.text.strip().lower(),
         raw=result.text,
-        extra={"judge_latency_ms": result.latency_s * 1000.0, "judge_cached": result.cached},
+        extra={
+            "judge_latency_ms": result.latency_s * 1000.0,
+            "judge_cached": result.cached,
+        },
     )
 
 
@@ -315,7 +360,11 @@ def _item(
         "haystack_session_ids": [s[0] for s in sessions],
         "haystack_dates": [s[1] for s in sessions],
         "haystack_sessions": [
-            [{"role": role, "content": text, "has_answer": flag} for role, text, flag in s[2]] for s in sessions
+            [
+                {"role": role, "content": text, "has_answer": flag}
+                for role, text, flag in s[2]
+            ]
+            for s in sessions
         ],
         "answer_session_ids": answer_sessions,
     }
@@ -328,7 +377,11 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
         "2023/01/02 (Mon) 08:00",
         [
             ("user", "Can you suggest a quick weeknight pasta recipe?", False),
-            ("assistant", "Try garlic and olive oil spaghetti with chili flakes.", False),
+            (
+                "assistant",
+                "Try garlic and olive oil spaghetti with chili flakes.",
+                False,
+            ),
         ],
     )
     return [
@@ -344,8 +397,16 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
                     "ss_user",
                     "2023/03/01 (Wed) 18:30",
                     [
-                        ("user", "I just adopted a rescue greyhound named Biscuit from the shelter.", True),
-                        ("assistant", "Congratulations! Greyhounds are gentle dogs.", False),
+                        (
+                            "user",
+                            "I just adopted a rescue greyhound named Biscuit from the shelter.",
+                            True,
+                        ),
+                        (
+                            "assistant",
+                            "Congratulations! Greyhounds are gentle dogs.",
+                            False,
+                        ),
                     ],
                 ),
             ],
@@ -363,7 +424,11 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
                     "ss_assist",
                     "2023/04/02 (Sun) 12:00",
                     [
-                        ("user", "Where should we go for our anniversary dinner?", False),
+                        (
+                            "user",
+                            "Where should we go for our anniversary dinner?",
+                            False,
+                        ),
                         (
                             "assistant",
                             "For your anniversary dinner I recommend Trattoria Roma, it has a quiet terrace.",
@@ -384,13 +449,25 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
                 (
                     "ms_a",
                     "2023/02/10 (Fri) 17:00",
-                    [("user", "My new hobby is pottery, I started a pottery class on Tuesdays.", True)],
+                    [
+                        (
+                            "user",
+                            "My new hobby is pottery, I started a pottery class on Tuesdays.",
+                            True,
+                        )
+                    ],
                 ),
                 filler,
                 (
                     "ms_b",
                     "2023/04/22 (Sat) 11:00",
-                    [("user", "My new hobby is climbing, I joined a climbing gym last week.", True)],
+                    [
+                        (
+                            "user",
+                            "My new hobby is climbing, I joined a climbing gym last week.",
+                            True,
+                        )
+                    ],
                 ),
             ],
             ["ms_a", "ms_b"],
@@ -405,12 +482,24 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
                 (
                     "tr_a",
                     "2023/05/14 (Sun) 09:30",
-                    [("user", "I ran my first half marathon today, finishing in two hours.", True)],
+                    [
+                        (
+                            "user",
+                            "I ran my first half marathon today, finishing in two hours.",
+                            True,
+                        )
+                    ],
                 ),
                 (
                     "tr_b",
                     "2023/06/02 (Fri) 19:00",
-                    [("user", "I signed up for a ten kilometre race in autumn.", False)],
+                    [
+                        (
+                            "user",
+                            "I signed up for a ten kilometre race in autumn.",
+                            False,
+                        )
+                    ],
                 ),
             ],
             ["tr_a"],
@@ -431,7 +520,13 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
                 (
                     "ku_b",
                     "2023/08/20 (Sun) 20:00",
-                    [("user", "I relocated to Berlin, so I live in Berlin now and still work as a nurse.", True)],
+                    [
+                        (
+                            "user",
+                            "I relocated to Berlin, so I live in Berlin now and still work as a nurse.",
+                            True,
+                        )
+                    ],
                 ),
             ],
             ["ku_b"],
@@ -447,7 +542,11 @@ def synthetic_raw_fixture() -> list[dict[str, Any]]:
                     "ab_a",
                     "2023/04/10 (Mon) 15:00",
                     [
-                        ("user", "My sister visited last weekend and we baked bread together.", False),
+                        (
+                            "user",
+                            "My sister visited last weekend and we baked bread together.",
+                            False,
+                        ),
                         ("assistant", "Baking together sounds lovely.", False),
                     ],
                 ),
