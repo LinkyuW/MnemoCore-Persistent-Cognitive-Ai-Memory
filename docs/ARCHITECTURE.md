@@ -91,6 +91,7 @@ Authoritative table and column lists, generated from a freshly created database 
 | `audit_journal` | table | `scope_key`, `seq`, `entry_id`, `event_type`, `memory_id`, `commitment`, `payload_json`, `prev_hash`, `entry_hash`, `created_at` |
 | `memories` | table | `id`, `scope_key`, `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`, `kind`, `content`, `metadata_json`, `status`, `confidence`, `observed_at`, `valid_from`, `valid_to`, `created_at`, `updated_at` |
 | `memory_block_owners` | table (optional, created on first use) | `scope_key`, `label`, `owner_agent_id`, `updated_at` |
+| `memory_block_salts` | table (optional, created on first use) | `scope_key`, `label`, `salt` |
 | `memory_blocks` | table | `scope_key`, `label`, `value`, `description`, `char_limit`, `read_only`, `version`, `updated_at` |
 | `memory_commitments` | table | `memory_id`, `scope_key`, `content_salt`, `content_hash`, `metadata_hash`, `status`, `created_at` |
 | `memory_events` | table | `id`, `memory_id`, `scope_key`, `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`, `event_type`, `payload_json`, `idempotency_key`, `occurred_at`, `created_at` |

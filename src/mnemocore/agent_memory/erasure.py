@@ -627,6 +627,37 @@ def physically_erase(
             ):
                 rewritten.execute(_IMMUTABLE_TRIGGER_SQL[trigger_name])
             if erase_blocks:
+                erased_block_labels: list[tuple[str, int]] = []
+                if _table_exists(rewritten, "memory_blocks"):
+                    erased_block_labels = [
+                        (str(label), int(version))
+                        for label, version in rewritten.execute(
+                            "SELECT label, version FROM memory_blocks "
+                            "WHERE scope_key = ? ORDER BY label",
+                            (scope_key,),
+                        )
+                    ]
+                if _table_exists(rewritten, "memory_block_salts"):
+                    rewritten.execute(
+                        "DELETE FROM memory_block_salts WHERE scope_key = ?",
+                        (scope_key,),
+                    )
+                block_deleted_at = format_utc_micro(utc_now())
+                for block_label, block_version in erased_block_labels:
+                    append_journal_entry(
+                        rewritten,
+                        scope_key=scope_key,
+                        event_type="block_deleted",
+                        memory_id=None,
+                        commitment=None,
+                        payload={
+                            "label": block_label,
+                            "version": block_version,
+                            "read_only": False,
+                        },
+                        created_at=block_deleted_at,
+                        hmac_key=hmac_key,
+                    )
                 if _table_exists(rewritten, "memory_block_owners"):
                     rewritten.execute(
                         "DELETE FROM memory_block_owners WHERE scope_key = ?",

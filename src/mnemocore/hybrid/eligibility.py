@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Callable, Hashable, Iterable, Mapping
 from typing import Any
 
@@ -32,8 +33,8 @@ def latest_revision(previous: MemoryRecord, candidate: MemoryRecord) -> MemoryRe
     The newest ``updated_at`` wins. Equal timestamps fail closed on
     :data:`STATUS_SEVERITY` (``FORGOTTEN`` > ``QUARANTINED`` > ... > ``ACTIVE``)
     so a lifecycle downgrade can never be undone by caller iteration order.
-    Exact ties keep the lexicographically greater content so the outcome of two
-    indistinguishable snapshots never depends on the caller's order either.
+    Remaining ties are broken by a total key over content, kind, confidence and
+    canonical metadata, so the winner never depends on the caller's order.
     """
     if candidate.updated_at > previous.updated_at:
         return candidate
@@ -43,7 +44,17 @@ def latest_revision(previous: MemoryRecord, candidate: MemoryRecord) -> MemoryRe
     previous_severity = STATUS_SEVERITY.get(previous.status, 5)
     if candidate_severity != previous_severity:
         return candidate if candidate_severity > previous_severity else previous
-    return candidate if candidate.content > previous.content else previous
+    return candidate if _tie_key(candidate) > _tie_key(previous) else previous
+
+
+def _tie_key(record: MemoryRecord) -> tuple[str, str, float, str]:
+    """Total order over the fields two same-time, same-status revisions can differ in."""
+    return (
+        record.content,
+        record.kind.value,
+        float(record.confidence),
+        json.dumps(record.metadata, sort_keys=True, default=str),
+    )
 
 
 def dedupe_latest_revisions(

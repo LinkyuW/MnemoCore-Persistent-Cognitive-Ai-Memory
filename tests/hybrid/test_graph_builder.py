@@ -575,3 +575,41 @@ def test_metadata_only_session_id_does_not_pin_the_graph_dirty_forever() -> None
         assert calls == first_pass
     finally:
         graph_builder.extract_entities = original
+
+
+def test_unchanged_records_with_metadata_session_are_not_reextracted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session id carried in metadata must not mark the node dirty on every sync."""
+    from datetime import datetime, timezone
+
+    from mnemocore.agent_memory.models import MemoryKind, MemoryRecord, MemoryScope
+    from mnemocore.hybrid import graph_builder as gb
+
+    scope = MemoryScope(user_id="u", agent_id="a")
+    stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    records = [
+        MemoryRecord(
+            id=f"m{i}",
+            scope=scope,
+            kind=MemoryKind.FACT,
+            content=f"Alice Smith visited Berlin on trip {i}",
+            metadata={"session_id": "imported-session"},
+            updated_at=stamp,
+        )
+        for i in range(3)
+    ]
+    index = gb.ScopedGraphIndex(scope)
+    index.sync_records(records)
+
+    calls = 0
+    real_extract = gb.extract_entities
+
+    def counting_extract(text: str) -> tuple[str, ...]:
+        nonlocal calls
+        calls += 1
+        return real_extract(text)
+
+    monkeypatch.setattr(gb, "extract_entities", counting_extract)
+    index.sync_records(records)
+    assert calls == 0

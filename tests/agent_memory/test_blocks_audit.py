@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from pathlib import Path
 
@@ -74,8 +75,12 @@ async def test_block_journal_keeps_a_keyed_chain_valid(
     async with AgentMemory(store, scope) as memory:
         await memory.remember("a fact")
         await memory.upsert_block("persona", "be brief")
+        await memory.append_block("persona", "and kind")
+        await memory.replace_block("persona", "kind", "precise")
+        await memory.upsert_block("scratch", "temporary")
+        await memory.delete_block("scratch")
         chain = await memory.verify_chain()
-        assert chain.valid is True
+        assert chain.valid is True, chain.error
         assert chain.keyed is (hmac_key is not None)
         assert (await memory.verify_commitments()).valid is True
 
@@ -272,3 +277,78 @@ def test_block_writes_reject_lone_surrogates_with_a_validation_error(
         assert memory.list_blocks() == [] or all(
             block.value == "clean text" for block in memory.list_blocks()
         )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("hmac_key", [None, b"k" * 32])
+async def test_bundle_import_anchors_the_blocks_it_writes(
+    tmp_path: Path, hmac_key: bytes | None
+) -> None:
+    scope = _scope()
+    source = await SQLiteMemoryStore.open(tmp_path / "src.db")
+    target = await SQLiteMemoryStore.open(tmp_path / "dst.db", hmac_key=hmac_key)
+    try:
+        await source.upsert_block(scope, "persona", "from bundle")
+        await source.upsert_block(scope, "fresh", "only in bundle")
+        bundle = await source.export_bundle(scope)
+        await target.upsert_block(scope, "persona", "local value")
+        await target.import_bundle(scope, bundle, overwrite_blocks=True)
+
+        result = await target.verify_commitments(scope)
+        assert result.valid is True
+        assert result.block_mismatched_labels == ()
+        assert result.block_unanchored_labels == ()
+        assert result.block_checked_count == 2
+        assert (await target.verify_chain(scope, hmac_key=hmac_key)).valid is True
+    finally:
+        await source.close()
+        await target.close()
+
+
+@pytest.mark.asyncio
+async def test_erased_block_text_cannot_be_confirmed_from_the_journal(
+    tmp_path: Path,
+) -> None:
+    secret = "SSN-SECRET-VALUE-XYZ"
+    scope = _scope()
+    db_path = tmp_path / "erase-salt.db"
+    store = await SQLiteMemoryStore.open(db_path)
+    try:
+        record = await store.remember(scope, "some memory text here")
+        await store.upsert_block(scope, "secret", secret, description="pii")
+        await store.erase(scope, [record.id], erase_blocks=True)
+
+        raw = db_path.read_bytes()
+        assert secret.encode() not in raw
+        for text in (secret, "pii"):
+            digest = hashlib.sha256(text.encode()).hexdigest().encode()
+            assert digest not in raw
+
+        # A later block under the same label is anchored afresh, not reported
+        # as mismatched against the erased one.
+        await store.upsert_block(scope, "secret", "new value")
+        result = await store.verify_commitments(scope)
+        assert result.valid is True
+        assert result.block_mismatched_labels == ()
+        assert (await store.verify_chain(scope)).valid is True
+    finally:
+        await store.close()
+
+
+def test_block_salt_or_read_only_tampering_is_detected(tmp_path: Path) -> None:
+    db_path = tmp_path / "blocks-flags.db"
+    scope = _scope()
+    with SyncAgentMemory.open(db_path, scope=scope) as memory:
+        memory.upsert_block("persona", "be careful", read_only=False)
+        memory.upsert_block("rules", "cite sources")
+        assert memory.verify_commitments().valid is True
+
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("UPDATE memory_blocks SET read_only = 1 WHERE label = 'persona'")
+        conn.execute("DELETE FROM memory_block_salts WHERE label = 'rules'")
+        conn.commit()
+
+    with SyncAgentMemory.open(db_path, scope=scope) as memory:
+        result = memory.verify_commitments()
+        assert result.valid is False
+        assert result.block_mismatched_labels == ("persona", "rules")

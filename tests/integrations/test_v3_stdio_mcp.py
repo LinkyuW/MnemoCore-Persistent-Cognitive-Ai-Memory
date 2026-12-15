@@ -2799,3 +2799,17 @@ async def test_assisted_review_without_approved_ids_passes_no_allowlist(
         await stdio_mod._run_server(args_with_ids, io.BytesIO(b""), io.BytesIO()) == 0
     )
     assert captured["review_policy"].approved_ids == frozenset({"id-1", "id-2"})
+
+
+def test_untrusted_content_length_is_fatal_because_the_body_cannot_be_skipped() -> None:
+    """Without a trustworthy length the body stays in the stream; continuing desyncs."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+    frames = (
+        b"Content-Length: 1_0\r\n\r\n" + body,
+        b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n" + body,
+        b"X-Other: 1\r\n\r\n" + body,
+    )
+    for raw in frames:
+        with pytest.raises(ProtocolParseError) as excinfo:
+            read_framed_message(io.BytesIO(raw))
+        assert excinfo.value.fatal is True, raw

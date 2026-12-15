@@ -428,9 +428,11 @@ def parse_temporal_query(
         else:
             start_dt = _subtract_months(ref, count * 12)
         if start_dt >= ref:
-            # "last 0 days": keep a non-empty window so the phrase is still
-            # stripped from the lexical query instead of leaking into it.
-            start_dt = _safe_subtract_timedelta(ref, timedelta(microseconds=1))
+            # "last 0 days" means the reference day so far (like "0 days ago"),
+            # and the phrase is still stripped from the lexical query.
+            start_dt = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+            if start_dt >= ref:
+                start_dt = _safe_subtract_timedelta(ref, timedelta(microseconds=1))
         candidates.append((80, 0.90, m.span(), m.group(0), ref, start_dt, ref))
 
     # 8. Relative offset ago: "3 days ago" / "3650 years ago"

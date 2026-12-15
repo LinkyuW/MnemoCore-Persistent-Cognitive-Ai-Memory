@@ -272,10 +272,11 @@ def read_framed_message(
             normalized_val = val.strip()
             previous = headers.get(normalized_key)
             if previous is not None and previous != normalized_val:
-                drained = _drain_headers(stream, header_bytes)
+                # The body length is now ambiguous, so the body cannot be
+                # skipped and every later frame would be misparsed.
                 raise ProtocolParseError(
                     f"Conflicting duplicate {normalized_key} header",
-                    fatal=not drained,
+                    fatal=True,
                 )
             headers[normalized_key] = normalized_val
 
@@ -293,12 +294,12 @@ def read_framed_message(
                 )
 
         if "content-length" not in headers:
-            raise ProtocolParseError("Missing Content-Length header")
+            raise ProtocolParseError("Missing Content-Length header", fatal=True)
         # RFC 7230: Content-Length is 1*DIGIT. ``int()`` would also accept
         # "1_0", "+5", and surrounding whitespace, which desyncs framing.
         raw_length = headers["content-length"]
         if not _CONTENT_LENGTH_RE.fullmatch(raw_length):
-            raise ProtocolParseError("Invalid Content-Length header")
+            raise ProtocolParseError("Invalid Content-Length header", fatal=True)
         content_length = int(raw_length)
         if content_length > max_payload_bytes:
             drained = _drain_bytes(stream, content_length, max_drain=drain_limit)

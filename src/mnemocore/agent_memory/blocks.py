@@ -7,7 +7,6 @@ and optimistic compare-and-swap (CAS) versioning to prevent lost updates.
 
 from __future__ import annotations
 
-import hashlib
 import html
 import re
 import sqlite3
@@ -31,6 +30,21 @@ _BLOCK_WRITTEN = "block_written"
 _BLOCK_DELETED = "block_deleted"
 
 
+_BLOCK_SALTS_DDL = """
+CREATE TABLE IF NOT EXISTS memory_block_salts (
+    scope_key TEXT NOT NULL,
+    label TEXT NOT NULL,
+    salt TEXT NOT NULL,
+    PRIMARY KEY(scope_key, label)
+)
+"""
+
+
+def _ensure_block_salts_table(conn: sqlite3.Connection) -> None:
+    if not _table_exists(conn, "memory_block_salts"):
+        conn.execute(_BLOCK_SALTS_DDL)
+
+
 def _append_block_journal_entry(
     conn: sqlite3.Connection,
     *,
@@ -44,22 +58,39 @@ def _append_block_journal_entry(
     created_at: str,
     hmac_key: bytes | str | None,
 ) -> None:
-    """Append one content-free, hash-chained record of a block mutation."""
+    """Append one content-free, hash-chained record of a block mutation.
+
+    Block bodies are committed with a fresh random salt per write (the same
+    salted, domain-separated commitment used for memory rows).  The salt lives
+    in ``memory_block_salts``, outside the append-only journal, so deleting or
+    physically erasing the block also deletes its salt and the journal entry
+    can no longer be used to confirm a guessed block text.
+    """
     if not _table_exists(conn, "audit_journal"):
         return
-    from .hashchain import append_journal_entry
+    from .hashchain import append_journal_entry, generate_salt, salted_commitment
 
     payload: dict[str, Any] = {
         "label": label,
         "version": int(version),
         "read_only": bool(read_only),
     }
-    if value is not None:
-        payload["value_sha256"] = hashlib.sha256(value.encode("utf-8")).hexdigest()
-    if description is not None:
-        payload["description_sha256"] = hashlib.sha256(
-            description.encode("utf-8")
-        ).hexdigest()
+    if event_type == _BLOCK_DELETED:
+        if _table_exists(conn, "memory_block_salts"):
+            conn.execute(
+                "DELETE FROM memory_block_salts WHERE scope_key = ? AND label = ?",
+                (scope_key, label),
+            )
+    else:
+        salt = generate_salt()
+        _ensure_block_salts_table(conn)
+        conn.execute(
+            "INSERT OR REPLACE INTO memory_block_salts (scope_key, label, salt) "
+            "VALUES (?, ?, ?)",
+            (scope_key, label, salt),
+        )
+        payload["value_commitment"] = salted_commitment(salt, value or "")
+        payload["description_commitment"] = salted_commitment(salt, description or "")
     append_journal_entry(
         conn,
         scope_key=scope_key,

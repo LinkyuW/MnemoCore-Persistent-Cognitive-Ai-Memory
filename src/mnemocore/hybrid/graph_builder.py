@@ -1096,7 +1096,10 @@ class ScopedGraphIndex:
             ):
                 return self._edges_cache
 
-            for rec in records:
+            # Materialize once: ``records`` may be a one-shot iterator and is
+            # read twice below (scope check, then revision collapse).
+            scoped_records = list(records)
+            for rec in scoped_records:
                 if rec.scope != self._scope:
                     raise ExactScopeError(
                         "record scope does not match the ScopedGraphIndex scope"
@@ -1105,7 +1108,7 @@ class ScopedGraphIndex:
             # carry an older ACTIVE revision after a newer QUARANTINED one, and
             # "last iteration wins" would resurrect the quarantined record as a
             # graph node (see mnemocore.hybrid.eligibility).
-            latest_by_id = dedupe_latest_revisions(records)
+            latest_by_id = dedupe_latest_revisions(scoped_records)
 
             eligible_list = [
                 rec
