@@ -65,7 +65,7 @@ The same checks run in the CI `lint` job. `ruff format --check` is a hard gate, 
 
 ## Version Numbers
 
-The canonical version authority lives in [`src/mnemocore/_version.py`](src/mnemocore/_version.py) (`__version__`, currently 6.2.0), referenced dynamically by `pyproject.toml`. At runtime, `mnemocore.__version__` and `mnemocore.api.get_version()` report this version.
+The canonical version authority lives in [`src/mnemocore/_version.py`](src/mnemocore/_version.py) (`__version__`, currently 7.0.0), referenced dynamically by `pyproject.toml`. At runtime, `mnemocore.__version__` and `mnemocore.api.get_version()` report this version.
 
 ## Pull Request Process
 

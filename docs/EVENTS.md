@@ -1,6 +1,6 @@
-# Immutable Event Log, Replay & Hash-Chained Audit Journal — v6.2.0
+# Immutable Event Log, Replay & Hash-Chained Audit Journal — v7.0.0
 
-MnemoCore v6.2.0 persists every memory mutation as an **immutable append-only event** paired with a **content-free, hash-chained audit journal** inside SQLite Schema v3. There are no legacy Redis event buses or external webhook workers required.
+MnemoCore v7.0.0 persists every memory mutation as an **immutable append-only event** paired with a **content-free, hash-chained audit journal** inside SQLite Schema v3. There are no legacy Redis event buses or external webhook workers required.
 
 ---
 
@@ -11,9 +11,9 @@ Every lifecycle transition appends a row to `memory_events` with a `MemoryEventT
 | `MemoryEventType` | Triggering Operation | Resulting `MemoryStatus` / Effect |
 | --- | --- | --- |
 | `remembered` | `remember()`, `remember_many()`, `remember_derived()`, `observe()` | Creates `ACTIVE` memory (and `derived_from` relations when derived). |
-| `reinforced` | *Reserved, not emitted in 6.2.0.* No `reinforce()` method exists and no code path appends this event. | Defined in `MemoryEventType` for forward compatibility only. |
+| `reinforced` | *Reserved, not emitted in 7.0.0.* No `reinforce()` method exists and no code path appends this event. | Defined in `MemoryEventType` for forward compatibility only. |
 | `superseded` | `supersede()` | Closes old `[valid_from, valid_to)` window (`SUPERSEDED`) and inserts successor. |
-| `contradicted` | *Reserved, not emitted in 6.2.0.* No `contradict()` method exists. Contradiction detection (`find_contradictions()` / `detect_contradictions()`) only reports candidates and never appends this event. | Defined in `MemoryEventType` for forward compatibility only. `MemoryStatus.CONTRADICTED` is likewise not set by any 6.2.0 operation. |
+| `contradicted` | *Reserved, not emitted in 7.0.0.* No `contradict()` method exists. Contradiction detection (`find_contradictions()` / `detect_contradictions()`) only reports candidates and never appends this event. | Defined in `MemoryEventType` for forward compatibility only. `MemoryStatus.CONTRADICTED` is likewise not set by any 7.0.0 operation. |
 | `quarantined` | `quarantine()` | Partitions record (`QUARANTINED`) out of default `get()`, `recall()`, `list()`, `export_bundle()`, `remember_derived()`, and `MemoryReviewSession`. |
 | `forgotten` | `forget()` | Soft-deletes record (`FORGOTTEN`); still readable with `include_forgotten=True`. |
 | `restored` | `restore()` | Restores a `QUARANTINED` record back to `ACTIVE`. Forgetting is terminal: `restore()` on a `FORGOTTEN` record raises `MemoryConflictError`. |

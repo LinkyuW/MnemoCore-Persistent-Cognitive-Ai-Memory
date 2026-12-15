@@ -2,7 +2,7 @@
 
 The documents in this directory are **historical design notes and specifications from MnemoCore's pre-v3 HAIM architecture** (tiered Qdrant/Redis storage, dream daemon, and legacy cognitive services).
 
-They are retained strictly for historical reference and are **superseded by the current MnemoCore release (v6.2.0)**, which is a local-first, zero-dependency, bitemporal SQLite memory engine (`dependencies = []`).
+They are retained strictly for historical reference and are **superseded by the current MnemoCore release (v7.0.0)**, which is a local-first, zero-dependency, bitemporal SQLite memory engine (`dependencies = []`).
 
 ## Archived Files
 

@@ -1,4 +1,4 @@
-"""Interactive Gradio Space demo for MnemoCore v6.2.0.
+"""Interactive Gradio Space demo for MnemoCore v7.0.0.
 
 All demo state and handler functions are pure Python (no top-level Gradio
 import) so they can be unit-tested offline without installing ``gradio``.

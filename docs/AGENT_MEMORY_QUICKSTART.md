@@ -1,4 +1,4 @@
-# MnemoCore v6.2.0 Quickstart
+# MnemoCore v7.0.0 Quickstart
 
 MnemoCore is a **local-first, zero-dependency, bitemporal SQLite memory engine** for AI agents (Python 3.10+, SQLite schema v3). No Docker, no external vector database, and no background daemon are required.
 
@@ -7,7 +7,7 @@ MnemoCore is a **local-first, zero-dependency, bitemporal SQLite memory engine**
 ## 1. Install
 
 ```bash
-pip install "mnemocore>=6.2.0"
+pip install "mnemocore>=7.0.0"
 # Or install from source:
 pip install -e .
 ```

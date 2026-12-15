@@ -7,7 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-v7 consolidation work. The package version string is unchanged (`6.2.0`). Feature freeze applies until a baseline and public benchmark numbers exist (see `docs/ROADMAP.md`).
+## [7.0.0] - 2026-12-15
+
+Consolidation release. Three retrieval changes were admitted under the roadmap's measured-gap exception (see `docs/ROADMAP.md`); every retrieval number below is an offline retrieval-only replay, not QA accuracy.
+
+### Upgrading from 6.2.0
+
+- Quarantine and restore conflicts raise `MemoryConflictError` instead of `ValidationError`. Both derive from `AgentMemoryError`; catch that or `MemoryConflictError`.
+- 17 experimental names moved from `mnemocore` to `mnemocore.experimental`. Importing them from `mnemocore` still works in 7.0 with a `DeprecationWarning`; `from mnemocore import *` no longer includes them.
+- `mnemocore-v3 verify` and `manifest` require `--db`.
+- Hybrid rankings below the top result change (calibrated BM25). The database schema is unchanged (version 3), so existing databases open as they are; a persistent FTS sidecar is upgraded in place on first open.
 
 ### Changed
 
@@ -31,7 +40,7 @@ v7 consolidation work. The package version string is unchanged (`6.2.0`). Featur
 - **REST memory payload fields** `trust` (`"untrusted-stored-content"`), `scope` (`tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`), `valid_from` and `valid_to` on every `/v3/memories` response. Existing keys are unchanged.
 - **`scripts/docs/gen_reference.py`** (stdlib only): generates the MCP tool table, CLI command table (including the options `mnemocore-v3 mcp` forwards), user-visible constants, decay half-lives and the SQLite schema (main database and hybrid sidecar) inside Markdown from code. `--check` exits 1 with a diff when a block is stale, rejects malformed markers, flags hard-coded HDV widths that contradict `BinaryHDV.bits`, and requires every MCP tool to be documented in `docs/API.md`. Covered by `tests/deployment/test_docs_generated.py`.
 - **LongMemEval and LoCoMo evaluation harnesses** (`benchmarks/longmemeval_eval.py`, `benchmarks/locomo_eval.py`, shared `benchmarks/_public_eval.py` and a stdlib OpenAI-compatible client in `benchmarks/_llm_eval.py`) with an offline `--dry-run` and a deterministic mock LLM, retry, usage capture, a `--max-usd` and `--max-calls` budget guard and a response cache. Verified offline only (`benchmarks/test_public_eval_harness.py`, 38 tests). No real run exists, so no numbers are published, and the judge and answer prompts must be checked against the official repositories first.
-- **New tests**: `tests/agent_memory/test_tx.py`, `test_util.py`, `test_top_level_exports.py`, `tests/integrations/test_surface_helpers.py`, and extended CLI and API tests. The suite is 1,368 tests (1,364 collected plus 4 Hypothesis property tests), up from 1,260.
+- **New tests**: `tests/agent_memory/test_tx.py`, `test_util.py`, `test_top_level_exports.py`, `tests/integrations/test_surface_helpers.py`, and extended CLI and API tests. The CI selection is 1,462 tests (including the 4 Hypothesis property tests), up from 1,260.
 - **`docs/FEATURES.md`** (stable vs experimental feature inventory).
 
 ### Removed

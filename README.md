@@ -4,7 +4,7 @@
 
 <p align="left">
   <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
-  <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%206.2.0-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 6.2.0" /></a>
+  <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%207.0.0-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 7.0.0" /></a>
   <a href="https://huggingface.co/spaces/Granis87/MnemoCore-Demo"><img src="https://img.shields.io/badge/%F0%9F%A7%A0%20Live%20Demo-Hugging%20Face%20Space-FFD21E?style=flat-square" alt="Interactive Hugging Face Demo" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Core%20Dependencies-Zero%20(stdlib)-2ea44f?style=flat-square" alt="Zero Core Dependencies" />
@@ -121,10 +121,10 @@ Or from the shell: `mnemocore-v3 --db ./memory.db remember "Use WAL mode for SQL
 
 MnemoCore is a beta (see [docs/BETA_POLICY.md](docs/BETA_POLICY.md)): no production-readiness claim, no compatibility guarantee between beta releases, and you should keep backups.
 
-- **Released version:** 6.2.0 on PyPI. Development is now the v7 consolidation: a feature freeze until a baseline and public benchmark numbers exist. Plan and phases: [docs/ROADMAP.md](docs/ROADMAP.md).
+- **Released version:** 7.0.0 on PyPI. What comes next (end-to-end QA benchmarks, a Linux baseline, smaller source files): [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Stable surface:** the 117 names exported from `mnemocore`, the CLI, the MCP server and the REST layer.
 - **Experimental:** everything in `mnemocore.experimental` (36 names: dreamer model execution, ground-truth sleep, conformal risk control, contradiction detection, utility readers and verifier receipts, the deterministic retriever, tier and graph projections). These are implemented and tested but no shipped surface calls them. They are not covered by semantic versioning. The 17 of them that used to be in the top-level `mnemocore` namespace still import from there for one release and emit a `DeprecationWarning`; import everything from `mnemocore.experimental`. Details: [docs/FEATURES.md](docs/FEATURES.md).
-- **Tests:** 1,409 offline tests (1,408 pass and one POSIX-only mode-bits test skips on Windows; the Hypothesis property tests are part of the count), collected with the command in [docs/TEST_LANES.md](docs/TEST_LANES.md). No external service or API key is needed.
+- **Tests:** 1,462 offline tests (1,461 pass and one POSIX-only mode-bits test skips on Windows; the Hypothesis property tests are part of the count), collected with the command in [docs/TEST_LANES.md](docs/TEST_LANES.md). No external service or API key is needed.
 - **Benchmarks:** the retrieval and consequence benchmarks in `benchmarks/` are deterministic synthetic tests on small generated corpora (66 records for retrieval). They check behavior (scope isolation, bitemporal updates, abstention, packing) and are not real-world accuracy numbers. Offline **retrieval-only** replays on LongMemEval-S and a zero-overlap paraphrase set are quoted in [CHANGELOG.md](CHANGELOG.md); they measure whether the right memory is found, not answer accuracy. **No end-to-end QA (LLM-judged) numbers exist yet.** The harnesses (`benchmarks/longmemeval_eval.py`, `benchmarks/locomo_eval.py`) are verified offline only, and their prompts must be checked against the official repositories before any number is published. Latency figures live in one place: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - **Known gaps:**
   - Core recall needs a SQLite build with FTS5.

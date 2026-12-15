@@ -1,2 +1,2 @@
-mnemocore>=6.2.0
+mnemocore>=7.0.0
 gradio>=5.0.0

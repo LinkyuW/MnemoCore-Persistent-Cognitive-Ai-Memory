@@ -2,7 +2,7 @@
 
 **Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents**
 
-Version: 6.2.0 · License: MIT · **This file is the single canonical roadmap.**
+Version: 7.0.0 · License: MIT · **This file is the single canonical roadmap.**
 
 ---
 
@@ -15,7 +15,7 @@ retrieval, abstention, and graph reasoning.
 
 ---
 
-## Current Status (`v6.2.0`)
+## Current Status (`v7.0.0`)
 
 Evidence: the full suite (`tests/agent_memory`, `tests/hybrid`, `tests/integrations`,
 `tests/api`, `tests/deployment`, `benchmarks/test_agent_memory_baseline.py`,
@@ -25,8 +25,8 @@ reproducible offline, and the packaging smoke (wheel + sdist, clean venv,
 entry points, `py.typed`) is green.
 
 See [`docs/status/2026-12-15-v6.2.0-status.md`](status/2026-12-15-v6.2.0-status.md)
-for the current status snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
-v6.2.0 per-release record.
+for the latest status snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
+per-release record.
 
 | Component | Status |
 | --- | --- |
@@ -109,7 +109,7 @@ v6.2.0 per-release record.
 
 ## v7.0 (in progress)
 
-v7 is a consolidation and evidence release, not a feature release. The package version string stays `6.2.0` until the release is cut.
+v7 is a consolidation and evidence release, not a feature release. Released as 7.0.0 on 2026-12-15.
 
 **Rule: feature freeze** until a baseline and public benchmark numbers exist. New capabilities wait; the existing ones become measurable, smaller and independently tested. Everything not listed here is in the "After v7" parking list below.
 
@@ -151,7 +151,7 @@ Parked, not scheduled. All future additions preserve the **zero-dependency stdli
 MnemoCore is open source under the **MIT License**.
 
 - **GitHub:** https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory
-- **Install from PyPI:** `pip install "mnemocore>=6.2.0"`
+- **Install from PyPI:** `pip install "mnemocore>=7.0.0"`
 - **Install from Source:** `pip install -e .`
 - **Issues & PRs:** welcome via GitHub Issues and Pull Requests
 

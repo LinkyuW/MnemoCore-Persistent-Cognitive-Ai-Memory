@@ -11,7 +11,7 @@ Every push and pull request targeting `main` or `develop` runs the following req
 | Job | Scope | Commands |
 | --- | --- | --- |
 | **Lint & Format Check** (`lint`) | `src`, `tests`, `benchmarks` and `scripts` (Python 3.11, tools installed from the `dev` extra so CI, local runs and `.pre-commit-config.yaml` use the same versions) | `ruff check src tests benchmarks scripts` (includes import sorting)<br>`ruff format --check --diff src tests benchmarks scripts` (line length 88, hard gate)<br>`mypy` (configuration in `[tool.mypy]` in `pyproject.toml`)<br>`python scripts/ops/check_links.py` (offline relative Markdown link check)<br>`PYTHONPATH=src python scripts/docs/gen_reference.py --check` (generated documentation blocks match the code) |
-| **v3 Suite (Python 3.10, 3.11, 3.12, 3.13)** (`test-v3`) | Unit, integration, API, deployment, contract and Hypothesis property suite (**1,409 tests**, see "Test counts") with coverage (`fail_under = 80` from `[tool.coverage.report]`) | `pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py tests/test_binary_hdv_properties.py benchmarks/test_agent_memory_baseline.py benchmarks/test_public_eval_harness.py --cov=src/mnemocore --cov-report=xml:coverage-v3.xml --tb=short -q` |
+| **v3 Suite (Python 3.10, 3.11, 3.12, 3.13)** (`test-v3`) | Unit, integration, API, deployment, contract and Hypothesis property suite (**1,462 tests**, see "Test counts") with coverage (`fail_under = 80` from `[tool.coverage.report]`) | `pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py tests/test_binary_hdv_properties.py benchmarks/test_agent_memory_baseline.py benchmarks/test_public_eval_harness.py --cov=src/mnemocore --cov-report=xml:coverage-v3.xml --tb=short -q` |
 | **Packaging smoke** (`packaging-smoke`) | Wheel and sdist build, sdist content check, clean-venv install of both, import surface and version check, entry points, PEP 561 `py.typed` marker. Folded into `ci.yml`; there is no separate packaging workflow. | `python -m build`, then in fresh virtualenvs: `pip install dist/*.whl` and `pip install dist/*.tar.gz`, `mnemocore-v3 --version`, `mnemocore-cli --version`, `mnemocore-mcp --help`, `py.typed` present |
 | **Security Scan** (`security`) | Static security analysis over `src/mnemocore` | `bandit -r src/mnemocore -ll --skip B101,B601,B608` |
 | **Build Status** (`build-status`) | Aggregated gate requiring `lint`, `test-v3`, `packaging-smoke` and `security` | Uploads `coverage-v3.xml` to Codecov and fails if any upstream job did not pass |
@@ -26,9 +26,9 @@ Counted with `pytest --collect-only -q` on Python 3.12.10 (2026-12-15):
 
 | Selection | Collected | Plus Hypothesis | Total |
 | --- | ---: | ---: | ---: |
-| CI `test-v3` command (above, which already includes the Hypothesis file) | 1,405 | 4 | **1,409** |
+| CI `test-v3` command (above, which already includes the Hypothesis file) | 1,458 | 4 | **1,462** |
 
-The 4 Hypothesis property tests live in `tests/test_binary_hdv_properties.py`, which cannot be collected where `hypothesis` is not installed or blocked (see the Windows note below). The CI selection ran locally with `1408 passed, 1 skipped` on Windows (the skipped test asserts POSIX mode bits) with `-p no:hypothesispytest`.
+The 4 Hypothesis property tests live in `tests/test_binary_hdv_properties.py`, which cannot be collected where `hypothesis` is not installed or blocked (see the Windows note below). The CI selection ran locally with `1461 passed, 1 skipped` on Windows (the skipped test asserts POSIX mode bits).
 
 ---
 
@@ -37,7 +37,7 @@ The 4 Hypothesis property tests live in `tests/test_binary_hdv_properties.py`, w
 ### Linux / macOS (bash / zsh)
 
 ```bash
-# CI-equivalent test suite (1,409 tests, including Hypothesis property tests)
+# CI-equivalent test suite (1,462 tests, including Hypothesis property tests)
 PYTHONPATH=src python -m pytest \
   tests/agent_memory \
   tests/hybrid \

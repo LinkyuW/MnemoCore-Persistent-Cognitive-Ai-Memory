@@ -4,7 +4,7 @@ This file moved. The roadmap is maintained in one place:
 
 **→ [docs/ROADMAP.md](docs/ROADMAP.md)**
 
-Quick status (v6.2.0): local-first, zero-dependency, bitemporal SQLite memory
+Quick status (v7.0.0): local-first, zero-dependency, bitemporal SQLite memory
 engine for AI agents — exact-scope isolation, hash-chained audit,
 submodular context packing, bitemporal PPR, stdio MCP, CLI and portable verified
 bundles. Conformal abstention and sleep-with-ground-truth are experimental.

@@ -2,8 +2,13 @@
 
 ## Supported Versions
 
-This repository is currently in beta.
-Security fixes are handled on the latest `main` branch.
+This repository is currently in beta. Security fixes land on `main` and ship in the next release.
+
+| Version | Supported |
+| --- | --- |
+| 7.0.x | Yes |
+| 6.2.x | Security fixes only, until the next minor release |
+| < 6.2 | No |
 
 ## Reporting a Vulnerability
 
