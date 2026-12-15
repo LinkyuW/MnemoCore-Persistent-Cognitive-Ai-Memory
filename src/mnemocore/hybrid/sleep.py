@@ -30,7 +30,7 @@ from typing import Any
 
 from mnemocore.agent_memory.models import MemoryRecord, MemoryScope
 from mnemocore.hybrid.contracts import ExactScopeError
-from mnemocore.hybrid.eligibility import is_retrievable
+from mnemocore.hybrid.eligibility import dedupe_latest_revisions, is_retrievable
 from mnemocore.hybrid.retrieval import BinaryHDV, lexical_similarity
 
 PROBE_TYPES = frozenset({"leave_one_out", "add_one", "promotion"})
@@ -212,7 +212,7 @@ def _validate_and_filter_pool(
         raise TypeError("scope must be a MemoryScope or None")
 
     expected_scope_key: str | None = scope.scope_key if scope is not None else None
-    deduped: dict[str, MemoryRecord] = {}
+    validated: list[MemoryRecord] = []
     for record in pool:
         if not isinstance(record, MemoryRecord):
             raise TypeError("pool must contain MemoryRecord instances")
@@ -223,10 +223,12 @@ def _validate_and_filter_pool(
             raise ExactScopeError(
                 "pool records must belong to a single exact MemoryScope"
             )
-        # Keep the latest record per ID so status transitions (e.g. QUARANTINED)
-        # supersede earlier snapshots before eligibility filtering.
-        deduped[record.id] = record
+        validated.append(record)
 
+    # Keep the latest revision per ID so status transitions (e.g. QUARANTINED)
+    # supersede earlier snapshots before eligibility filtering, independent of
+    # the order the pool was supplied in.
+    deduped = dedupe_latest_revisions(validated)
     return [record for record in deduped.values() if is_retrievable(record)]
 
 

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
 
 import pytest
 
@@ -313,16 +314,24 @@ def test_hybrid_retriever_with_prebuilt_fts_index_and_sync_agent_memory(
 
 
 @pytest.mark.parametrize("use_fts5", [True, False])
+@pytest.mark.parametrize("newest_first", [True, False])
 def test_scoped_fts_index_rebuild_deduplicates_duplicate_ids_keeping_latest(
     use_fts5: bool,
+    newest_first: bool,
 ) -> None:
     scope = _scope("dedup")
     r_old = _record("dup-1", "outdated legacy token alpha", scope=scope)
-    r_new = _record("dup-1", "current refreshed token omega", scope=scope)
+    # A newer revision always carries a later updated_at; the rebuild must pick
+    # it whichever order the caller supplies the snapshots in.
+    r_new = replace(
+        _record("dup-1", "current refreshed token omega", scope=scope),
+        updated_at=r_old.updated_at + timedelta(days=1),
+    )
     r_other = _record("other-2", "unrelated baseline record", scope=scope)
+    records = [r_new, r_old, r_other] if newest_first else [r_old, r_other, r_new]
 
     with ScopedFTSIndex(scope, use_fts5=use_fts5) as index:
-        count = index.rebuild([r_old, r_other, r_new])
+        count = index.rebuild(records)
         assert count == 2
         assert index.document_count == 2
         assert index.search(scope, "outdated alpha") == ()

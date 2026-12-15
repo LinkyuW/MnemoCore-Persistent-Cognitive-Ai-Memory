@@ -145,6 +145,9 @@ class CommitmentVerificationResult:
     mismatched_ids: tuple[str, ...] = ()
     missing_ids: tuple[str, ...] = ()
     unanchored_ids: tuple[str, ...] = ()
+    block_checked_count: int = 0
+    block_mismatched_labels: tuple[str, ...] = ()
+    block_unanchored_labels: tuple[str, ...] = ()
 
 
 def _safe_commitment_matches(salt: Any, text: Any, expected: Any) -> bool:
@@ -199,6 +202,71 @@ def _commitment_anchors(
         elif memory_id is not None and commitment is not None:
             anchors.setdefault(str(memory_id), (commitment, payload_json))
     return anchors
+
+
+def _block_anchors(conn: sqlite3.Connection, scope_key: str) -> dict[str, Any]:
+    """Return the latest journaled digest state per pinned-block label.
+
+    ``upsert_block``/``append_block``/``replace_block``/``delete_block`` and bundle
+    imports append a ``block_written`` (or ``block_deleted``) entry carrying
+    salted commitments of the value and description, so a block body rewritten
+    through raw SQL no longer matches the journal record that minted its current
+    version.
+    """
+    anchors: dict[str, Any] = {}
+    for event_type, payload_json in conn.execute(
+        """
+        SELECT event_type, payload_json
+        FROM audit_journal
+        WHERE scope_key = ?
+          AND event_type IN ('block_written', 'block_deleted')
+        ORDER BY seq
+        """,
+        (scope_key,),
+    ):
+        label, state = _block_journal_state(event_type, payload_json)
+        if label is None:
+            continue
+        if state is None:
+            anchors.pop(label, None)
+        else:
+            anchors[label] = state
+    return anchors
+
+
+def _block_journal_state(
+    event_type: Any, payload_json: Any
+) -> tuple[str | None, dict[str, Any] | None]:
+    if not isinstance(payload_json, str):
+        return (None, None)
+    try:
+        payload = json.loads(payload_json)
+    except ValueError:
+        return (None, None)
+    if not isinstance(payload, dict):
+        return (None, None)
+    label = payload.get("label")
+    if not isinstance(label, str) or not label:
+        return (None, None)
+    if event_type == "block_deleted":
+        return (label, None)
+    value_commitment = payload.get("value_commitment")
+    description_commitment = payload.get("description_commitment")
+    read_only = payload.get("read_only")
+    return (
+        label,
+        {
+            "value_commitment": (
+                value_commitment if isinstance(value_commitment, str) else None
+            ),
+            "description_commitment": (
+                description_commitment
+                if isinstance(description_commitment, str)
+                else None
+            ),
+            "read_only": read_only if isinstance(read_only, bool) else None,
+        },
+    )
 
 
 def _journal_metadata_hash(payload_json: Any) -> str | None:
@@ -291,14 +359,87 @@ def _verify_commitments_snapshot(
                 ok = ok and _digests_equal(metadata_hash, anchored_metadata)
         if not ok:
             mismatched.append(memory_id)
+    (
+        block_checked_count,
+        block_mismatched,
+        block_unanchored,
+    ) = _verify_block_commitments_snapshot(conn, scope_key)
     return CommitmentVerificationResult(
         scope_key=scope_key,
-        valid=not mismatched and not missing,
+        valid=not mismatched and not missing and not block_mismatched,
         checked_count=len(rows),
         mismatched_ids=tuple(sorted(mismatched)),
         missing_ids=tuple(sorted(missing)),
         unanchored_ids=tuple(sorted(unanchored)),
+        block_checked_count=block_checked_count,
+        block_mismatched_labels=tuple(sorted(block_mismatched)),
+        block_unanchored_labels=tuple(sorted(block_unanchored)),
     )
+
+
+def _verify_block_commitments_snapshot(
+    conn: sqlite3.Connection, scope_key: str
+) -> tuple[int, list[str], list[str]]:
+    """Compare every pinned block body with the digest journalled when it was written.
+
+    A block whose current value/description no longer matches its latest
+    ``block_written`` entry was rewritten outside the audited API.  The entry
+    holds salted commitments; the per-block salt is stored outside the journal
+    (``memory_block_salts``) so erasure can destroy it.  A missing salt or a
+    flipped ``read_only`` flag also counts as a mismatch.  Blocks without any
+    journal entry (legacy rows) are reported as unanchored rather than
+    mismatched, mirroring how memory rows are treated.
+    """
+    exists = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memory_blocks'"
+    ).fetchone()
+    if exists is None:
+        return (0, [], [])
+    rows = conn.execute(
+        """
+        SELECT label, value, description, read_only
+        FROM memory_blocks
+        WHERE scope_key = ?
+        ORDER BY label
+        """,
+        (scope_key,),
+    ).fetchall()
+    salts: dict[str, str] = {}
+    if conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' "
+        "AND name = 'memory_block_salts'"
+    ).fetchone():
+        salts = {
+            str(label): str(salt)
+            for label, salt in conn.execute(
+                "SELECT label, salt FROM memory_block_salts WHERE scope_key = ?",
+                (scope_key,),
+            )
+        }
+    anchors = _block_anchors(conn, scope_key)
+    mismatched: list[str] = []
+    unanchored: list[str] = []
+    for label, value, description, read_only in rows:
+        anchor = anchors.get(str(label))
+        if anchor is None:
+            unanchored.append(str(label))
+            continue
+        salt = salts.get(str(label))
+        anchored_value = anchor.get("value_commitment")
+        anchored_description = anchor.get("description_commitment")
+        anchored_read_only = anchor.get("read_only")
+        ok = (
+            salt is not None
+            and anchored_value is not None
+            and anchored_description is not None
+            and _safe_commitment_matches(salt, str(value), anchored_value)
+            and _safe_commitment_matches(salt, str(description), anchored_description)
+        )
+        if anchored_read_only is not None:
+            ok = ok and bool(read_only) is anchored_read_only
+        if not ok:
+            mismatched.append(str(label))
+    return (len(rows), mismatched, unanchored)
 
 
 def compute_entry_hash(

@@ -57,13 +57,18 @@ from mnemocore.agent_memory.provenance import (
 )
 from mnemocore.agent_memory.untrusted import strip_invisible
 
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 from .retrieval import BinaryHDV
 
 DEFAULT_SIMILARITY_THRESHOLD = 0.70
 DEFAULT_BATCH_SIZE = 16
 DEFAULT_MAX_CLUSTERS = 200
 DEFAULT_MAX_RECORDS = 5_000
+# Upper bound on greedy cluster comparisons for one plan. The clustering
+# pass is inherently O(records x clusters) in the worst case (a scope where
+# most records share only common words), which reached ~36 s CPU at
+# max_records=5_000; exceeding this ceiling raises instead of hanging.
+DEFAULT_MAX_COMPARISONS = 2_000_000
 MIN_CLUSTER_SIZE = 2
 MAX_CLUSTER_MEMBERS = 8
 MAX_MEMBER_TEXT_CHARS = 400
@@ -85,15 +90,6 @@ PROPOSAL_SCHEMA_HINT = (
     '{"proposals":[{"op":"merge|summarize|supersede|caveat",'
     '"target_ids":["<id>"],"text":"<consolidated note>","confidence":0.0}]}'
 )
-
-# Fail-closed tie-break severity when two revisions of the same id share updated_at.
-_STATUS_SEVERITY: Mapping[MemoryStatus, int] = {
-    MemoryStatus.ACTIVE: 0,
-    MemoryStatus.SUPERSEDED: 1,
-    MemoryStatus.CONTRADICTED: 2,
-    MemoryStatus.QUARANTINED: 3,
-    MemoryStatus.FORGOTTEN: 4,
-}
 
 # Match signed numbers (e.g. ``-5``, ``-3.14``) without eating hyphens inside
 # hyphenated identifiers such as ``eu-central-1`` or ``m-1``.
@@ -177,7 +173,14 @@ class ModelProfile:
 
 @dataclass(frozen=True, slots=True)
 class DreamBudget:
-    """Hard ceilings for one dream run; every field is an upper bound."""
+    """Hard ceilings for one dream run; every field is an upper bound.
+
+    Every provider call is only made when the *reservation* still fits, so the
+    ceilings bound what this run requests. A provider that ignores
+    ``max_output_tokens`` can still return more than it was asked for; the run
+    then aborts on that first breach (``stopped_early=True`` plus an entry in
+    ``errors``) instead of silently overrunning the ceiling.
+    """
 
     max_input_tokens: int = 120_000
     max_output_tokens: int = 20_000
@@ -876,6 +879,7 @@ def plan_dream(
     model: ModelProfile | None = None,
     max_output_tokens_per_cluster: int = MAX_OUTPUT_TOKENS_PER_CLUSTER,
     max_records: int = DEFAULT_MAX_RECORDS,
+    max_comparisons: int = DEFAULT_MAX_COMPARISONS,
 ) -> DreamPlan:
     """Cluster near-duplicate retrievable records into a bounded dream plan.
 
@@ -895,6 +899,7 @@ def plan_dream(
         ("max_clusters", max_clusters),
         ("max_output_tokens_per_cluster", max_output_tokens_per_cluster),
         ("max_records", max_records),
+        ("max_comparisons", max_comparisons),
     ):
         if not isinstance(value, int) or isinstance(value, bool) or value < 1:
             raise DreamError(f"{name} must be a positive integer")
@@ -906,18 +911,7 @@ def plan_dream(
     # as hybrid.retrieval). Ties on updated_at fail closed by status severity
     # (FORGOTTEN > QUARANTINED > CONTRADICTED > SUPERSEDED > ACTIVE) so a
     # quarantined or forgotten record can never be resurrected.
-    latest_by_id: dict[str, MemoryRecord] = {}
-    for record in records:
-        previous_revision = latest_by_id.get(record.id)
-        if previous_revision is None:
-            latest_by_id[record.id] = record
-        elif record.updated_at > previous_revision.updated_at:
-            latest_by_id[record.id] = record
-        elif record.updated_at == previous_revision.updated_at:
-            rec_sev = _STATUS_SEVERITY.get(record.status, 5)
-            prev_sev = _STATUS_SEVERITY.get(previous_revision.status, 5)
-            if rec_sev >= prev_sev:
-                latest_by_id[record.id] = record
+    latest_by_id = dedupe_latest_revisions(records)
 
     # 2. Keep only retrievable records, exact-duplicate collapse per kind. The
     # survivor prefers ACTIVE over SUPERSEDED, then newest updated_at, then
@@ -949,14 +943,30 @@ def plan_dream(
     # keeps paraphrases while refusing value swaps.
     clusters: list[list[MemoryRecord]] = []
     cluster_keys: list[tuple[int, frozenset[str]]] = []
+    # ``threshold`` is strictly positive, and the similarity of two token sets
+    # with no element in common is exactly 0, so a cluster whose representative
+    # shares no token can never be selected. Indexing clusters by token keeps the
+    # result identical while making the greedy pass linear on a diverse scope
+    # instead of quadratic (the worst case was ~36 s CPU at max_records=5_000).
+    token_index: dict[MemoryKind, dict[str, list[int]]] = {}
+    comparisons = 0
     for record in ordered:
         vector = BinaryHDV.encode(record.content)
         tokens = _content_tokens(record.content)
         best_index = -1
         best_similarity = -1.0
-        for index, record_cluster in enumerate(clusters):
-            if record_cluster[0].kind is not record.kind:
-                continue
+        kind_index = token_index.setdefault(record.kind, {})
+        candidate_indices: set[int] = set()
+        for token in tokens:
+            candidate_indices.update(kind_index.get(token, ()))
+        comparisons += len(candidate_indices)
+        if comparisons > max_comparisons:
+            raise DreamError(
+                "plan_dream exceeded max_comparisons "
+                f"({max_comparisons}) after {len(clusters)} clusters; narrow the "
+                "record set, batch the scope, or pass a larger max_comparisons"
+            )
+        for index in sorted(candidate_indices):
             representative_vector, representative_tokens = cluster_keys[index]
             similarity = min(
                 BinaryHDV.similarity_from_vectors(vector, representative_vector),
@@ -966,9 +976,12 @@ def plan_dream(
                 best_index, best_similarity = index, similarity
         if best_index >= 0:
             clusters[best_index].append(record)
-        else:
-            clusters.append([record])
-            cluster_keys.append((vector, tokens))
+            continue
+        clusters.append([record])
+        cluster_keys.append((vector, tokens))
+        new_index = len(clusters) - 1
+        for token in tokens:
+            kind_index.setdefault(token, []).append(new_index)
 
     # 4. Route conflicts out, keep genuinely consolidatable clusters.
     consolidated: list[tuple[str, MemoryKind, tuple[MemoryRecord, ...]]] = []
@@ -1410,7 +1423,23 @@ def run_dream(
                     f"{type(raw).__name__}, expected str"
                 )
                 continue
-            active_ledger.record(estimated_input, estimate_dream_tokens(raw))
+            actual_output = estimate_dream_tokens(raw)
+            if actual_output > max_output_tokens_per_cluster or not (
+                active_ledger.allows(estimated_input, actual_output)
+            ):
+                # A provider that ignores max_output_tokens would otherwise
+                # breach both the token and the USD ceiling in one call while
+                # the run kept going. Book the attempt truthfully, drop the
+                # over-budget response and stop the run.
+                active_ledger.record(estimated_input, actual_output)
+                errors.append(
+                    f"{cluster.cluster_id}: provider returned {actual_output} "
+                    f"tokens, above the {max_output_tokens_per_cluster}-token "
+                    "reservation; run stopped"
+                )
+                stopped_early = True
+                break
+            active_ledger.record(estimated_input, actual_output)
 
         processed += 1
         prompt_members = cluster.members[:MAX_CLUSTER_MEMBERS]
@@ -1490,6 +1519,7 @@ __all__ = [
     "CONFLICT_REASONS",
     "DEFAULT_BATCH_SIZE",
     "DEFAULT_MAX_CLUSTERS",
+    "DEFAULT_MAX_COMPARISONS",
     "DEFAULT_MAX_RECORDS",
     "DEFAULT_SIMILARITY_THRESHOLD",
     "DREAM_ENV_PREFIX",

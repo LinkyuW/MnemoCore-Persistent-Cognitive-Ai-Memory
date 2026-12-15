@@ -1123,3 +1123,87 @@ def test_cli_export_fails_closed_when_acl_cannot_be_applied(
     assert "failed to restrict bundle file ACLs" in err.getvalue()
     assert not bundle_file.exists()
     assert not list(tmp_path.glob(".bundle.json.*.tmp"))
+
+
+def test_verify_and_manifest_refuse_a_missing_database(tmp_path: Path) -> None:
+    """An integrity check must not report a file it just created as valid."""
+    missing = tmp_path / "typo.db"
+    for command in ("verify", "manifest"):
+        err = io.StringIO()
+        code = main([command, "--db", str(missing)], stdout=io.StringIO(), stderr=err)
+        assert code == 1
+        assert "does not exist" in err.getvalue()
+        assert not missing.exists()
+
+
+def test_onboard_answers_stdin_enforces_the_byte_cap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The documented 256 KiB stdin cap is a byte cap, not a character cap."""
+    filler = b"x" * (256 * 1024 + 1)
+    monkeypatch.setattr("sys.stdin", io.TextIOWrapper(io.BytesIO(filler)))
+    err = io.StringIO()
+    code = main(
+        ["onboard", "--answers", "-", "--apply", "--db", str(tmp_path / "on.db")],
+        stdout=io.StringIO(),
+        stderr=err,
+    )
+    assert code == 1
+    assert "exceeds maximum size" in err.getvalue()
+
+
+def test_cli_text_output_never_emits_terminal_escape_sequences(tmp_path: Path) -> None:
+    """Untrusted stored content must not reach the terminal as raw escapes.
+
+    Regression: ``recall``/``remember``/``blocks list`` interpolated stored text
+    verbatim, so a hostile write could plant ANSI/OSC sequences (screen clearing,
+    window-title spoofing, OSC 52 clipboard writes) that execute on the next
+    command. ``--json`` output escapes control characters already.
+    """
+    db_path = tmp_path / "cli-escapes.db"
+    payload = "\x1b[2J\x1b]0;pwned\x07sqlite cache eviction"
+    assert (
+        main(
+            ["--db", str(db_path), "remember", payload, "--kind", "fact"],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert (
+        main(
+            [
+                "--db",
+                str(db_path),
+                "blocks",
+                "set",
+                "persona",
+                "be nice \x1b]0;pwned\x07",
+            ],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+
+    for argv in (
+        ["--db", str(db_path), "recall", "sqlite"],
+        ["--db", str(db_path), "blocks", "list"],
+    ):
+        text_out = io.StringIO()
+        assert main(argv, stdout=text_out, stderr=io.StringIO()) == 0
+        written = text_out.getvalue()
+        assert "\x1b" not in written
+        assert "\x07" not in written
+        assert "sqlite cache eviction" in written or "persona" in written
+
+    json_out = io.StringIO()
+    assert (
+        main(
+            ["--db", str(db_path), "--json", "recall", "sqlite"],
+            stdout=json_out,
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+    assert json.loads(json_out.getvalue())["count"] >= 1

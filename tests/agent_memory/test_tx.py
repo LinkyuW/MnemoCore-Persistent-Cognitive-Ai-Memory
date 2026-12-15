@@ -224,3 +224,34 @@ def test_nested_failure_after_sqlite_aborted_outer_keeps_original_error(
             with write_tx(conn):
                 conn.execute("INSERT OR ROLLBACK INTO items VALUES ('dup')")
     assert not conn.in_transaction
+
+
+def test_nested_write_tx_reports_a_transaction_lost_inside_the_block(
+    tmp_path: Path,
+) -> None:
+    """A handled SQLite abort inside a nested block must not look like success.
+
+    ``INSERT OR ROLLBACK`` on a conflict aborts the *whole* outer transaction,
+    discarding earlier writes.  If the block swallows that error and
+    ``write_tx`` returned normally, later statements would autocommit outside
+    any transaction and the caller would never learn that data was lost.
+    """
+    path = tmp_path / "abort.db"
+    conn = _open(path, isolation_level=None)
+    try:
+        conn.execute("INSERT INTO items (name) VALUES ('dup')")
+        with pytest.raises(sqlite3.OperationalError, match="aborted"):
+            with write_tx(conn):
+                conn.execute("INSERT INTO items (name) VALUES ('fresh')")
+                with write_tx(conn, "inner"):
+                    with pytest.raises(sqlite3.IntegrityError):
+                        conn.execute(
+                            "INSERT OR ROLLBACK INTO items (name) VALUES ('dup')"
+                        )
+                conn.execute("INSERT INTO items (name) VALUES ('after')")
+        assert not conn.in_transaction
+    finally:
+        conn.close()
+
+    # Nothing after the abort was silently autocommitted.
+    assert _names(path) == ["dup"]

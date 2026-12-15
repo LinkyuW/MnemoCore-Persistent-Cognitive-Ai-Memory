@@ -9,7 +9,7 @@ Every benchmark here is a **deterministic synthetic test** on small generated co
 | Item | Value |
 | --- | --- |
 | Date | 2026-12-15 |
-| Code | commit `a705eed` (clean working tree), package version string `6.2.0` |
+| Code | commit `c1f401a` (release/consolidation merge), package version string `6.2.0`; latencies were first measured from an uncommitted working tree and are not bit-reproducible |
 | Python | CPython 3.12.10 |
 | OS | Windows 11 Pro, `Windows-11-10.0.26300-SP0` |
 | CPU | Intel64 Family 6 Model 197 (16 logical CPUs), local SSD |

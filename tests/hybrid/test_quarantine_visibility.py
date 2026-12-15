@@ -68,3 +68,49 @@ def test_quarantine_evicts_previous_index_entry(notes, fts5):
         assert index.rebuild([target, quarantined]) == 0
         index.upsert(target)
         assert index.search(seed.scope, "Postgres")
+
+
+def test_scoped_graph_index_sync_is_order_independent(notes):
+    """`ScopedGraphIndex.sync_records` must collapse revisions like the eligible rule.
+
+    Regression: it deduped with "last iteration wins", so a historical snapshot
+    listing a newer QUARANTINED revision before an older ACTIVE one resurrected
+    the quarantined record as a node with edges.
+    """
+    from mnemocore.hybrid.graph_builder import ScopedGraphIndex
+
+    seed, target, quarantined = notes
+    pool = [seed, target, quarantined, replace(target, content="Alice owns Helios.")]
+
+    forward_edges: set[tuple[str, str]] = set()
+    reverse_edges: set[tuple[str, str]] = set()
+    for order, bucket in ((pool, forward_edges), (list(reversed(pool)), reverse_edges)):
+        index = ScopedGraphIndex(seed.scope)
+        for edge in index.sync_records(order):
+            bucket.add((edge.source_id, edge.target_id))
+
+    assert forward_edges == reverse_edges
+    index = ScopedGraphIndex(seed.scope)
+    node_ids = set(index.sync_records([quarantined, target]) and index.node_ids())
+    assert quarantined.id not in node_ids
+
+
+def test_tier_and_graph_projections_are_order_independent(notes):
+    """Both projections must drop a quarantined revision whatever the input order."""
+    from mnemocore.hybrid.projections import (
+        rebuild_graph_projection,
+        rebuild_tier_projection,
+    )
+
+    seed, target, quarantined = notes
+    pool = [seed, target, quarantined]
+    forward = rebuild_tier_projection(seed.scope, pool)
+    reverse = rebuild_tier_projection(seed.scope, list(reversed(pool)))
+    assert forward.tiers == reverse.tiers
+    assert all(quarantined.id not in ids for _tier, ids in forward.tiers)
+
+    forward_graph = rebuild_graph_projection(seed.scope, pool)
+    reverse_graph = rebuild_graph_projection(seed.scope, list(reversed(pool)))
+    assert forward_graph.node_ids == reverse_graph.node_ids
+    assert forward_graph.edges == reverse_graph.edges
+    assert quarantined.id not in forward_graph.node_ids

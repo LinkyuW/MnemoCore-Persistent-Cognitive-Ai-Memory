@@ -8,6 +8,7 @@ import heapq
 import math
 import re
 import statistics
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
@@ -17,9 +18,10 @@ from typing import Literal
 
 from mnemocore.agent_memory import MemoryKind, MemoryRecord
 from mnemocore.agent_memory.models import utc_now
+from mnemocore.agent_memory.recall_keywords import recall_keywords_of
 
 from .contracts import ExactScopeError, HybridRecallResult, RetrievalRequest
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 from .fts_index import DEFAULT_STOPWORDS, ScopedFTSIndex, _tokenize
 from .semantic import (
     ScopedEmbeddingCache,
@@ -61,12 +63,48 @@ def _hdv_features(text: str) -> tuple[str, ...]:
     return tuple(features)
 
 
+def _token_set(text: str) -> frozenset[str]:
+    return frozenset(_tokens(text))
+
+
 def lexical_similarity(query: str, content: str) -> float:
     """Return query-token coverage, a deterministic lexical retrieval score."""
     query_tokens = frozenset(_tokens(query))
     if not query_tokens:
         return 0.0
     return len(query_tokens.intersection(_tokens(content))) / len(query_tokens)
+
+
+def _lexical_similarity_cached(
+    query_tokens: frozenset[str],
+    memory: MemoryRecord,
+    vector_cache: ScopedHDVCache | None,
+) -> float:
+    """``lexical_similarity`` with the record's token set reused from the cache.
+
+    Returns exactly the same value as ``lexical_similarity(query, content)``.
+    """
+    if not query_tokens:
+        return 0.0
+    content_tokens = (
+        vector_cache.get_or_tokenize(memory, tokenize=_token_set)
+        if vector_cache is not None
+        else _token_set(memory.content)
+    )
+    return len(query_tokens.intersection(content_tokens)) / len(query_tokens)
+
+
+def coverage_evidence(memory: MemoryRecord) -> str:
+    """Text the abstention coverage check may match: content plus recall keywords.
+
+    Recall keywords are written so a question can find the memory without
+    sharing its wording, so the coverage gate must see them too; otherwise a
+    memory found only through its keywords would always be abstained on.
+    """
+    keywords = recall_keywords_of(memory.metadata)
+    if not keywords:
+        return memory.content
+    return memory.content + "\n" + " ".join(keywords)
 
 
 def informative_query_coverage(
@@ -129,19 +167,33 @@ class BinaryHDV:
         if n_features == 0:
             return full_mask
 
+        # Long texts repeat the same tokens and trigrams many times.  Hash each
+        # distinct feature once and add it with its multiplicity: for every set
+        # bit ``j`` of the count, ripple-add the hash starting at plane ``j``
+        # (adding ``2**j`` to each selected per-bit counter).  The resulting
+        # counters, and therefore the majority vote, are identical to adding
+        # the feature ``count`` times.
         hash_feature = _hash_hdv_feature
         planes: list[int] = []
-        for feature in features:
-            carry = hash_feature(feature)
-            for idx in range(len(planes)):
-                plane = planes[idx]
-                nxt = plane & carry
-                planes[idx] = plane ^ carry
-                carry = nxt
-                if not carry:
-                    break
-            if carry:
-                planes.append(carry)
+        for feature, count in Counter(features).items():
+            value = hash_feature(feature)
+            start = 0
+            while count:
+                if count & 1:
+                    while len(planes) < start:
+                        planes.append(0)
+                    carry = value
+                    idx = start
+                    while carry:
+                        if idx == len(planes):
+                            planes.append(carry)
+                            break
+                        plane = planes[idx]
+                        planes[idx] = plane ^ carry
+                        carry = plane & carry
+                        idx += 1
+                count >>= 1
+                start += 1
 
         threshold = (n_features + 1) // 2
         num_planes = max(len(planes), threshold.bit_length())
@@ -193,20 +245,20 @@ class DeterministicHybridRetriever:
             raise ExactScopeError(
                 "vector_cache scope does not match the retrieval request scope"
             )
-        # Deduplicate keeping the latest record per ID BEFORE is_retrievable()
-        # so a newer quarantined/forgotten revision suppresses an older active copy.
-        latest_scoped: dict[str, MemoryRecord] = {}
-        for memory in records:
-            if memory.scope == request.scope:
-                latest_scoped[memory.id] = memory
+        # Deduplicate keeping the latest revision per ID BEFORE is_retrievable()
+        # so a newer quarantined/forgotten revision suppresses an older active
+        # copy regardless of the order the caller supplied the snapshots in.
+        latest_scoped = dedupe_latest_revisions(
+            memory for memory in records if memory.scope == request.scope
+        )
 
         query_has_features = bool(_hdv_features(request.query))
         query_hdv = BinaryHDV.encode(request.query) if query_has_features else 0
+        query_tokens = _token_set(request.query)
         candidates: dict[str, HybridRecallResult] = {}
         for memory in latest_scoped.values():
             if not is_retrievable(memory):
                 continue
-            lexical_score = lexical_similarity(request.query, memory.content)
             if query_has_features:
                 record_hdv = (
                     vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
@@ -216,6 +268,9 @@ class DeterministicHybridRetriever:
                 hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
             else:
                 hdv_score = 0.0
+            lexical_score = _lexical_similarity_cached(
+                query_tokens, memory, vector_cache
+            )
             hybrid_score = (lexical_score + hdv_score) / 2.0
             result = HybridRecallResult(
                 memory=memory,
@@ -417,7 +472,9 @@ def evaluate_abstention(
         )
 
     if query is not None and not strong_semantic:
-        matched, total, coverage = informative_query_coverage(query, top.memory.content)
+        matched, total, coverage = informative_query_coverage(
+            query, coverage_evidence(top.memory)
+        )
         if total >= 2 and cfg.require_multi_term_match and matched < 2:
             return AbstentionDecision(
                 abstained=True,
@@ -682,6 +739,12 @@ class HybridRetriever:
     backed by a bounded per-scope :class:`ScopedHDVCache`) via calibrated
     convex combination or Reciprocal Rank Fusion (RRF), then applies
     channel-specific score-shape abstention.
+
+    ``fts_weight``/``lexical_weight``/``hdv_weight`` apply to
+    ``fusion_mode="convex"`` only. Under ``fusion_mode="rrf"`` ranking is
+    derived from per-channel ranks and ``rrf_k`` (a ``strategy_boosts`` entry
+    for ``"ppr"`` is accepted but unused), so changing those weights has no
+    effect on the result order.
     """
 
     def __init__(
@@ -769,6 +832,11 @@ class HybridRetriever:
 
         self._fusion_mode = fusion_mode
         total_w = fts_weight + lexical_weight + hdv_weight
+        if not math.isfinite(total_w):
+            # Each weight is finite on its own, but their *sum* can overflow to
+            # +inf (e.g. 1e308 + 1e308), which would normalise every channel to
+            # 0.0 and silently zero the whole score scale.
+            raise ValueError("fusion weights must have a finite sum")
         self._fts_weight = fts_weight / total_w
         self._lexical_weight = lexical_weight / total_w
         self._hdv_weight = hdv_weight / total_w
@@ -852,12 +920,12 @@ class HybridRetriever:
         decay_active = decay is not None and decay.enabled
         ref_time = _normalize_reference_time(reference_time) if decay_active else None
 
-        # Deduplicate keeping the latest record per ID BEFORE is_retrievable()
-        # so a newer quarantined/forgotten revision suppresses an older active copy.
-        latest_scoped: dict[str, MemoryRecord] = {}
-        for memory in records:
-            if memory.scope == request.scope:
-                latest_scoped[memory.id] = memory
+        # Deduplicate keeping the latest revision per ID BEFORE is_retrievable()
+        # so a newer quarantined/forgotten revision suppresses an older active
+        # copy regardless of the order the caller supplied the snapshots in.
+        latest_scoped = dedupe_latest_revisions(
+            memory for memory in records if memory.scope == request.scope
+        )
 
         scoped_records = [
             memory
@@ -1056,8 +1124,8 @@ class HybridRetriever:
                         stage2_ids.setdefault(mid, None)
                     stage2_records = [records_by_id[mid] for mid in stage2_ids]
 
+        query_tokens = _token_set(request.query)
         for memory in stage2_records:
-            lex_score = lexical_similarity(request.query, memory.content)
             if query_has_features:
                 record_hdv = (
                     vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)
@@ -1067,6 +1135,7 @@ class HybridRetriever:
                 hdv_score = BinaryHDV.similarity_from_vectors(query_hdv, record_hdv)
             else:
                 hdv_score = 0.0
+            lex_score = _lexical_similarity_cached(query_tokens, memory, vector_cache)
             lex_scores[memory.id] = lex_score
             hdv_scores[memory.id] = hdv_score
 
@@ -1108,7 +1177,9 @@ class HybridRetriever:
         for mid in candidate_ids:
             if mid not in lex_scores:
                 memory = records_by_id[mid]
-                lex_scores[mid] = lexical_similarity(request.query, memory.content)
+                lex_scores[mid] = _lexical_similarity_cached(
+                    query_tokens, memory, vector_cache
+                )
                 if query_has_features:
                     record_hdv = (
                         vector_cache.get_or_encode(memory, encode=BinaryHDV.encode)

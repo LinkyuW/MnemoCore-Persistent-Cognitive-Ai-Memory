@@ -19,6 +19,8 @@ from uuid import uuid4
 from ._util import key_to_bytes
 from .admission import AdmissionConfig, AdmissionFilter
 from .blocks import (
+    _BLOCK_WRITTEN,
+    _append_block_journal_entry,
     _ensure_blocks_table,
     _get_block_owner,
     _normalize_label,
@@ -1654,7 +1656,14 @@ def import_bundle(
             ).fetchone()
             if existing_block is None:
                 if not bundle_attested and read_only:
-                    raise BundleError("unsigned bundles cannot create read_only blocks")
+                    # Fail closed for the whole import: an unsigned bundle must
+                    # never author a read_only directive. Scopes that use
+                    # read_only blocks therefore need `signing_key=` on both
+                    # export and import (see SECURITY.md).
+                    raise BundleError(
+                        "unsigned bundles cannot create read_only blocks; "
+                        "export and import with signing_key= to restore them"
+                    )
                 conn.execute(
                     """
                     INSERT INTO memory_blocks (
@@ -1672,6 +1681,22 @@ def import_bundle(
                         version,
                         updated_at,
                     ),
+                )
+                # Block bodies are prompt-injected, so an imported block must
+                # carry the same journal anchor as an API-written one; otherwise
+                # a raw-SQL rewrite of this row is invisible to
+                # `verify_commitments()` (see the block audit contract).
+                _append_block_journal_entry(
+                    conn,
+                    scope_key=scope.scope_key,
+                    event_type=_BLOCK_WRITTEN,
+                    label=label,
+                    version=version,
+                    value=value,
+                    description=description,
+                    read_only=read_only,
+                    created_at=now_str,
+                    hmac_key=journal_hmac_key,
                 )
                 blocks_imported += 1
                 continue
@@ -1714,6 +1739,18 @@ def import_bundle(
                     scope.scope_key,
                     label,
                 ),
+            )
+            _append_block_journal_entry(
+                conn,
+                scope_key=scope.scope_key,
+                event_type=_BLOCK_WRITTEN,
+                label=label,
+                version=int(existing_block[4]) + 1,
+                value=value,
+                description=description,
+                read_only=read_only,
+                created_at=now_str,
+                hmac_key=journal_hmac_key,
             )
             blocks_imported += 1
 

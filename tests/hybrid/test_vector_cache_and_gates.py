@@ -319,3 +319,85 @@ def test_informative_query_coverage_and_hdv_flat_distribution_gate() -> None:
     )
     assert decision.abstained is True
     assert decision.reason == "flat_score_distribution"
+
+
+def test_scoped_hdv_cache_token_sets_share_vector_lifecycle() -> None:
+    scope = _scope("alice")
+    cache = ScopedHDVCache(scope, max_entries=2)
+    r1 = _record("m1", "PostgreSQL uses WAL archiving", scope=scope)
+    r2 = _record("m2", "Redis stores session tokens", scope=scope)
+    r3 = _record("m3", "Envoy terminates internal TLS", scope=scope)
+
+    calls = 0
+
+    def counting_tokenize(text: str) -> frozenset[str]:
+        nonlocal calls
+        calls += 1
+        return frozenset(text.casefold().split())
+
+    # Without a cached vector the token set is computed but never stored.
+    assert cache.get_or_tokenize(r1, tokenize=counting_tokenize) == frozenset(
+        {"postgresql", "uses", "wal", "archiving"}
+    )
+    cache.get_or_tokenize(r1, tokenize=counting_tokenize)
+    assert calls == 2
+
+    cache.get_or_encode(r1)
+    cache.get_or_tokenize(r1, tokenize=counting_tokenize)
+    cache.get_or_tokenize(r1, tokenize=counting_tokenize)
+    assert calls == 3
+
+    # A content revision misses and replaces the stale token set.
+    revised = replace(
+        r1,
+        content="PostgreSQL uses logical replication",
+        updated_at=r1.updated_at + timedelta(seconds=1),
+    )
+    cache.get_or_encode(revised)
+    assert "replication" in cache.get_or_tokenize(revised, tokenize=counting_tokenize)
+    assert calls == 4
+
+    # invalidate drops the token set together with the vector.
+    cache.invalidate("m1")
+    assert "m1" not in cache._token_sets
+
+    # LRU eviction of a vector also evicts its token set.
+    for record in (r2, r3):
+        cache.get_or_encode(record)
+        cache.get_or_tokenize(record, tokenize=counting_tokenize)
+    cache.get_or_encode(r1)
+    assert set(cache._token_sets) == {"m3"}
+
+    # sync_with prunes token sets of records that are no longer active.
+    cache.sync_with([r1])
+    assert cache._token_sets == {}
+
+    cache.get_or_tokenize(r1, tokenize=counting_tokenize)
+    assert set(cache._token_sets) == {"m1"}
+    cache.clear()
+    assert cache._token_sets == {}
+
+
+def test_cached_lexical_scores_equal_uncached_lexical_similarity() -> None:
+    from mnemocore.hybrid.retrieval import (
+        _lexical_similarity_cached,
+        _token_set,
+        lexical_similarity,
+    )
+
+    scope = _scope("alice")
+    cache = ScopedHDVCache(scope)
+    records = [
+        _record("a", "Alice moved to Lisbon in 2024 and adopted a cat.", scope=scope),
+        _record("b", "Bob prefers PostgreSQL; Alice prefers SQLite!", scope=scope),
+        _record("c", "--- ... ---", scope=scope),
+        _record("d", "Ünïcödé tokens: café, naïve, 東京", scope=scope),
+    ]
+    for record in records:
+        cache.get_or_encode(record)
+    for query in ("Where did Alice move?", "sqlite postgresql", "café 東京", "", "?!"):
+        tokens = _token_set(query)
+        for record in records:
+            expected = lexical_similarity(query, record.content)
+            assert _lexical_similarity_cached(tokens, record, cache) == expected
+            assert _lexical_similarity_cached(tokens, record, None) == expected

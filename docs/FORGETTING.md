@@ -1,6 +1,6 @@
-# Memory Lifecycle, Decay, Quarantine & Cryptographic Erasure — v6.2.0
+# Memory Lifecycle, Decay, Quarantine & Cryptographic Erasure — v7.0.0
 
-MnemoCore v6.2.0 replaces legacy spaced repetition with **four explicit, auditable lifecycle and forgetting levers** designed for agent safety, counterfactual quality, and provable GDPR deletion.
+MnemoCore v7.0.0 replaces legacy spaced repetition with **four explicit, auditable lifecycle and forgetting levers** designed for agent safety, counterfactual quality, and provable GDPR deletion.
 
 ---
 
@@ -47,6 +47,7 @@ Facts evolve without destroying audit history:
 ### Soft Deletion (`forget()`)
 
 - Calling `await mem.forget(memory_id, reason=...)` marks `status = MemoryStatus.FORGOTTEN` while keeping immutable `memory_events` and `audit_journal` intact (recoverable via `include_forgotten=True`).
+- Forget also drops the record from the FTS5 index, so a later `recall(..., known_at=...)` no longer returns it even though `explain()`/`history()` still describe it. Only supersession keeps historical `recall(..., valid_at=...)` working; forgetting is terminal (`restore()` rejects a `FORGOTTEN` record) — use `quarantine()`/`restore()` for reversible partitioning.
 
 ### OWASP ASI06 Quarantine & Blast Radius Forensics (`quarantine()` / `trace_downstream()` / `restore()`)
 

@@ -573,15 +573,17 @@ def _has_high_entropy_token(text: str, *, _scan_data_uris: bool = True) -> bool:
         candidate = raw_word.strip(strip_chars)
         if not candidate:
             continue
+        # Exclude the candidate by *position*: `w is not raw_word` also dropped
+        # earlier occurrences of an equal (interned) token.
+        hex_lo, hex_hi = max(0, idx - 3), min(len(words), idx + 2)
+        secret_lo, secret_hi = max(0, idx - 6), min(len(words), idx + 5)
         hex_context = [
-            w.strip(strip_chars)
-            for w in words[max(0, idx - 3) : min(len(words), idx + 2)]
-            if w is not raw_word
+            words[pos].strip(strip_chars) for pos in range(hex_lo, hex_hi) if pos != idx
         ]
         secret_context = [
-            w.strip(strip_chars)
-            for w in words[max(0, idx - 6) : min(len(words), idx + 5)]
-            if w is not raw_word
+            words[pos].strip(strip_chars)
+            for pos in range(secret_lo, secret_hi)
+            if pos != idx
         ]
         if _URL_TOKEN_RE.match(candidate):
             if _url_query_has_high_entropy(

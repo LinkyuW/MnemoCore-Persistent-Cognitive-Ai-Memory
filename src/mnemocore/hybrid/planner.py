@@ -26,6 +26,7 @@ from typing import Literal
 from mnemocore.agent_memory import MemoryKind, MemoryRecord, MemoryStatus
 
 from .contracts import MAX_QUERY_LENGTH
+from .eligibility import dedupe_latest_revisions
 from .graph_builder import extract_entities
 from .query_parser import ParsedTemporalQuery, parse_temporal_query
 
@@ -224,9 +225,7 @@ def filter_records_by_temporal_plan(
     temporal: ParsedTemporalQuery,
 ) -> tuple[MemoryRecord, ...]:
     """Filter *records* to those matching *temporal* constraints."""
-    latest_by_id: dict[str, MemoryRecord] = {}
-    for record in records:
-        latest_by_id[record.id] = record
+    latest_by_id = dedupe_latest_revisions(records)
     deduped = tuple(latest_by_id.values())
     if not _has_temporal_constraint(temporal):
         return tuple(r for r in deduped if r.status is MemoryStatus.ACTIVE)

@@ -47,8 +47,8 @@ PYTHONPATH=src python -m pytest tests/hybrid/test_context_packer.py -v
 Ruff is the only linter, import sorter and formatter. black, isort and flake8 are not used. All tool configuration lives in `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.coverage.*]`), and the `dev` extra pins the tool versions that `.pre-commit-config.yaml` and CI use.
 
 ```bash
-ruff check src tests benchmarks
-ruff format --check --diff src tests benchmarks   # drop --check --diff to apply
+ruff check src tests benchmarks scripts
+ruff format --check --diff src tests benchmarks scripts   # drop --check --diff to apply
 mypy                                              # configuration comes from pyproject.toml
 PYTHONPATH=src python scripts/ops/check_links.py
 PYTHONPATH=src python scripts/docs/gen_reference.py --check
@@ -65,7 +65,7 @@ The same checks run in the CI `lint` job. `ruff format --check` is a hard gate, 
 
 ## Version Numbers
 
-The canonical version authority lives in [`src/mnemocore/_version.py`](src/mnemocore/_version.py) (`__version__`, currently 6.2.0), referenced dynamically by `pyproject.toml`. At runtime, `mnemocore.__version__` and `mnemocore.api.get_version()` report this version.
+The canonical version authority lives in [`src/mnemocore/_version.py`](src/mnemocore/_version.py) (`__version__`, currently 7.0.0), referenced dynamically by `pyproject.toml`. At runtime, `mnemocore.__version__` and `mnemocore.api.get_version()` report this version.
 
 ## Pull Request Process
 

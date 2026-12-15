@@ -11,11 +11,15 @@ from collections.abc import Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from mnemocore.agent_memory import MemoryKind, MemoryScope, SyncAgentMemory
 from mnemocore.mcp.v3_stdio import (
     READ_ONLY_TOOL_NAMES,
     REVIEW_TOOL_NAMES,
     WRITE_TOOL_NAMES,
+    PayloadTooLargeError,
+    ProtocolParseError,
     main,
     read_framed_message,
     write_framed_message,
@@ -2628,3 +2632,248 @@ def test_record_outcome_without_model_id_uses_session_model(tmp_path: Path) -> N
     finally:
         conn.close()
     assert rows == [("claude-code",)]
+
+
+def test_read_framed_message_rejects_non_rfc_content_length() -> None:
+    """Only 1*DIGIT is legal; ``int()`` tolerances would desync framing."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+
+    for header in (b"1_0", b"+5", b" ", b"0x10", b"-3", b"5.0"):
+        raw = b"Content-Length: " + header + b"\r\n\r\n" + body
+        stream = io.BytesIO(raw)
+        with pytest.raises((ProtocolParseError, PayloadTooLargeError)):
+            read_framed_message(stream)
+
+    # The legal framing still round-trips.
+    stream = io.BytesIO(
+        b"Content-Length: " + str(len(body)).encode() + b"\r\n\r\n" + body
+    )
+    framed = read_framed_message(stream)
+    assert framed is not None
+    assert framed[0] == body
+
+
+def test_read_framed_message_rejects_conflicting_duplicate_content_length() -> None:
+    body = b"{}"
+    raw = b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n" + body
+    with pytest.raises(ProtocolParseError, match="Conflicting duplicate"):
+        read_framed_message(io.BytesIO(raw))
+
+    # An identical duplicate header is harmless and stays accepted.
+    raw_same = b"Content-Length: 2\r\nContent-Length: 2\r\n\r\n" + body
+    framed = read_framed_message(io.BytesIO(raw_same))
+    assert framed is not None and framed[0] == body
+
+
+def test_memory_get_can_read_a_quarantined_record_for_review(tmp_path: Path) -> None:
+    """``memory_get`` must accept ``include_quarantined`` as documented.
+
+    Regression: ``docs/API.md`` advertised the argument while the tool schema
+    omitted it, so quarantined content was unreachable over MCP (you could
+    quarantine a record but not inspect it) and a documented call raised
+    "Unknown argument(s)".
+    """
+    db_path = tmp_path / "mcp-quarantined.db"
+    scope = MemoryScope(
+        tenant_id="local",
+        user_id="default",
+        agent_id="default",
+        project_id="proj-quarantined",
+    )
+    with SyncAgentMemory.open(db_path, scope=scope) as mem:
+        quarantined = mem.remember("hostile payload under review", kind=MemoryKind.FACT)
+        mem.quarantine(quarantined.id, reason="suspected injection")
+
+    requests = [
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_get",
+                "arguments": {"memory_id": quarantined.id},
+            },
+        },
+        {
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_get",
+                "arguments": {"memory_id": quarantined.id, "include_quarantined": True},
+            },
+        },
+    ]
+    out_buf = io.BytesIO()
+    assert (
+        main(
+            [
+                "--db",
+                str(db_path),
+                "--workspace",
+                "proj-quarantined",
+            ],
+            stdin=io.BytesIO(_encode_ndjson(requests)),
+            stdout=out_buf,
+        )
+        == 0
+    )
+    responses = {item["id"]: item for item in _decode_ndjson(out_buf.getvalue())}
+
+    schema = next(
+        tool for tool in responses[1]["result"]["tools"] if tool["name"] == "memory_get"
+    )
+    assert "include_quarantined" in schema["inputSchema"]["properties"]
+
+    assert responses[2]["result"].get("isError") is True
+    forensic = responses[3]["result"]
+    assert forensic.get("isError") is not True
+    assert forensic["structuredContent"]["status"] == "quarantined"
+
+
+@pytest.mark.asyncio
+async def test_assisted_review_without_approved_ids_passes_no_allowlist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """No ``--review-approved-*`` flags must mean "no allowlist", not "approve nothing".
+
+    Regression: the call site always built a (possibly empty) list, so the
+    M-7 ``parse_approved_ids(None) -> None`` branch was unreachable from the
+    shipped binary and the diagnostic ``missing_trusted_approval`` reason could
+    never be produced.
+    """
+    from mnemocore.mcp import v3_stdio as stdio_mod
+
+    captured: dict[str, Any] = {}
+
+    class _FakeServer:
+        @classmethod
+        async def open(cls, db_path: str, **kwargs: Any) -> "_FakeServer":
+            captured.update(kwargs)
+            return cls()
+
+        async def serve(self, reader: Any, writer: Any) -> None:
+            return None
+
+        async def close(self) -> None:
+            return None
+
+    monkeypatch.setattr(stdio_mod, "V3StdioMCPServer", _FakeServer)
+    parser = stdio_mod.build_parser()
+    args = parser.parse_args(
+        [
+            "--db",
+            str(tmp_path / "assisted.db"),
+            "--workspace",
+            "proj-assisted",
+            "--allow-write",
+            "--memory-review",
+            "assisted",
+        ]
+    )
+    assert await stdio_mod._run_server(args, io.BytesIO(b""), io.BytesIO()) == 0
+
+    policy = captured["review_policy"]
+    assert policy.enabled is True
+    assert policy.approved_ids is None
+
+    args_with_ids = parser.parse_args(
+        [
+            "--db",
+            str(tmp_path / "assisted2.db"),
+            "--workspace",
+            "proj-assisted",
+            "--allow-write",
+            "--memory-review",
+            "assisted",
+            "--review-approved-ids",
+            "id-1,id-2",
+        ]
+    )
+    assert (
+        await stdio_mod._run_server(args_with_ids, io.BytesIO(b""), io.BytesIO()) == 0
+    )
+    assert captured["review_policy"].approved_ids == frozenset({"id-1", "id-2"})
+
+
+def test_untrusted_content_length_is_fatal_because_the_body_cannot_be_skipped() -> None:
+    """Without a trustworthy length the body stays in the stream; continuing desyncs."""
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "ping"}).encode("utf-8")
+    frames = (
+        b"Content-Length: 1_0\r\n\r\n" + body,
+        b"Content-Length: 2\r\nContent-Length: 3\r\n\r\n" + body,
+        b"X-Other: 1\r\n\r\n" + body,
+    )
+    for raw in frames:
+        with pytest.raises(ProtocolParseError) as excinfo:
+            read_framed_message(io.BytesIO(raw))
+        assert excinfo.value.fatal is True, raw
+
+
+def _search_session(db_path: Path, calls: Sequence[Mapping[str, Any]]) -> list[dict]:
+    requests: list[dict[str, Any]] = [
+        {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+    ]
+    for index, arguments in enumerate(calls, start=2):
+        requests.append(
+            {
+                "jsonrpc": "2.0",
+                "id": index,
+                "method": "tools/call",
+                "params": {"name": "memory_search", "arguments": dict(arguments)},
+            }
+        )
+    stdout = io.BytesIO()
+    assert (
+        main(
+            ["--db", str(db_path)],
+            stdin=io.BytesIO(_encode_ndjson(requests)),
+            stdout=stdout,
+        )
+        == 0
+    )
+    return _decode_ndjson(stdout.getvalue())[1:]
+
+
+def test_memory_search_fuses_agent_reformulations_and_truncates(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "mq.db"
+    target = _seed_memory(
+        db_path,
+        content="I went fully vegan last spring, no animal products at all. " * 4,
+    )
+    _seed_memory(db_path, content="The quarterly offsite is in Lisbon this year.")
+
+    question = "What kind of meals should you avoid suggesting to me?"
+    plain, fused, short, bad = _search_session(
+        db_path,
+        [
+            {"query": question},
+            {"query": question, "queries": ["vegan diet animal products"]},
+            {"query": question, "queries": ["vegan"], "max_chars": 80},
+            {"query": question, "queries": [f"q{i}" for i in range(7)]},
+        ],
+    )
+
+    plain_ids = [r["id"] for r in plain["result"]["structuredContent"]["results"]]
+    assert target not in plain_ids
+    assert plain["result"]["structuredContent"].get("score_kind") == "hybrid"
+
+    payload = fused["result"]["structuredContent"]
+    assert payload["results"][0]["id"] == target
+    assert payload["score_kind"] == "rrf_normalized"
+    assert payload["query_count"] == 2
+    assert payload["trust"] == payload["results"][0]["trust"]
+
+    hit = short["result"]["structuredContent"]["results"][0]
+    assert len(hit["content"]) <= 80
+    assert hit["content"].endswith("…")
+    assert hit["content_truncated"] is True
+
+    assert bad["result"]["isError"] is True

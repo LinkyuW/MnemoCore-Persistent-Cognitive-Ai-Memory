@@ -1,6 +1,6 @@
 # MnemoCore Glossary
 
-> Concise reference of core terms, data structures, and invariants in **MnemoCore v6.2.0**.
+> Concise reference of core terms, data structures, and invariants in **MnemoCore v7.0.0**.
 
 ---
 

@@ -1,6 +1,6 @@
-# MnemoCore Architecture — v6.2.0
+# MnemoCore Architecture — v7.0.0
 
-MnemoCore v6.2.0 is a **zero-dependency Python 3.10+ stdlib cognitive memory engine** backed by local SQLite (**Schema v3**). It provides exact multi-tenant scope isolation, bitemporal validity, hybrid lexical + hyperdimensional + associative retrieval, prompt-cache-stable context compilation, counterfactual utility learning, OWASP ASI06 provenance anti-laundering & quarantine forensics, and cryptographic GDPR erasure with zero external services required.
+MnemoCore v7.0.0 is a **zero-dependency Python 3.10+ stdlib cognitive memory engine** backed by local SQLite (**Schema v3**). It provides exact multi-tenant scope isolation, bitemporal validity, hybrid lexical + hyperdimensional + associative retrieval, prompt-cache-stable context compilation, counterfactual utility learning, OWASP ASI06 provenance anti-laundering & quarantine forensics, and cryptographic GDPR erasure with zero external services required.
 
 ---
 
@@ -23,7 +23,7 @@ flowchart TD
     CLI --> Py
     HTTP --> Py
 
-    subgraph Engine["Pure-Stdlib Cognitive Engine (v6.2.0)"]
+    subgraph Engine["Pure-Stdlib Cognitive Engine (v7.0.0)"]
         Admission["Admission Control<br/>AdmissionFilter"]
         Store["SQLiteMemoryStore<br/>Schema v3 + WAL"]
         Hybrid["HybridRetriever<br/>FTS5 BM25 + ScopedHDVCache + Bitemporal PPR"]
@@ -52,7 +52,7 @@ All state is persisted in a single local SQLite database (`SCHEMA_VERSION = 3`) 
 | Table | Purpose |
 | --- | --- |
 | `memories` | Current memory state (`id`, `scope_key`, `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`, `kind`, `content`, `metadata_json`, `status`, `confidence`, `observed_at`, `valid_from`, `valid_to`, `created_at`, `updated_at`). Supersession bookkeeping (`superseded_at`, `previous_valid_to`) lives on `MemoryRecord`, not in this table. |
-| `memory_events` | Immutable append-only event log (`remembered`, `superseded`, `quarantined`, `forgotten`, `restored` are emitted; `reinforced` and `contradicted` are reserved and not emitted in 6.2.0) guarded by `UPDATE`/`DELETE` triggers. |
+| `memory_events` | Immutable append-only event log (`remembered`, `superseded`, `quarantined`, `forgotten`, `restored` are emitted; `reinforced` and `contradicted` are reserved and not emitted in 7.0.0) guarded by `UPDATE`/`DELETE` triggers. |
 | `memory_lifecycle` | Bitemporal event-time and transaction-time intervals (`valid_from`, `valid_to`, `known_from`, `known_to`, `status`) enabling point-in-time (`known_at`, `as_of`) reconstruction. |
 | `memory_fts` | Standalone FTS5 virtual table (`tokenize='unicode61'`, `memory_id UNINDEXED`) with shadow tables for fast BM25 lexical candidate retrieval. |
 | `memory_relations` | Directed typed edges (`supersedes`, `derived_from`, `related`, etc.) scoped per `scope_key`. |
@@ -91,6 +91,7 @@ Authoritative table and column lists, generated from a freshly created database 
 | `audit_journal` | table | `scope_key`, `seq`, `entry_id`, `event_type`, `memory_id`, `commitment`, `payload_json`, `prev_hash`, `entry_hash`, `created_at` |
 | `memories` | table | `id`, `scope_key`, `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`, `kind`, `content`, `metadata_json`, `status`, `confidence`, `observed_at`, `valid_from`, `valid_to`, `created_at`, `updated_at` |
 | `memory_block_owners` | table (optional, created on first use) | `scope_key`, `label`, `owner_agent_id`, `updated_at` |
+| `memory_block_salts` | table (optional, created on first use) | `scope_key`, `label`, `salt` |
 | `memory_blocks` | table | `scope_key`, `label`, `value`, `description`, `char_limit`, `read_only`, `version`, `updated_at` |
 | `memory_commitments` | table | `memory_id`, `scope_key`, `content_salt`, `content_hash`, `metadata_hash`, `status`, `created_at` |
 | `memory_events` | table | `id`, `memory_id`, `scope_key`, `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`, `event_type`, `payload_json`, `idempotency_key`, `occurred_at`, `created_at` |

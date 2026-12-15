@@ -442,3 +442,19 @@ class TestMetadataFilterSqlAndPythonParity:
             compile_metadata_filter(
                 {"env": "prod"}, column="metadata_json; DROP TABLE memories"
             )
+
+
+def test_zero_count_relative_phrases_are_still_stripped() -> None:
+    """A matched phrase must leave the lexical query even when count is 0."""
+    for text in ("last 0 days incident", "0 days ago incident"):
+        query = parse_temporal_query(text, reference_time=_REF)
+        assert query.cleaned_query == "incident"
+        assert len(query.matched_phrases) == 1
+        assert query.window_start is not None and query.window_end is not None
+        assert query.window_start < query.window_end
+
+
+def test_last_zero_days_covers_the_reference_day_so_far() -> None:
+    query = parse_temporal_query("last 0 days incident", reference_time=_REF)
+    assert query.window_start == _REF.replace(hour=0, minute=0, second=0)
+    assert query.window_end == _REF

@@ -4,7 +4,7 @@
 
 <p align="left">
   <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
-  <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%206.2.0-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 6.2.0" /></a>
+  <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%207.0.0-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 7.0.0" /></a>
   <a href="https://huggingface.co/spaces/Granis87/MnemoCore-Demo"><img src="https://img.shields.io/badge/%F0%9F%A7%A0%20Live%20Demo-Hugging%20Face%20Space-FFD21E?style=flat-square" alt="Interactive Hugging Face Demo" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
   <img src="https://img.shields.io/badge/Core%20Dependencies-Zero%20(stdlib)-2ea44f?style=flat-square" alt="Zero Core Dependencies" />
@@ -22,7 +22,7 @@ MnemoCore gives an AI agent durable memory in a single SQLite file. There is no 
 - **Bitemporal history.** Updates supersede instead of overwrite, so you can ask what was true at a time and what was known at a time.
 - **Hybrid retrieval without an LLM.** SQLite FTS5 BM25 plus 256-bit binary vectors, with abstention when nothing matches well. Local embeddings are an optional extra.
 - **Auditable.** Hash-chained audit journal, content commitments, physical `erase()`, provenance tracking with quarantine, and portable hash-verified bundles.
-- **Three ways in.** A Python API, the `mnemocore-v3` CLI, and a stdio MCP server (`mnemocore-mcp`, read-only by default). An optional FastAPI app is available.
+- **Three ways in.** A Python API, the `mnemocore-v3` CLI, and a stdio MCP server (`mnemocore-mcp`, read-only tools by default). An optional FastAPI app is available. "Read-only" gates the *tool surface*: the store file is still opened for reading, so point `--db` at an existing database if you need a read-only mount.
 
 The full inventory, split into stable and experimental features, is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -121,15 +121,14 @@ Or from the shell: `mnemocore-v3 --db ./memory.db remember "Use WAL mode for SQL
 
 MnemoCore is a beta (see [docs/BETA_POLICY.md](docs/BETA_POLICY.md)): no production-readiness claim, no compatibility guarantee between beta releases, and you should keep backups.
 
-- **Released version:** 6.2.0 on PyPI. Development is now the v7 consolidation: a feature freeze until a baseline and public benchmark numbers exist. Plan and phases: [docs/ROADMAP.md](docs/ROADMAP.md).
+- **Released version:** 7.0.0 on PyPI. What comes next (end-to-end QA benchmarks, a Linux baseline, smaller source files): [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Stable surface:** the 117 names exported from `mnemocore`, the CLI, the MCP server and the REST layer.
 - **Experimental:** everything in `mnemocore.experimental` (36 names: dreamer model execution, ground-truth sleep, conformal risk control, contradiction detection, utility readers and verifier receipts, the deterministic retriever, tier and graph projections). These are implemented and tested but no shipped surface calls them. They are not covered by semantic versioning. The 17 of them that used to be in the top-level `mnemocore` namespace still import from there for one release and emit a `DeprecationWarning`; import everything from `mnemocore.experimental`. Details: [docs/FEATURES.md](docs/FEATURES.md).
-- **Tests:** 1,368 offline tests (1,364 collected by pytest plus 4 Hypothesis property tests), counted with the command in [docs/TEST_LANES.md](docs/TEST_LANES.md). No external service or API key is needed.
-- **Benchmarks:** the retrieval and consequence benchmarks in `benchmarks/` are deterministic synthetic tests on small generated corpora (66 records for retrieval). They check behavior (scope isolation, bitemporal updates, abstention, packing) and are not real-world accuracy numbers. **No public LongMemEval or LoCoMo numbers exist yet.** The harnesses (`benchmarks/longmemeval_eval.py`, `benchmarks/locomo_eval.py`) are verified offline only, and their prompts must be checked against the official repositories before any number is published. Latency figures live in one place: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
+- **Tests:** 1,462 offline tests (1,461 pass and one POSIX-only mode-bits test skips on Windows; the Hypothesis property tests are part of the count), collected with the command in [docs/TEST_LANES.md](docs/TEST_LANES.md). No external service or API key is needed.
+- **Benchmarks:** the retrieval and consequence benchmarks in `benchmarks/` are deterministic synthetic tests on small generated corpora (66 records for retrieval). They check behavior (scope isolation, bitemporal updates, abstention, packing) and are not real-world accuracy numbers. Offline **retrieval-only** replays on LongMemEval-S and a zero-overlap paraphrase set are quoted in [CHANGELOG.md](CHANGELOG.md); they measure whether the right memory is found, not answer accuracy. **No end-to-end QA (LLM-judged) numbers exist yet.** The harnesses (`benchmarks/longmemeval_eval.py`, `benchmarks/locomo_eval.py`) are verified offline only, and their prompts must be checked against the official repositories before any number is published. Latency figures live in one place: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - **Known gaps:**
   - Core recall needs a SQLite build with FTS5.
   - Tokenization is generic. FTS5 `unicode61` folds diacritics, so `å`, `ä` and `ö` match `a` and `o`, and there is no Swedish or Norwegian stopword list or stemming yet.
-  - Batch writes (`MemoryWrite` in `remember_many`) cannot carry a caller-supplied event time (`valid_from`), which blocks faithful ingest of historical conversations and note archives in one batch.
   - The dreamer is plan-only from the CLI. Model execution is experimental.
 
 Deterministic retrieval benchmark (synthetic, quality only):
@@ -154,6 +153,7 @@ Reproduce with `PYTHONPATH=src python benchmarks/retrieval_eval.py`. Scores near
 - Optional REST API: `pip install "mnemocore[server]"`, then `mnemocore.api.create_v3_app(sqlite_path, scope_authorizer=...)`.
 - Registry manifests: [server.json](server.json) (official MCP Registry, `io.github.robinalg87/mnemocore-mcp`), [smithery.yaml](smithery.yaml), [glama.json](glama.json)
 - [Roadmap](docs/ROADMAP.md) · [Status snapshot](docs/status/2026-12-15-v6.2.0-status.md) · [Changelog](CHANGELOG.md) · [Archived pre-v3 notes](docs/archive/README.md)
+- [Full-system review, 2026-12-15](docs/reviews/2026-12-15-full-system-review.md): what was audited, every finding with its evidence, what was fixed and what was deliberately left as documented behaviour — 40 findings in pass 1 (§1-§12) plus 20 in the follow-up pass over the fixed state (§13)
 - [Security policy](SECURITY.md) · [Beta policy](docs/BETA_POLICY.md) · [Contributing](CONTRIBUTING.md)
 
 ## License

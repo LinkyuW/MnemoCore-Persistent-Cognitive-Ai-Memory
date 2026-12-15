@@ -116,7 +116,8 @@ def validate_bounded_metadata(metadata: Any) -> dict[str, Any]:
     validated = _validate_metadata_value(
         metadata, path="metadata", depth=0, budget=budget
     )
-    assert isinstance(validated, dict)
+    if not isinstance(validated, dict):
+        raise ValueError("'metadata' must be a JSON object")
     serialized = json.dumps(
         validated, ensure_ascii=False, separators=(",", ":"), allow_nan=False
     ).encode("utf-8")

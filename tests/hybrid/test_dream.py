@@ -959,3 +959,50 @@ def test_build_dreamer_selects_the_configured_provider() -> None:
     )
     assert isinstance(remote, dream_providers.OpenAICompatibleDreamer)
     assert remote.base_url == "https://example.test/v1"
+
+
+class _OverrunningDreamer:
+    """A provider that ignores ``max_output_tokens`` and returns a huge payload."""
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def propose(self, prompt: str, *, max_output_tokens: int) -> str:
+        self.calls += 1
+        return json.dumps({"proposals": []}) + " " * (max_output_tokens * 40)
+
+
+def test_run_dream_stops_when_a_provider_ignores_the_output_cap() -> None:
+    """A single over-long response must not silently breach the hard ceiling.
+
+    Regression: ``DreamLedger.allows`` only reserved the *requested* cap, and
+    ``record`` booked the provider's actual output afterwards, so one
+    misbehaving provider exceeded ``max_output_tokens`` and ``max_usd`` 100x
+    while the run kept going.
+    """
+    plan = _plan_of(3)
+    ledger = DreamLedger(
+        DreamBudget(max_calls=10, max_input_tokens=10**6, max_output_tokens=1_000)
+    )
+    dreamer = _OverrunningDreamer()
+
+    report = run_dream(plan, dreamer, ledger=ledger)
+
+    assert report.stopped_early is True
+    assert dreamer.calls == 1
+    assert report.clusters_processed == 0
+    assert any("above the" in error for error in report.errors)
+
+
+def test_plan_dream_refuses_to_exceed_max_comparisons() -> None:
+    """The greedy pass fails closed instead of burning minutes of CPU."""
+    records = [
+        _record(f"m-{index:04d}", f"shared words here and there number {index}")
+        for index in range(200)
+    ]
+    with pytest.raises(DreamError, match="max_comparisons"):
+        plan_dream(records, max_comparisons=10)
+
+    # The same input still plans when the caller allows the work.
+    plan = plan_dream(records, max_comparisons=10**6)
+    assert plan.considered_records == 200

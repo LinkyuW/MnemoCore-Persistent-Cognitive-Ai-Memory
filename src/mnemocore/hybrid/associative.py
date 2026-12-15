@@ -29,7 +29,7 @@ from mnemocore.agent_memory import (
     utc_now,
 )
 
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 
 DEFAULT_EXCLUDED_RELATION_TYPES: frozenset[str] = frozenset(
     {"supersedes", "contradicts"}
@@ -331,8 +331,13 @@ def bitemporal_ppr(
     assert eff_valid_at is not None
     assert eff_known_at is not None
 
+    # Resolve each id to its latest revision *before* the activity filter, so
+    # a stale ACTIVE copy cannot stand in for a newer quarantined/forgotten one.
+    latest_in_scope = dedupe_latest_revisions(
+        record for record in records if record.scope == scope
+    )
     active_nodes: dict[str, MemoryRecord] = {}
-    for record in records:
+    for record in latest_in_scope.values():
         if _record_is_active_at(
             record,
             scope=scope,

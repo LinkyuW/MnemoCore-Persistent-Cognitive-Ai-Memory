@@ -527,3 +527,89 @@ class TestHybridQueryLengthCap:
         with pytest.raises(ValueError, match="at most"):
             RetrievalRequest(scope=_scope(), query="a" * (MAX_QUERY_LENGTH + 1))
         RetrievalRequest(scope=_scope(), query="a" * MAX_QUERY_LENGTH)
+
+
+def test_metadata_only_session_id_does_not_pin_the_graph_dirty_forever() -> None:
+    """A session id stored in metadata must not disable the incremental fast path.
+
+    Regression: the dirty check compared the node's stored ``session_id`` (which
+    is derived from ``scope.session_id`` *or* ``metadata['session_id']``) with
+    ``record.scope.session_id``, so a metadata-only session id made every record
+    permanently dirty: one write re-extracted entities and rebuilt edges for the
+    whole scope.
+    """
+    from mnemocore.hybrid import graph_builder
+
+    scope = _scope()
+    records = [
+        MemoryRecord(
+            f"m-{index}",
+            scope,
+            MemoryKind.FACT,
+            f"record {index} mentions module{index} and service{index}",
+            metadata={"session_id": "sess-1"},
+            observed_at=_T0,
+            created_at=_T0,
+            updated_at=_T0,
+        )
+        for index in range(6)
+    ]
+
+    calls = 0
+    original = graph_builder.extract_entities
+
+    def counted(text: str):
+        nonlocal calls
+        calls += 1
+        return original(text)
+
+    graph_builder.extract_entities = counted
+    try:
+        index = graph_builder.ScopedGraphIndex(scope)
+        index.sync_records(records)
+        first_pass = calls
+        assert first_pass == len(records)
+
+        # Nothing changed: no record may be re-extracted.
+        index.sync_records(records)
+        assert calls == first_pass
+    finally:
+        graph_builder.extract_entities = original
+
+
+def test_unchanged_records_with_metadata_session_are_not_reextracted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A session id carried in metadata must not mark the node dirty on every sync."""
+    from datetime import datetime, timezone
+
+    from mnemocore.agent_memory.models import MemoryKind, MemoryRecord, MemoryScope
+    from mnemocore.hybrid import graph_builder as gb
+
+    scope = MemoryScope(user_id="u", agent_id="a")
+    stamp = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    records = [
+        MemoryRecord(
+            id=f"m{i}",
+            scope=scope,
+            kind=MemoryKind.FACT,
+            content=f"Alice Smith visited Berlin on trip {i}",
+            metadata={"session_id": "imported-session"},
+            updated_at=stamp,
+        )
+        for i in range(3)
+    ]
+    index = gb.ScopedGraphIndex(scope)
+    index.sync_records(records)
+
+    calls = 0
+    real_extract = gb.extract_entities
+
+    def counting_extract(text: str) -> tuple[str, ...]:
+        nonlocal calls
+        calls += 1
+        return real_extract(text)
+
+    monkeypatch.setattr(gb, "extract_entities", counting_extract)
+    index.sync_records(records)
+    assert calls == 0

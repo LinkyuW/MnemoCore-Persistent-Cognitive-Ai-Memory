@@ -2,8 +2,13 @@
 
 ## Supported Versions
 
-This repository is currently in beta.
-Security fixes are handled on the latest `main` branch.
+This repository is currently in beta. Security fixes land on `main` and ship in the next release.
+
+| Version | Supported |
+| --- | --- |
+| 7.0.x | Yes |
+| 6.2.x | Security fixes only, until the next minor release |
+| < 6.2 | No |
 
 ## Reporting a Vulnerability
 
@@ -67,6 +72,15 @@ by mode, and `verify_chain()` reports which mode it ran in via the result's
   only by the bundle-level journal entry) are listed in `unanchored_ids`: their
   row is checked against its commitment row, but there is no per-memory journal
   anchor to compare against.
+- **Pinned memory blocks are covered too.** Every `upsert_block()`,
+  `append_block()`, `replace_block()` and `delete_block()` appends a
+  `block_written` / `block_deleted` journal entry carrying the SHA-256 of the
+  block value and description (never the text itself). `verify_commitments()`
+  compares each row of `memory_blocks` against the latest such entry and reports
+  rewrites done outside the API in `block_mismatched_labels` (with
+  `block_checked_count` / `block_unanchored_labels` for blocks written before
+  this rule existed, e.g. by `import_bundle()`). Block bodies are rendered into
+  every prompt, so they are treated as auditable content, not configuration.
 - `mnemocore-v3 verify` prints `{"chain": ..., "commitments": ...}` and exits
   `0` only if both the chain and the commitments are valid.
 - **Same limit as the unkeyed chain.** Without `hmac_key`, the chain and the
@@ -130,8 +144,15 @@ by mode, and `verify_chain()` reports which mode it ran in via the result's
   `memory_blocks` / `memory_block_owners` are shared scope-wide prompt blocks,
   not per-memory records. They are intentionally **not** redacted by a
   per-memory `erase()`; they are only removed when `erase_blocks=True` is
-  passed to the physical erasure (or explicitly via `delete_block()`). This is
-  a documented design decision, not an oversight.
+  passed to `erase()` (all surfaces: `SQLiteMemoryStore`, `AgentMemory`,
+  `SyncAgentMemory`, `MemorySession`) or explicitly via `delete_block()`. This
+  is a documented design decision, not an oversight.
+- **`read_only` blocks are immutable by design.** Once a block is stored with
+  `read_only=True`, the write API refuses to modify or delete it; only
+  `erase(..., erase_blocks=True)` removes it. Because an unsigned bundle may
+  not author a `read_only` directive, restoring a scope that contains one
+  requires `signing_key=` on both `export_bundle()` and `import_bundle()`; the
+  import fails closed (atomically, without writing any memory) otherwise.
 - **Cooperative sidecar lock.** Physical erasure holds `<db>.lock`
   (`database_operation_lock`). Raw SQLite clients that do not acquire this
   lock are outside the safety contract and must not access the database during

@@ -2,7 +2,7 @@
 
 **Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents**
 
-Version: 6.2.0 · License: MIT · **This file is the single canonical roadmap.**
+Version: 7.0.0 · License: MIT · **This file is the single canonical roadmap.**
 
 ---
 
@@ -15,7 +15,7 @@ retrieval, abstention, and graph reasoning.
 
 ---
 
-## Current Status (`v6.2.0`)
+## Current Status (`v7.0.0`)
 
 Evidence: the full suite (`tests/agent_memory`, `tests/hybrid`, `tests/integrations`,
 `tests/api`, `tests/deployment`, `benchmarks/test_agent_memory_baseline.py`,
@@ -25,8 +25,8 @@ reproducible offline, and the packaging smoke (wheel + sdist, clean venv,
 entry points, `py.typed`) is green.
 
 See [`docs/status/2026-12-15-v6.2.0-status.md`](status/2026-12-15-v6.2.0-status.md)
-for the current status snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
-v6.2.0 per-release record.
+for the latest status snapshot and [`CHANGELOG.md`](../CHANGELOG.md) for the
+per-release record.
 
 | Component | Status |
 | --- | --- |
@@ -109,9 +109,11 @@ v6.2.0 per-release record.
 
 ## v7.0 (in progress)
 
-v7 is a consolidation and evidence release, not a feature release. The package version string stays `6.2.0` until the release is cut.
+v7 is a consolidation and evidence release, not a feature release. Released as 7.0.0 on 2026-12-15.
 
 **Rule: feature freeze** until a baseline and public benchmark numbers exist. New capabilities wait; the existing ones become measurable, smaller and independently tested. Everything not listed here is in the "After v7" parking list below.
+
+**Exception (2026-12-15):** once an offline retrieval baseline existed (LongMemEval-S at turn granularity, LoCoMo, and a zero-overlap paraphrase set), three retrieval-quality changes were admitted because each closes a measured gap and was measured before and after: agent-assisted multi-query search, write-time recall keywords and calibrated BM25 fusion, plus batch event time for faithful imports. None adds a dependency or a schema version. End-to-end QA numbers (phase 2) are still open.
 
 | Phase | Goal | Status |
 | --- | --- | --- |
@@ -124,7 +126,6 @@ v7 is a consolidation and evidence release, not a feature release. The package v
 
 ### Known gaps
 
-- **No caller-supplied event time in batch writes.** `MemoryWrite` (the item type of `remember_many`) has no `valid_from` or `observed_at` field (`src/mnemocore/agent_memory/store.py`), so historical conversations and external note archives cannot be ingested faithfully as one atomic batch. Single `remember()` accepts `observed_at`, `valid_from` and `valid_to`.
 - **Experimental features have no shipped caller.** Each group in `mnemocore.experimental` is either wired into a shipped surface with benchmark evidence or removed; see [FEATURES.md](FEATURES.md).
 - **One-machine baseline.** All latency numbers come from a single Windows machine.
 
@@ -150,7 +151,7 @@ Parked, not scheduled. All future additions preserve the **zero-dependency stdli
 MnemoCore is open source under the **MIT License**.
 
 - **GitHub:** https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory
-- **Install from PyPI:** `pip install "mnemocore>=6.2.0"`
+- **Install from PyPI:** `pip install "mnemocore>=7.0.0"`
 - **Install from Source:** `pip install -e .`
 - **Issues & PRs:** welcome via GitHub Issues and Pull Requests
 

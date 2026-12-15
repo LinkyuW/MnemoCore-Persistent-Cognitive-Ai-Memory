@@ -1,6 +1,6 @@
-# MnemoCore v6.2.0 API Reference
+# MnemoCore v7.0.0 API Reference
 
-This reference covers the v6.2.0 public Python API, the `mnemocore-mcp` stdio JSON-RPC tool contract, and the optional `mnemocore[server]` FastAPI endpoints. Entries marked **(experimental)** are not covered by semantic versioning and are imported from `mnemocore.experimental`; see [section 4](#4-experimental-api-mnemocoreexperimental) and [FEATURES.md](FEATURES.md).
+This reference covers the v7.0.0 public Python API, the `mnemocore-mcp` stdio JSON-RPC tool contract, and the optional `mnemocore[server]` FastAPI endpoints. Entries marked **(experimental)** are not covered by semantic versioning and are imported from `mnemocore.experimental`; see [section 4](#4-experimental-api-mnemocoreexperimental) and [FEATURES.md](FEATURES.md).
 
 ---
 
@@ -18,7 +18,7 @@ Open via `await AgentMemory.open(path, scope=scope)` or `SyncAgentMemory.open(pa
 
 | Category | Methods |
 | --- | --- |
-| **Writes & Bitemporal** | `remember(content, *, kind=OBSERVATION, metadata=None, idempotency_key=None, confidence=1.0, observed_at=None, valid_from=None, valid_to=None)` · `remember_many(writes)` · `remember_many_with_active_sources(writes, *, source_memory_ids)` · `supersede(memory_id, content, *, effective_at, reason=None, metadata=None, confidence=1.0, idempotency_key=None)` |
+| **Writes & Bitemporal** | `remember(content, *, kind=OBSERVATION, metadata=None, idempotency_key=None, confidence=1.0, observed_at=None, valid_from=None, valid_to=None)` · `remember_many(writes)` (each `MemoryWrite(content, kind, confidence, metadata=None, observed_at=None, valid_from=None, valid_to=None)`) · `remember_many_with_active_sources(writes, *, source_memory_ids)` · `supersede(memory_id, content, *, effective_at, reason=None, metadata=None, confidence=1.0, idempotency_key=None)` |
 | **Reads & Context** | `get(memory_id, *, include_forgotten=False, include_quarantined=False)` · `list(*, kind=None, status=ACTIVE, limit=100, offset=0)` · `recall(query, *, kinds=(), limit=10, as_of=None, use_hdv_rerank=False, include_ancestors=False, valid_at=None, known_at=None)` · `history(memory_id)` · `explain(memory_id, *, valid_at=None, known_at=None)` · `compile_context(query, *, token_budget=1200, include_ancestors=False)` · `start_session(goal=None, session_id=None)` |
 | **Lifecycle & Erasure** | `forget(memory_id, *, reason=None)` · `quarantine(memory_id, *, reason)` · `restore(memory_id, *, reason=None)` · `erase(memory_ids, *, cascade=False) -> ErasureReceipt` · `rebuild() -> int` |
 | **Provenance & Forensics** | `remember_derived(content, *, source_memory_ids, kind=SUMMARY, requested_trust=DERIVED_SUMMARY, origin=None, caveats=(), metadata=None, confidence=1.0, idempotency_key=None)` · `trace_downstream(memory_id) -> DownstreamBlastRadius` |
@@ -82,7 +82,7 @@ Bounded, proposals-only memory consolidation; full contract and agent procedure 
 
 | Mode / Flag | Tool Name | Behavior |
 | --- | --- | --- |
-| **Read-only** *(default)* | `memory_search` | Hybrid recall in bound scope with pre-truncation `hidden_memory_ids` and optional `kind` filter. |
+| **Read-only** *(default)* | `memory_search` | Hybrid recall in bound scope with pre-truncation `hidden_memory_ids` and optional `kind` filter. Optional `queries` (up to 6 caller-written reformulations, 500 characters each, 2,000 in total) are fused with the primary query by reciprocal rank fusion (`score_kind: "rrf_normalized"`; abstains only if every query abstains). Optional `max_chars` (80-4,000) truncates each returned content (`content_truncated: true`). |
 | **Read-only** | `memory_get` | Fetch one record by `memory_id` (supports `include_forgotten`, `include_quarantined`). |
 | **Read-only** | `memory_history` | Return immutable audit history entries for `memory_id`. |
 | **Read-only** | `memory_stats` | Return counts by status and active kind for the bound scope. |
@@ -91,7 +91,7 @@ Bounded, proposals-only memory consolidation; full contract and agent procedure 
 | **Read-only** | `memory_trace_downstream` | Trace transitive `derived_from` blast radius for a memory ID. |
 | **Read-only** | `memory_verify` | Verify per-scope `audit_journal` hash chain integrity. |
 | **Read-only** | `memory_manifest` | Return content-free self-hashing `StoreManifest` (`mnemocore-manifest-1`). |
-| **`--allow-write`** | `memory_remember` | Persist a new memory (screened when `--admission content\|strict`). |
+| **`--allow-write`** | `memory_remember` | Persist a new memory (screened when `--admission content\|strict`). Optional `keywords` (up to 8) are indexed for search only; see [Recall keywords](#recall-keywords). |
 | **`--allow-write`** | `memory_forget` | Soft-forget an active memory record. |
 | **`--allow-write`** | `memory_quarantine` | Quarantine an active memory record (removes from search/list/export/review). |
 | **`--allow-write`** | `memory_restore` | Restore a quarantined memory back to active status. |
@@ -104,6 +104,24 @@ Bounded, proposals-only memory consolidation; full contract and agent procedure 
 | **`--memory-review assisted`** *(isolated)* | `memory_review_submit` | Validate proposals-only findings with live revision re-checks and zero DB mutations. |
 
 ---
+
+### Recall keywords
+
+A calling agent can attach up to 8 keywords when it saves a memory: words a
+later question may use that the text itself lacks (categories, synonyms,
+implications). Pass them as `keywords` to the MCP tool `memory_remember`, or
+as `metadata={"recall_keywords": [...]}` to `remember`, `remember_many` and
+`supersede`.
+
+- Each keyword is letters, digits, single spaces, hyphens or apostrophes, at
+  most 40 characters; 240 characters in total. Keywords are casefolded and
+  deduplicated. Anything else, or a keyword that looks like a secret, rejects
+  the write.
+- Keywords are only used to find the memory: the hybrid FTS index searches
+  them at half the weight of the content. They never appear in returned
+  content, HDV vectors or packed context.
+- `supersede` does not copy keywords to the replacement; pass new ones.
+- Erasure removes them with the record.
 
 ## 3. Optional FastAPI HTTP Endpoints (`mnemocore[server]`)
 

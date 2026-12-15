@@ -42,6 +42,7 @@ from .models import (
     _coerce_enum,
     utc_now,
 )
+from .recall_keywords import validate_recall_keywords_metadata
 from .schema import initialize_or_migrate
 from .sqlite_codecs import (
     _row_to_event,
@@ -480,6 +481,7 @@ def _remember_on_conn(
     fail-closed with ``Provenance.from_mapping`` before persistence.
     """
     _reject_caller_provenance(metadata)
+    metadata = validate_recall_keywords_metadata(metadata)
     normalized_idempotency_key = _validate_idempotency_key(idempotency_key)
     metadata_dict: dict[str, Any] = dict(metadata) if metadata is not None else {}
     if minted_provenance is not None:
@@ -725,8 +727,10 @@ def _remember_many(
         raise ValidationError("writes must not be empty")
     if any(not isinstance(write, MemoryWrite) for write in writes):
         raise ValidationError("writes must contain only MemoryWrite")
+    checked_metadata: builtins.list[Mapping[str, Any] | None] = []
     for write in writes:
         _reject_caller_provenance(write.metadata)
+        checked_metadata.append(validate_recall_keywords_metadata(write.metadata))
     if isinstance(active_source_ids, (str, bytes)) or not isinstance(
         active_source_ids, Sequence
     ):
@@ -751,9 +755,13 @@ def _remember_many(
                             f"Memory {source_id!r} was not found in this scope"
                         )
                     if source["status"] != MemoryStatus.ACTIVE.value:
-                        raise ValidationError("plan source must be active")
+                        # Same conflict semantics as remember_derived/restore: the
+                        # source exists but its lifecycle state forbids the write.
+                        raise MemoryConflictError(
+                            f"plan source must be active, found {source['status']!r}"
+                        )
                 records: builtins.list[MemoryRecord] = []
-                for write in writes:
+                for write, write_metadata in zip(writes, checked_metadata):
                     now = utc_now()
                     memory_id = uuid4().hex
                     record = MemoryRecord(
@@ -761,9 +769,16 @@ def _remember_many(
                         scope=scope,
                         kind=write.kind,
                         content=write.content,
-                        metadata={} if write.metadata is None else write.metadata,
+                        metadata={} if write_metadata is None else write_metadata,
                         confidence=write.confidence,
-                        observed_at=now,
+                        observed_at=(
+                            _timestamp_from_input(write.observed_at, "observed_at")
+                            or now
+                        ),
+                        valid_from=_timestamp_from_input(
+                            write.valid_from, "valid_from"
+                        ),
+                        valid_to=_timestamp_from_input(write.valid_to, "valid_to"),
                         created_at=now,
                         updated_at=now,
                     )
@@ -777,6 +792,17 @@ def _remember_many(
                         created_at=now,
                     )
                     timestamp = _timestamp_to_storage(now)
+                    observed_timestamp = _timestamp_to_storage(record.observed_at)
+                    valid_from_timestamp = (
+                        _timestamp_to_storage(record.valid_from)
+                        if record.valid_from is not None
+                        else None
+                    )
+                    valid_to_timestamp = (
+                        _timestamp_to_storage(record.valid_to)
+                        if record.valid_to is not None
+                        else None
+                    )
                     connection.execute(
                         """INSERT INTO memory_events (
                             id, memory_id, scope_key, tenant_id, user_id, agent_id,
@@ -819,9 +845,9 @@ def _remember_many(
                             metadata_json,
                             record.status.value,
                             record.confidence,
-                            timestamp,
-                            None,
-                            None,
+                            observed_timestamp,
+                            valid_from_timestamp,
+                            valid_to_timestamp,
                             timestamp,
                             timestamp,
                         ),
@@ -837,8 +863,8 @@ def _remember_many(
                             MemoryStatus.ACTIVE.value,
                             timestamp,
                             None,
-                            None,
-                            None,
+                            valid_from_timestamp,
+                            valid_to_timestamp,
                             event.id,
                             timestamp,
                         ),
@@ -1239,6 +1265,9 @@ def _supersede(
                 # The replacement can never launder trust: its provenance is
                 # derived from the superseded source, not from caller metadata.
                 _reject_caller_provenance(metadata)
+                # Keywords describe the old text; they are never carried over.
+                # The replacement gets only the keywords the caller passes.
+                metadata = validate_recall_keywords_metadata(metadata)
                 replacement_metadata: dict[str, Any] = (
                     dict(metadata) if metadata is not None else {}
                 )

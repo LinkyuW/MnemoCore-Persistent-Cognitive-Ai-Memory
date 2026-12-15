@@ -125,6 +125,24 @@ def _neutralize_breakpoints(text: str) -> str:
     return _HTML_COMMENT_RE.sub(_replace, text)
 
 
+def _neutralize_comment_markers(text: str) -> str:
+    """Escape every HTML comment opener/closer in untrusted text.
+
+    Prompt frames (``<!-- description: ... -->``, cache-breakpoint markers,
+    truncation notices) are HTML comments. A stored value containing a bare
+    ``<!--`` or ``-->`` could otherwise open a comment that swallows the host's
+    authentic closing marker and the following trusted framing, or close the
+    frame early -- the exact boundary this module exists to protect. Comments
+    carry no meaning in stored memory content, so both markers are escaped
+    rather than stripped (keeps the text readable).
+    """
+    if "<!--" not in text and "-->" not in text and "--!>" not in text:
+        return text
+    return (
+        text.replace("<!--", "<\\!--").replace("--!>", "--!\\>").replace("-->", "--\\>")
+    )
+
+
 def _normalize_extra_line_separators(text: str) -> str:
     for separator in _EXTRA_LINE_SEPARATORS:
         if separator in text:
@@ -153,6 +171,7 @@ def sanitize_block_text(text: str) -> str:
     """
     cleaned = neutralize_delimiters(text)
     cleaned = _neutralize_breakpoints(cleaned)
+    cleaned = _neutralize_comment_markers(cleaned)
     cleaned = _CLOSING_MEMORY_BLOCK_TAG_RE.sub(r"<\\/memory_block\1", cleaned)
     cleaned = _MEMORY_BLOCK_TAG_RE.sub(MEMORY_BLOCK_PLACEHOLDER, cleaned)
     return cleaned
@@ -195,6 +214,7 @@ def escape_untrusted_line(text: str) -> str:
     cleaned = cleaned.replace(_EXACT_MEMORY_BLOCK_CLOSE, _ESCAPED_MEMORY_BLOCK_CLOSE)
     cleaned = _MEMORY_BLOCK_TAG_RE.sub(MEMORY_BLOCK_PLACEHOLDER, cleaned)
     cleaned = _neutralize_breakpoints(cleaned)
+    cleaned = _neutralize_comment_markers(cleaned)
     cleaned = _normalize_extra_line_separators(cleaned)
     cleaned = cleaned.replace("\r\n", "\\n").replace("\r", "\\n").replace("\n", "\\n")
     return cleaned

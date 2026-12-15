@@ -1,0 +1,31 @@
+* text=auto
+
+# Explicit text types: normalized to LF in the repository, native on checkout.
+*.py text
+*.md text
+*.toml text
+*.yaml text
+*.yml text
+*.json text
+*.cfg text
+*.txt text
+*.html text
+*.css text
+*.js text
+*.sh text eol=lf
+
+# Binary artifacts must never be normalized or merged.
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.pdf binary
+*.woff binary
+*.woff2 binary
+*.zip binary
+*.tar binary
+*.gz binary

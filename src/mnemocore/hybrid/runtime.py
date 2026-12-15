@@ -24,6 +24,7 @@ from mnemocore.agent_memory import (
     SyncAgentMemory,
 )
 from mnemocore.agent_memory.sqlite_writes import _connection_scope
+from mnemocore.agent_memory.tx import write_tx
 
 from .associative import AssociativeHit, bitemporal_ppr
 from .contracts import (
@@ -35,6 +36,7 @@ from .contracts import (
 )
 from .fts_index import ScopedFTSIndex
 from .graph_builder import ScopedGraphIndex, infer_associative_edges
+from .multi_query import fuse_ranked_lists, normalize_reformulations
 from .planner import (
     RetrievalPlan,
     filter_records_by_temporal_plan,
@@ -55,6 +57,7 @@ from .retrieval import (
     DecayConfig,
     FusionMode,
     HybridRetriever,
+    coverage_evidence,
     evaluate_abstention,
     informative_query_coverage,
     lexical_similarity,
@@ -171,8 +174,10 @@ def _persist_plan_derived_relations(
     """Persist ``derived_from`` lineage relations for plan proposals with sources."""
     with _connection_scope(path) as connection:
         connection.row_factory = sqlite3.Row
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        # `write_tx` commits on an idle connection and switches to a savepoint
+        # when one is already open; a raw BEGIN IMMEDIATE would raise "cannot
+        # start a transaction within a transaction" in that case.
+        with write_tx(connection, "mnemocore_plan_lineage"):
             for record, proposal in zip(records, proposals, strict=True):
                 if not proposal.source_memory_ids:
                     continue
@@ -208,10 +213,6 @@ def _persist_plan_derived_relations(
                             created_ts,
                         ),
                     )
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
 
 
 async def _record_plan_lineage_async(
@@ -557,9 +558,9 @@ def _execute_planned_retrieval(
                     final_abstained = True
                 else:
                     combined_evidence = (
-                        " ".join(r.memory.content for r in final_results)
+                        " ".join(coverage_evidence(r.memory) for r in final_results)
                         if bool(ppr_hits)
-                        else top.memory.content
+                        else coverage_evidence(top.memory)
                     )
                     matched, total, coverage = informative_query_coverage(
                         effective_query, combined_evidence
@@ -944,6 +945,90 @@ class HybridMemoryRuntime:
         )
         return planned_response
 
+    async def recall_multi_query(
+        self,
+        scope: MemoryScope,
+        query: str,
+        *,
+        queries: Sequence[str] | None = None,
+        limit: int = 10,
+        hidden_memory_ids: AbstractSet[str] | None = None,
+        kind: MemoryKind | None = None,
+        reference_time: datetime | None = None,
+        abstention: AbstentionConfig | None = None,
+    ) -> PlannedRetrievalResponse:
+        """Retrieve with agent-supplied reformulations fused by reciprocal rank fusion.
+
+        ``query`` is the primary question; ``queries`` holds up to
+        ``MAX_REFORMULATIONS`` paraphrases or keyword queries written by the
+        calling agent.  Every query runs the normal :meth:`recall_with_plan`
+        pipeline with the same scope and filters.  Without usable reformulations
+        the call is exactly :meth:`recall_with_plan`.
+
+        The fused response abstains only when every query abstained; otherwise
+        abstaining queries are left out of the fusion.  Fused scores are
+        normalized RRF values (``score_kind`` ``rrf_normalized``).
+        """
+        extra = normalize_reformulations(query, queries)
+        if not extra:
+            return await self.recall_with_plan(
+                scope,
+                query,
+                limit=limit,
+                hidden_memory_ids=hidden_memory_ids,
+                kind=kind,
+                reference_time=reference_time,
+                abstention=abstention,
+            )
+        per_query_limit = min(max(limit * 3, limit), 100)
+        responses: list[PlannedRetrievalResponse] = []
+        for text in (query, *extra):
+            responses.append(
+                await self.recall_with_plan(
+                    scope,
+                    text,
+                    limit=per_query_limit,
+                    hidden_memory_ids=hidden_memory_ids,
+                    kind=kind,
+                    reference_time=reference_time,
+                    abstention=abstention,
+                )
+            )
+        primary = responses[0]
+        answering = [r for r in responses if not r.abstained]
+        candidate_count = sum(r.candidate_count for r in responses)
+        if not answering:
+            fused_response = PlannedRetrievalResponse(
+                results=primary.results[:limit],
+                plan=primary.plan,
+                abstained=True,
+                abstention=primary.abstention,
+                fts_backend=primary.fts_backend,
+                candidate_count=candidate_count,
+                ppr_hits=primary.ppr_hits,
+            )
+        else:
+            lead = answering[0]
+            fused_response = PlannedRetrievalResponse(
+                results=fuse_ranked_lists([r.results for r in answering], limit=limit),
+                plan=primary.plan,
+                abstained=False,
+                abstention=lead.abstention,
+                fts_backend=primary.fts_backend,
+                candidate_count=candidate_count,
+                ppr_hits=primary.ppr_hits,
+            )
+        self._last_retrieval_observability = RetrievalObservability(
+            candidate_count=candidate_count,
+            scoring_version=SCORING_VERSION,
+            abstained=fused_response.abstained,
+            abstention_reason=fused_response.abstention.reason,
+            intent=primary.plan.intent,
+            ppr_used=any(bool(r.ppr_hits) for r in responses),
+            fts_backend=primary.fts_backend,
+        )
+        return fused_response
+
     async def recall(
         self,
         scope: MemoryScope,
@@ -1036,7 +1121,16 @@ class HybridMemoryRuntime:
         return record
 
     async def apply(self, plan: CognitivePlan | ValidatedPlan) -> PlanApplyReceipt:
-        """Freshly validate and atomically apply a remember-only cognitive plan."""
+        """Freshly validate and apply a remember-only cognitive plan.
+
+        The memories are written in one store transaction; the ``derived_from``
+        lineage edges for proposals that name sources are then written in a
+        second, short transaction (the store API has no "write memories and
+        relations" primitive). A lineage failure therefore raises after the
+        memories committed: the receipt is not returned, and a retry with the
+        same plan inserts the proposals again because they carry no idempotency
+        key. Re-validate against the store before retrying.
+        """
         validated_plan = _freshly_validate(self._scope, plan)
         records = await self._memory.remember_many_with_active_sources(
             _plan_writes(validated_plan),
@@ -1226,6 +1320,32 @@ class SyncHybridMemoryRuntime:
                 reference_time=reference_time,
                 utility_scores=utility_scores,
                 utility_weight=utility_weight,
+                abstention=abstention,
+            )
+        )
+
+    def recall_multi_query(
+        self,
+        scope: MemoryScope,
+        query: str,
+        *,
+        queries: Sequence[str] | None = None,
+        limit: int = 10,
+        hidden_memory_ids: AbstractSet[str] | None = None,
+        kind: MemoryKind | None = None,
+        reference_time: datetime | None = None,
+        abstention: AbstentionConfig | None = None,
+    ) -> PlannedRetrievalResponse:
+        """Sync facade for :meth:`HybridMemoryRuntime.recall_multi_query`."""
+        return self._memory._run(
+            lambda: self._runtime.recall_multi_query(
+                scope,
+                query,
+                queries=queries,
+                limit=limit,
+                hidden_memory_ids=hidden_memory_ids,
+                kind=kind,
+                reference_time=reference_time,
                 abstention=abstention,
             )
         )

@@ -179,7 +179,11 @@ class TestUntrustedHardening:
         )
         bp_out = escape_untrusted_line(bp_text)
         assert bp_out.count(BREAKPOINT_PLACEHOLDER) == 2
-        assert "<!-- normal comment -->" in bp_out
+        # Stored text may not open or close an HTML comment at all: a bare
+        # opener would swallow the host's own closing marker and framing.
+        assert "<!-- normal comment -->" not in bp_out
+        assert "<!--" not in bp_out and "-->" not in bp_out
+        assert "<\\!-- normal comment --\\>" in bp_out
 
         # Linear-time safety on adversarial unclosed comments
         start = time.perf_counter()

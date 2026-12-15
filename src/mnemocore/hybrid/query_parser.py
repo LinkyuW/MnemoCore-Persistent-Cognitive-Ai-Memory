@@ -419,16 +419,21 @@ def parse_temporal_query(
             break
         count = int(m.group("count"))
         unit = m.group("unit").casefold().rstrip("s")
-        if count >= 1:
-            if unit == "day":
-                start_dt = _safe_subtract_timedelta(ref, timedelta(days=count))
-            elif unit == "week":
-                start_dt = _safe_subtract_timedelta(ref, timedelta(weeks=count))
-            elif unit == "month":
-                start_dt = _subtract_months(ref, count)
-            else:
-                start_dt = _subtract_months(ref, count * 12)
-            candidates.append((80, 0.90, m.span(), m.group(0), ref, start_dt, ref))
+        if unit == "day":
+            start_dt = _safe_subtract_timedelta(ref, timedelta(days=count))
+        elif unit == "week":
+            start_dt = _safe_subtract_timedelta(ref, timedelta(weeks=count))
+        elif unit == "month":
+            start_dt = _subtract_months(ref, count)
+        else:
+            start_dt = _subtract_months(ref, count * 12)
+        if start_dt >= ref:
+            # "last 0 days" means the reference day so far (like "0 days ago"),
+            # and the phrase is still stripped from the lexical query.
+            start_dt = ref.replace(hour=0, minute=0, second=0, microsecond=0)
+            if start_dt >= ref:
+                start_dt = _safe_subtract_timedelta(ref, timedelta(microseconds=1))
+        candidates.append((80, 0.90, m.span(), m.group(0), ref, start_dt, ref))
 
     # 8. Relative offset ago: "3 days ago" / "3650 years ago"
     for idx_m, m in enumerate(_N_UNITS_AGO_RE.finditer(query)):
@@ -436,27 +441,28 @@ def parse_temporal_query(
             break
         count = int(m.group("count"))
         unit = m.group("unit").casefold().rstrip("s")
-        if count >= 1:
-            if unit == "day":
-                anchor = _safe_subtract_timedelta(ref, timedelta(days=count))
-            elif unit == "week":
-                anchor = _safe_subtract_timedelta(ref, timedelta(weeks=count))
-            elif unit == "month":
-                anchor = _subtract_months(ref, count)
-            else:
-                anchor = _subtract_months(ref, count * 12)
-            anchor_day = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
-            candidates.append(
-                (
-                    75,
-                    0.88,
-                    m.span(),
-                    m.group(0),
-                    anchor,
-                    anchor_day,
-                    _safe_add_timedelta(anchor_day, timedelta(days=1)),
-                )
+        # `count == 0` ("0 days ago") means the reference day itself; the
+        # span is still stripped from the lexical query.
+        if unit == "day":
+            anchor = _safe_subtract_timedelta(ref, timedelta(days=count))
+        elif unit == "week":
+            anchor = _safe_subtract_timedelta(ref, timedelta(weeks=count))
+        elif unit == "month":
+            anchor = _subtract_months(ref, count)
+        else:
+            anchor = _subtract_months(ref, count * 12)
+        anchor_day = anchor.replace(hour=0, minute=0, second=0, microsecond=0)
+        candidates.append(
+            (
+                75,
+                0.88,
+                m.span(),
+                m.group(0),
+                anchor,
+                anchor_day,
+                _safe_add_timedelta(anchor_day, timedelta(days=1)),
             )
+        )
 
     # 9. Named relative period: "last week" / "last month" / "last year"
     for idx_m, m in enumerate(_LAST_PERIOD_RE.finditer(query)):
@@ -567,8 +573,9 @@ def parse_temporal_query(
     # highest-priority, highest-confidence match (breaking ties left-to-right
     # in the query). When the intersection of two phrases is strictly disjoint
     # (start > end), the extra phrase is skipped so the primary window stays
-    # intact. When the intersection degenerates to a single point
-    # (start == end, e.g. "since X before X"), the upper bound is explicitly
+    # intact. When the intersection degenerates to a single point (start ==
+    # end, e.g. "since X before X", or two half-open windows that only
+    # *touch* such as "yesterday today"), the upper bound is explicitly
     # clamped one microsecond past the lower bound so the half-open window
     # [window_start, window_end) is never empty, mirroring the equal-timestamp
     # "between" handling above. After combining, valid_at is clamped into

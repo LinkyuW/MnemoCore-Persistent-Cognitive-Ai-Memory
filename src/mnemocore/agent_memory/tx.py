@@ -74,4 +74,13 @@ def write_tx(
             except sqlite3.Error:
                 pass
         raise
+    # The same abort can happen *without* an exception reaching us (the block
+    # handled it itself).  The enclosing transaction, including writes made
+    # before this savepoint, is then gone, and anything the caller runs next
+    # would autocommit outside it.  Fail closed instead of reporting success.
+    if not conn.in_transaction:
+        raise sqlite3.OperationalError(
+            f"transaction was aborted inside savepoint {savepoint}; "
+            "earlier writes of the enclosing transaction were rolled back"
+        )
     conn.execute(f"RELEASE SAVEPOINT {savepoint}")

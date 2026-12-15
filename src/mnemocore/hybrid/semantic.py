@@ -11,8 +11,10 @@ with :class:`ScopedEmbeddingCache`, or opt into local ONNX embeddings with
 from __future__ import annotations
 
 import hashlib
+import itertools
 import math
 import threading
+import weakref
 from collections import OrderedDict
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass
@@ -36,6 +38,32 @@ def _has_stable_embedder_identity(embedder: SemanticEmbedder | None) -> bool:
     return isinstance(model_name, str) and bool(model_name.strip())
 
 
+# Process-local identity tags for embedders that expose no ``model_name``.
+# ``id()`` must never key a long-lived cache: CPython reuses heap addresses, so
+# a freshly created embedder can inherit a dead instance's address and be served
+# the previous model's vectors. A monotonically increasing per-object tag, kept
+# alive as long as the object is, makes every live instance distinct and never
+# re-issued.
+_EMBEDDER_TAGS: "weakref.WeakKeyDictionary[Any, int]" = weakref.WeakKeyDictionary()
+_EMBEDDER_TAG_COUNTER = itertools.count(1)
+_EMBEDDER_TAG_LOCK = threading.Lock()
+
+
+def _instance_tag(instance: Any) -> str:
+    """Return a never-reused process-local tag for one live object."""
+    try:
+        with _EMBEDDER_TAG_LOCK:
+            tag = _EMBEDDER_TAGS.get(instance)
+            if tag is None:
+                tag = next(_EMBEDDER_TAG_COUNTER)
+                _EMBEDDER_TAGS[instance] = tag
+        return f"#{tag}"
+    except TypeError:
+        # Not weak-referenceable (e.g. ``__slots__`` without ``__weakref__``):
+        # fall back to the heap address, which is stable per live object.
+        return f"at#{id(instance)}"
+
+
 def _embedder_identity(embedder: SemanticEmbedder | None) -> str:
     """Return a deterministic identity tag distinguishing embedding models/spaces."""
     if embedder is None:
@@ -46,8 +74,11 @@ def _embedder_identity(embedder: SemanticEmbedder | None) -> str:
     if isinstance(embedder, CallableEmbedder):
         fn = embedder._fn
         fn_name = getattr(fn, "__qualname__", type(fn).__qualname__)
-        return f"CallableEmbedder:{fn_name}:{id(fn)}"
-    return f"{type(embedder).__module__}.{type(embedder).__qualname__}:{id(embedder)}"
+        return f"CallableEmbedder:{fn_name}:{_instance_tag(fn)}"
+    return (
+        f"{type(embedder).__module__}.{type(embedder).__qualname__}:"
+        f"{_instance_tag(embedder)}"
+    )
 
 
 def _content_sha256(content: str) -> str:

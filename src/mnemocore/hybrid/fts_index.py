@@ -18,18 +18,32 @@ import sqlite3
 import threading
 from collections import Counter
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from mnemocore.agent_memory import MemoryRecord, MemoryScope
+from mnemocore.agent_memory.recall_keywords import recall_keywords_of
 
 from .contracts import ExactScopeError
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _MAX_QUERY_TERMS = 64
 _FTS5_COLLAPSED_THRESHOLD = 1e-4
 _FTS5_COLLAPSED_FLOOR = 0.25
+# BM25 column weight of write-time recall keywords relative to the content
+# column (1.0). Keywords bridge vocabulary gaps but are a weaker signal than
+# the text itself, so a content match always outranks an equal keyword match.
+KEYWORD_COLUMN_WEIGHT = 0.5
+_CREATE_FTS_MEMORIES = """
+    CREATE VIRTUAL TABLE IF NOT EXISTS fts_memories
+    USING fts5(
+        memory_id UNINDEXED,
+        content,
+        keywords,
+        tokenize='unicode61'
+    )
+"""
 
 # Minimal generic English stop-words; intentionally preserves polarity/negation
 # tokens ("not", "no", "never", "always") so constraint queries stay accurate.
@@ -161,6 +175,26 @@ def _tokenize(text: str, stopwords: frozenset[str]) -> tuple[str, ...]:
     return filtered if filtered else raw
 
 
+def _keyword_text(record: MemoryRecord) -> str:
+    """Indexed keyword text for *record* (empty when it has none or invalid ones)."""
+    return " ".join(recall_keywords_of(record.metadata))
+
+
+def _calibrated_scores(magnitudes: list[float], top_score: float) -> list[float]:
+    """Scale BM25 magnitudes linearly below the top match.
+
+    ``m / (m + 1)`` saturates: two strong matches with magnitudes 8 and 16 map
+    to 0.89 and 0.94, so BM25's ranking signal nearly vanishes once it is
+    fused with the other channels.  The top match keeps its calibrated score
+    (abstention thresholds see the same value as before); every other match
+    gets ``top_score * m / m_top``, which preserves BM25's relative distances.
+    """
+    top_magnitude = magnitudes[0] if magnitudes else 0.0
+    if top_magnitude <= 0.0:
+        return [top_score for _ in magnitudes]
+    return [top_score * (magnitude / top_magnitude) for magnitude in magnitudes]
+
+
 def _normalize_bm25(positive_bm25: float) -> float:
     """Map a non-negative BM25 magnitude monotonically into ``[0.0, 1.0)``."""
     if positive_bm25 <= 0.0:
@@ -223,9 +257,10 @@ class ScopedFTSIndex:
         self._use_fts5 = want_fts5
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
-        # Fallback in-memory corpus: memory_id -> token frequency Counter
-        self._fallback_docs: dict[str, Counter[str]] = {}
-        self._fallback_lengths: dict[str, int] = {}
+        # Fallback in-memory corpus: memory_id -> weighted term frequency
+        # (content tokens count 1, keyword tokens KEYWORD_COLUMN_WEIGHT).
+        self._fallback_docs: dict[str, dict[str, float]] = {}
+        self._fallback_lengths: dict[str, float] = {}
         self._doc_count = 0
 
         if self._use_fts5:
@@ -291,16 +326,48 @@ class ScopedFTSIndex:
             if "fts_rowid" not in cols:
                 conn.execute("ALTER TABLE fts_docs ADD COLUMN fts_rowid INTEGER")
 
-            conn.execute("""
-                CREATE VIRTUAL TABLE IF NOT EXISTS fts_memories
-                USING fts5(
-                    memory_id UNINDEXED,
-                    content,
-                    tokenize='unicode61'
-                )
-                """)
+            existing = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE name = 'fts_memories'"
+            ).fetchone()
+            legacy_layout = existing is not None and "keywords" not in str(existing[0])
+            if legacy_layout:
+                self._migrate_keyword_column(conn)
+            else:
+                conn.execute(_CREATE_FTS_MEMORIES)
             count_row = conn.execute("SELECT COUNT(*) FROM fts_docs").fetchone()
             self._doc_count = int(count_row[0]) if count_row is not None else 0
+
+    @staticmethod
+    def _migrate_keyword_column(conn: sqlite3.Connection) -> None:
+        """Recreate a pre-keyword ``fts_memories`` and re-index it, atomically.
+
+        Runs in one explicit transaction (SQLite DDL is transactional), so a
+        crash leaves either the old layout, which is migrated again on the next
+        open, or the complete new one; never an empty index with stale rowids.
+        Keywords return on the owner's next ``rebuild()``/``upsert()``.
+        """
+        if conn.in_transaction:
+            conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+        try:
+            conn.execute("DROP TABLE fts_memories")
+            conn.execute(_CREATE_FTS_MEMORIES)
+            for memory_id, content in conn.execute(
+                "SELECT memory_id, content FROM fts_docs ORDER BY memory_id"
+            ).fetchall():
+                cur = conn.execute(
+                    "INSERT INTO fts_memories (memory_id, content, keywords) "
+                    "VALUES (?, ?, '')",
+                    (memory_id, content),
+                )
+                conn.execute(
+                    "UPDATE fts_docs SET fts_rowid = ? WHERE memory_id = ?",
+                    (cur.lastrowid, memory_id),
+                )
+            conn.execute("COMMIT")
+        except BaseException:
+            conn.execute("ROLLBACK")
+            raise
 
     def _check_scope(self, scope: MemoryScope) -> None:
         if not isinstance(scope, MemoryScope):
@@ -324,10 +391,11 @@ class ScopedFTSIndex:
         Duplicate record IDs are deduplicated deterministically by keeping the
         latest record for each ID.
         """
-        deduped: dict[str, MemoryRecord] = {}
+        validated: list[MemoryRecord] = []
         for record in records:
             self._check_record(record)
-            deduped[record.id] = record
+            validated.append(record)
+        deduped = dedupe_latest_revisions(validated)
         materialized = tuple(
             r for r in deduped.values() if is_retrievable(r, historical=historical)
         )
@@ -341,8 +409,9 @@ class ScopedFTSIndex:
                     doc_rows: list[tuple[str, str, int | None]] = []
                     for record in materialized:
                         cur = conn.execute(
-                            "INSERT INTO fts_memories (memory_id, content) VALUES (?, ?)",
-                            (record.id, record.content),
+                            "INSERT INTO fts_memories (memory_id, content, keywords) "
+                            "VALUES (?, ?, ?)",
+                            (record.id, record.content, _keyword_text(record)),
                         )
                         doc_rows.append((record.id, record.content, cur.lastrowid))
                     conn.executemany(
@@ -353,9 +422,7 @@ class ScopedFTSIndex:
                 self._fallback_docs.clear()
                 self._fallback_lengths.clear()
                 for record in materialized:
-                    tokens = _tokenize(record.content, self._stopwords)
-                    self._fallback_docs[record.id] = Counter(tokens)
-                    self._fallback_lengths[record.id] = len(tokens)
+                    self._index_fallback(record)
 
             self._doc_count = len(materialized)
             return self._doc_count
@@ -389,8 +456,9 @@ class ScopedFTSIndex:
                                 (record.id,),
                             )
                     cur = conn.execute(
-                        "INSERT INTO fts_memories (memory_id, content) VALUES (?, ?)",
-                        (record.id, record.content),
+                        "INSERT INTO fts_memories (memory_id, content, keywords) "
+                        "VALUES (?, ?, ?)",
+                        (record.id, record.content, _keyword_text(record)),
                     )
                     conn.execute(
                         "INSERT OR REPLACE INTO fts_docs (memory_id, content, fts_rowid) VALUES (?, ?, ?)",
@@ -401,9 +469,23 @@ class ScopedFTSIndex:
             else:
                 if record.id not in self._fallback_docs:
                     self._doc_count += 1
-                tokens = _tokenize(record.content, self._stopwords)
-                self._fallback_docs[record.id] = Counter(tokens)
-                self._fallback_lengths[record.id] = len(tokens)
+                self._index_fallback(record)
+
+    def _index_fallback(self, record: MemoryRecord) -> None:
+        """Index content tokens at weight 1 and keyword tokens at the keyword weight."""
+        content_tokens = _tokenize(record.content, self._stopwords)
+        weights: dict[str, float] = {
+            token: float(count) for token, count in Counter(content_tokens).items()
+        }
+        length = float(len(content_tokens))
+        keyword_text = _keyword_text(record)
+        if keyword_text:
+            keyword_tokens = _tokenize(keyword_text, self._stopwords)
+            for token in keyword_tokens:
+                weights[token] = weights.get(token, 0.0) + KEYWORD_COLUMN_WEIGHT
+            length += KEYWORD_COLUMN_WEIGHT * len(keyword_tokens)
+        self._fallback_docs[record.id] = weights
+        self._fallback_lengths[record.id] = length
 
     def delete(self, memory_id: str) -> None:
         """Remove a memory ID from the projection if present."""
@@ -479,13 +561,13 @@ class ScopedFTSIndex:
         )
         rows = conn.execute(
             """
-            SELECT memory_id, bm25(fts_memories) AS rank_score
+            SELECT memory_id, bm25(fts_memories, 0.0, 1.0, ?) AS rank_score
             FROM fts_memories
             WHERE fts_memories MATCH ?
             ORDER BY rank_score ASC, memory_id ASC
             LIMIT ?
             """,
-            (fts_expr, limit),
+            (KEYWORD_COLUMN_WEIGHT, fts_expr, limit),
         ).fetchall()
 
         matches: list[FTSMatch] = []
@@ -517,6 +599,14 @@ class ScopedFTSIndex:
                     rank=idx,
                 )
             )
+        if matches and -matches[0].bm25_raw >= _FTS5_COLLAPSED_THRESHOLD:
+            # Collapsed-IDF scoring (every match below the threshold) keeps its
+            # floor logic; otherwise rank by calibrated linear BM25.
+            magnitudes = [max(0.0, -match.bm25_raw) for match in matches]
+            scaled = _calibrated_scores(magnitudes, matches[0].score)
+            matches = [
+                replace(match, score=score) for match, score in zip(matches, scaled)
+            ]
         return tuple(matches)
 
     def _search_fallback(
@@ -559,17 +649,22 @@ class ScopedFTSIndex:
                 scored.append((bm25_val, memory_id))
 
         scored.sort(key=lambda item: (-item[0], item[1]))
-        matches: list[FTSMatch] = []
-        for idx, (bm25_val, memory_id) in enumerate(scored[:limit], start=1):
-            matches.append(
-                FTSMatch(
-                    memory_id=memory_id,
-                    bm25_raw=-bm25_val,
-                    score=_normalize_bm25(bm25_val),
-                    rank=idx,
-                )
+        top_hits = scored[:limit]
+        scaled = _calibrated_scores(
+            [bm25_val for bm25_val, _ in top_hits],
+            _normalize_bm25(top_hits[0][0]) if top_hits else 0.0,
+        )
+        return tuple(
+            FTSMatch(
+                memory_id=memory_id,
+                bm25_raw=-bm25_val,
+                score=score,
+                rank=idx,
             )
-        return tuple(matches)
+            for idx, ((bm25_val, memory_id), score) in enumerate(
+                zip(top_hits, scaled), start=1
+            )
+        )
 
     def close(self) -> None:
         with self._lock:

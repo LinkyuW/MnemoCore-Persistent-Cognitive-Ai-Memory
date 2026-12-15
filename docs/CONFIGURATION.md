@@ -1,6 +1,6 @@
-# MnemoCore Configuration — v6.2.0
+# MnemoCore Configuration — v7.0.0
 
-MnemoCore v6.2.0 uses **typed Python dataclasses** and **explicit CLI / MCP flags**. There is no required external daemon config file, Redis/Qdrant connection string, or external API key. The one optional exception is the opt-in dreamer (see [DREAM.md](DREAM.md)), which is off by default and can call an LLM provider (a local Ollama daemon, or a hosted OpenAI-compatible endpoint that needs `OPENAI_API_KEY`) only when you explicitly enable it. See [Environment variables](#environment-variables) for everything the code reads from the environment.
+MnemoCore v7.0.0 uses **typed Python dataclasses** and **explicit CLI / MCP flags**. There is no required external daemon config file, Redis/Qdrant connection string, or external API key. The one optional exception is the opt-in dreamer (see [DREAM.md](DREAM.md)), which is off by default and can call an LLM provider (a local Ollama daemon, or a hosted OpenAI-compatible endpoint that needs `OPENAI_API_KEY`) only when you explicitly enable it. See [Environment variables](#environment-variables) for everything the code reads from the environment.
 
 ---
 
@@ -154,7 +154,7 @@ There is **no `.env` loader**: nothing under `src/mnemocore` reads a `.env` file
 | `MNEMOCORE_DREAM_MAX_CLUSTERS` | `DreamSettings.from_env()` | Maximum clusters per plan (default `200`). |
 | `MNEMOCORE_DREAM_BATCH_SIZE` | `DreamSettings.from_env()` | Clusters per batch (default `16`). |
 | `MNEMOCORE_DREAM_INCLUDE_SUPERSEDED` | `DreamSettings.from_env()` | Also consider `SUPERSEDED` records as candidates (default off). |
-| `MNEMOCORE_DREAM_ALLOW_WRITE` | `DreamSettings.from_env()` | Parsed into `DreamSettings.allow_write` (default off). Reserved: nothing in 6.2.0 writes consolidated memories. |
+| `MNEMOCORE_DREAM_ALLOW_WRITE` | `DreamSettings.from_env()` | Parsed into `DreamSettings.allow_write` (default off). Reserved: nothing in 7.0.0 writes consolidated memories. |
 | `OPENAI_API_KEY` | `OpenAICompatibleDreamer` | API key for the `openai-compat` dream provider, read when a request is made and no `api_key` was passed to `build_dreamer()` / `OpenAICompatibleDreamer`. Never read unless that provider is actually used. |
 | *(name you choose)* | `mnemocore-v3 export` / `import --signing-key-env VAR` | Holds the HMAC-SHA256 bundle signing key. The docs use `MNEMOCORE_BUNDLE_KEY` by convention; the CLI fails if the named variable is unset or empty. |
 
