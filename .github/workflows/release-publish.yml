@@ -38,19 +38,15 @@ jobs:
           test "${GITHUB_REF_NAME}" = "v${version}"
           echo "value=${version}" >> "$GITHUB_OUTPUT"
 
-      - name: Run AgentMemory release smoke
-        env:
-          PYTHONPATH: src
-        run: python scripts/ops/agent_memory_release_smoke.py
-
+      # tests/deployment includes the AgentMemory release smoke
+      # (scripts/ops/agent_memory_release_smoke.py) and the pipeline contracts.
       - name: Run AgentMemory and Hybrid v3 release test suite
         run: |
           python -m pytest tests/agent_memory tests/integrations \
             tests/hybrid tests/api \
+            tests/deployment \
             tests/test_version_contract.py \
             tests/test_binary_hdv_properties.py \
-            tests/deployment/test_agent_memory_release_smoke.py \
-            tests/deployment/test_release_automation_contracts.py \
             benchmarks/test_agent_memory_baseline.py -q
 
       - name: Build and validate distributions
