@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import uuid4
 
+from ._util import format_utc_micro
 from .errors import (
     MemoryConflictError,
     MemoryNotFoundError,
@@ -650,9 +651,7 @@ def physically_erase(
             retained_count = int(retained_row[0]) if retained_row is not None else 0
             erased_ids = tuple(sorted(erased))
             erased_at = utc_now()
-            erased_at_str = erased_at.isoformat(timespec="microseconds").replace(
-                "+00:00", "Z"
-            )
+            erased_at_str = format_utc_micro(erased_at)
             journal_entry = append_journal_entry(
                 rewritten,
                 scope_key=scope_key,

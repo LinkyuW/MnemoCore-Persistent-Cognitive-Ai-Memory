@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 from uuid import uuid4
 
+from ._util import key_to_bytes
 from .admission import AdmissionConfig, AdmissionFilter
 from .blocks import (
     _ensure_blocks_table,
@@ -578,20 +579,8 @@ def _export_utility(
     return utility_rows, context_rows, model_decisions
 
 
-def _normalize_signing_key(signing_key: bytes | str) -> bytes:
-    if isinstance(signing_key, str):
-        key_bytes = signing_key.encode("utf-8")
-    elif isinstance(signing_key, (bytes, bytearray)):
-        key_bytes = bytes(signing_key)
-    else:
-        raise BundleError("signing_key must be bytes or str")
-    if not key_bytes:
-        raise BundleError("signing_key must not be empty")
-    return key_bytes
-
-
 def _compute_bundle_hmac(body: Mapping[str, Any], signing_key: bytes | str) -> str:
-    key_bytes = _normalize_signing_key(signing_key)
+    key_bytes = key_to_bytes(signing_key, "signing_key", BundleError, "bytes or str")
     canonical_body = canonical_dumps(body).encode("utf-8")
     return hmac.new(key_bytes, canonical_body, hashlib.sha256).hexdigest()
 

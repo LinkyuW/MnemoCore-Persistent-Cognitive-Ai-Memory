@@ -31,6 +31,7 @@ from .admission import AdmissionFilter
 from .canonical import canonical_sha256
 from .client import AgentMemory
 from .context import estimate_tokens
+from ._util import is_positive_int
 from .errors import (
     MemoryConflictError,
     MemoryNotFoundError,
@@ -89,10 +90,6 @@ _FINDING_ALLOWED_KEYS = frozenset(
     {"type", "finding_type", "evidence_ids", "summary", "suggestion"}
 )
 _LIST_PAGE_SIZE = 1000
-
-
-def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _normalize_utc(value: datetime) -> datetime:
@@ -185,7 +182,7 @@ class ReviewBudget:
             "max_reviews_per_session",
             "batch_ttl_seconds",
         ):
-            if not _is_positive_int(getattr(self, field_name)):
+            if not is_positive_int(getattr(self, field_name)):
                 raise ValidationError(f"{field_name} must be a positive integer")
 
     def to_dict(self) -> dict[str, Any]:

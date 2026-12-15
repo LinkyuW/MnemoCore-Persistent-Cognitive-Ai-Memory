@@ -17,10 +17,11 @@ import sqlite3
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from enum import Enum
 from typing import Any
 
+from ._util import format_utc_micro
 from .checks import CheckVerdict
 from .errors import MemoryNotFoundError, ValidationError
 from .models import MemoryScope, utc_now
@@ -70,12 +71,7 @@ def _normalize_key(value: str | None) -> str:
 
 
 def _utc_iso() -> str:
-    return (
-        utc_now()
-        .astimezone(timezone.utc)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
+    return format_utc_micro(utc_now())
 
 
 def _parse_utc_iso(value: Any, name: str) -> str:
@@ -91,11 +87,7 @@ def _parse_utc_iso(value: Any, name: str) -> str:
     if parsed.tzinfo is None or parsed.utcoffset() is None:
         raise ValidationError(f"{name} must be a timezone-aware ISO-8601 string")
     try:
-        return (
-            parsed.astimezone(timezone.utc)
-            .isoformat(timespec="microseconds")
-            .replace("+00:00", "Z")
-        )
+        return format_utc_micro(parsed)
     except (ValueError, OverflowError) as error:
         raise ValidationError(
             f"{name} must be a valid timezone-aware ISO-8601 string"
