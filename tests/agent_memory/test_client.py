@@ -17,9 +17,7 @@ from mnemocore.agent_memory import (
     MemoryScope,
     MemorySession,
     MemoryStatus,
-    MemoryWrite,
     ScopeError,
-    StorageError,
     SyncAgentMemory,
     SyncMemorySession,
     ValidationError,
@@ -72,48 +70,6 @@ def test_public_callable_name_sets_have_async_sync_parity(
 def test_client_lifecycle_name_differences_are_explicit(async_name, sync_name):
     assert callable(getattr(AgentMemory, async_name))
     assert callable(getattr(SyncAgentMemory, sync_name))
-
-
-@pytest.mark.asyncio
-async def test_list_preserves_legacy_store_call_shape_without_paging():
-    class LegacyStore:
-        def __init__(self):
-            self.calls = []
-
-        async def list(
-            self, scope, *, kind=None, status=MemoryStatus.ACTIVE, limit=100
-        ):
-            self.calls.append((scope, kind, status, limit))
-            return []
-
-    scope = MemoryScope(user_id="robin", agent_id="codex", project_id="mnemocore")
-    store = LegacyStore()
-
-    assert await AgentMemory(store, scope).list() == []
-    assert store.calls == [(scope, None, MemoryStatus.ACTIVE, 100)]
-
-
-@pytest.mark.asyncio
-async def test_atomic_source_checked_batch_rejects_a_store_without_that_capability():
-    class BatchOnlyStore:
-        def __init__(self):
-            self.remember_many_called = False
-
-        async def remember_many(self, scope, writes):
-            self.remember_many_called = True
-            return []
-
-    scope = MemoryScope(user_id="robin", agent_id="codex", project_id="mnemocore")
-    store = BatchOnlyStore()
-    memory = AgentMemory(store, scope)
-
-    with pytest.raises(StorageError, match="atomic active-source"):
-        await memory.remember_many_with_active_sources(
-            (MemoryWrite("safe write", MemoryKind.FACT, 0.8),),
-            source_memory_ids=("source-id",),
-        )
-
-    assert store.remember_many_called is False
 
 
 @pytest.mark.asyncio

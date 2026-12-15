@@ -13,6 +13,7 @@ from enum import Enum
 from types import MappingProxyType
 from typing import Any, Optional, TypeVar
 
+from ._util import reject_surrogates
 from .errors import ScopeError, ValidationError
 
 MAX_IDENTIFIER_LENGTH = 256
@@ -30,12 +31,7 @@ def utc_now() -> datetime:
 
 
 def _reject_surrogates(value: str, name: str) -> None:
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as error:
-        raise ValidationError(
-            f"{name} must not contain lone UTF-16 surrogates"
-        ) from error
+    reject_surrogates(value, "{} must not contain lone UTF-16 surrogates", name)
 
 
 def _normalize_identifier(

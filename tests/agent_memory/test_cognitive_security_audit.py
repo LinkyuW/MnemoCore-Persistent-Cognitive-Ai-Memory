@@ -14,6 +14,7 @@ import pytest
 
 import mnemocore
 import mnemocore.agent_memory as agent_memory_pkg
+import mnemocore.experimental as mnemocore_experimental
 from mnemocore.agent_memory.admission import (
     AdmissionConfig,
     AdmissionFilter,
@@ -474,11 +475,15 @@ class TestContextPackHardening:
             compile_context_pack("q", token_budget=50, results_by_level=[])  # type: ignore[arg-type]
         with pytest.raises(ValidationError, match="sequence"):
             compile_context_pack(
-                "q", token_budget=50, results_by_level={"semantic": "bad"}  # type: ignore[dict-item]
+                "q",
+                token_budget=50,
+                results_by_level={"semantic": "bad"},  # type: ignore[dict-item]
             )
         with pytest.raises(ValidationError, match="RecallResult"):
             compile_context_pack(
-                "q", token_budget=50, results_by_level={"semantic": ["not-a-result"]}  # type: ignore[list-item]
+                "q",
+                token_budget=50,
+                results_by_level={"semantic": ["not-a-result"]},  # type: ignore[list-item]
             )
 
         active = _record("a1", "Active fact")
@@ -1133,8 +1138,10 @@ class TestClientAndExportsHardening:
         assert store.block_kwargs["owner_agent_id"] == "a1"
         assert store.block_kwargs["caller_agent_id"] == "a1"
 
-    def test_contextual_utility_score_exported_at_both_levels(self) -> None:
+    def test_contextual_utility_score_is_experimental(self) -> None:
         assert "ContextualUtilityScore" in agent_memory_pkg.__all__
-        assert "ContextualUtilityScore" in mnemocore.__all__
+        assert "ContextualUtilityScore" not in mnemocore.__all__
         assert agent_memory_pkg.ContextualUtilityScore is ContextualUtilityScore
-        assert mnemocore.ContextualUtilityScore is ContextualUtilityScore
+        assert mnemocore_experimental.ContextualUtilityScore is ContextualUtilityScore
+        with pytest.warns(DeprecationWarning, match="mnemocore.experimental"):
+            assert mnemocore.ContextualUtilityScore is ContextualUtilityScore

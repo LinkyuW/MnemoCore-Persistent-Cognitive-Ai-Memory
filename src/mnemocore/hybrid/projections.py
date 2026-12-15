@@ -1,4 +1,7 @@
-"""Ephemeral deterministic projections rebuilt from exact-scope memory records."""
+"""Ephemeral deterministic projections rebuilt from exact-scope memory records.
+
+Experimental: no shipped surface calls this; it may change or be removed in any minor release (see ``mnemocore.experimental``).
+"""
 
 from __future__ import annotations
 

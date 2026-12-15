@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import builtins
-import inspect
 import threading
 from collections.abc import Callable, Coroutine, Iterable, Mapping, Sequence
 from pathlib import Path
@@ -17,9 +16,7 @@ from .erasure import ErasureReceipt
 from .errors import (
     AgentMemoryError,
     ClosedStoreError,
-    MemoryNotFoundError,
     ScopeError,
-    StorageError,
     ValidationError,
 )
 from .hashchain import ChainVerificationResult, CommitmentVerificationResult
@@ -37,9 +34,8 @@ from .models import (
 from .provenance import (
     DownstreamBlastRadius,
     SourceTrust,
-    compute_blast_radius,
 )
-from .sqlite_store import SQLiteMemoryStore, _with_conn
+from .sqlite_store import SQLiteMemoryStore
 from .store import MemoryStore, MemoryWrite
 from .utility import OutcomeSource, PrunePolicy, UtilityStats
 
@@ -48,18 +44,6 @@ if TYPE_CHECKING:
     from .portable import ImportReport
 
 _T = TypeVar("_T")
-
-
-def _callable_accepts_kwarg(fn: Any, param_name: str) -> bool:
-    if not callable(fn):
-        return False
-    try:
-        params = inspect.signature(fn).parameters
-    except (TypeError, ValueError):
-        return False
-    if param_name in params:
-        return True
-    return any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
 
 
 def _reject_caller_supplied_provenance(
@@ -132,33 +116,6 @@ class AgentMemory:
         self._store = store
         self._scope = scope
         self._closed = False
-        self._store_get_supports_quarantined = _callable_accepts_kwarg(
-            getattr(store, "get", None), "include_quarantined"
-        )
-        upsert_op = getattr(store, "upsert_block", None)
-        self._store_upsert_block_supports_owner = _callable_accepts_kwarg(
-            upsert_op, "owner_agent_id"
-        )
-        self._store_upsert_block_supports_caller = _callable_accepts_kwarg(
-            upsert_op, "caller_agent_id"
-        )
-        self._store_append_block_supports_caller = _callable_accepts_kwarg(
-            getattr(store, "append_block", None), "caller_agent_id"
-        )
-        self._store_replace_block_supports_caller = _callable_accepts_kwarg(
-            getattr(store, "replace_block", None), "caller_agent_id"
-        )
-        self._store_delete_block_supports_caller = _callable_accepts_kwarg(
-            getattr(store, "delete_block", None), "caller_agent_id"
-        )
-        export_op = getattr(store, "export_bundle", None)
-        self._store_export_bundle_supports_extended = _callable_accepts_kwarg(
-            export_op, "allow_secrets"
-        ) and _callable_accepts_kwarg(export_op, "signing_key")
-        import_op = getattr(store, "import_bundle", None)
-        self._store_import_bundle_supports_extended = _callable_accepts_kwarg(
-            import_op, "allow_rescope"
-        ) and _callable_accepts_kwarg(import_op, "signing_key")
 
     @classmethod
     async def open(cls, path: str | Path, *, scope: MemoryScope) -> AgentMemory:
@@ -171,13 +128,6 @@ class AgentMemory:
     def _ensure_open(self) -> None:
         if self._closed:
             raise ClosedStoreError("Agent memory store is closed")
-
-    def _require_store_method(self, name: str, label: str) -> Callable[..., Any]:
-        self._ensure_open()
-        operation = getattr(self._store, name, None)
-        if not callable(operation):
-            raise StorageError(f"memory store does not support {label}")
-        return operation
 
     async def remember(
         self,
@@ -219,24 +169,14 @@ class AgentMemory:
         *,
         source_memory_ids: Sequence[str],
     ) -> builtins.list[MemoryRecord]:
-        """Atomically require active exact-scope sources before a batch write.
-
-        Stores without this explicit capability are rejected rather than using
-        a check-then-write fallback that could violate cognitive provenance.
-        """
+        """Atomically require active exact-scope sources before a batch write."""
         self._ensure_open()
         materialized = _materialize_writes(
             writes, operation="remember_many_with_active_sources"
         )
-        operation = getattr(self._store, "remember_many_with_active_sources", None)
-        if not callable(operation):
-            raise StorageError(
-                "memory store does not support atomic active-source batch writes"
-            )
-        result: builtins.list[MemoryRecord] = await operation(
+        return await self._store.remember_many_with_active_sources(
             self._scope, materialized, source_memory_ids=source_memory_ids
         )
-        return result
 
     async def recall(
         self,
@@ -312,23 +252,12 @@ class AgentMemory:
         include_quarantined: bool = False,
     ) -> MemoryRecord:
         self._ensure_open()
-        if self._store_get_supports_quarantined:
-            return await self._store.get(
-                self._scope,
-                memory_id,
-                include_forgotten=include_forgotten,
-                include_quarantined=include_quarantined,
-            )
-        record = await self._store.get(
+        return await self._store.get(
             self._scope,
             memory_id,
             include_forgotten=include_forgotten,
+            include_quarantined=include_quarantined,
         )
-        if not include_quarantined and record.status is MemoryStatus.QUARANTINED:
-            raise MemoryNotFoundError(
-                f"Memory {memory_id!r} was not found in this scope"
-            )
-        return record
 
     async def compile_context(
         self,
@@ -356,13 +285,6 @@ class AgentMemory:
         offset: int = 0,
     ) -> builtins.list[MemoryRecord]:
         self._ensure_open()
-        if type(offset) is int and offset == 0:
-            return await self._store.list(
-                self._scope,
-                kind=kind,
-                status=status,
-                limit=limit,
-            )
         return await self._store.list(
             self._scope,
             kind=kind,
@@ -391,9 +313,8 @@ class AgentMemory:
         reason: str,
     ) -> MemoryRecord:
         """Quarantine an active memory so it cannot be retrieved or used as a source."""
-        operation = self._require_store_method("quarantine", "memory quarantine")
-        result: MemoryRecord = await operation(self._scope, memory_id, reason=reason)
-        return result
+        self._ensure_open()
+        return await self._store.quarantine(self._scope, memory_id, reason=reason)
 
     async def restore(
         self,
@@ -402,9 +323,8 @@ class AgentMemory:
         reason: Optional[str] = None,
     ) -> MemoryRecord:
         """Restore a quarantined memory back to active status."""
-        operation = self._require_store_method("restore", "memory restoration")
-        result: MemoryRecord = await operation(self._scope, memory_id, reason=reason)
-        return result
+        self._ensure_open()
+        return await self._store.restore(self._scope, memory_id, reason=reason)
 
     async def remember_derived(
         self,
@@ -422,52 +342,23 @@ class AgentMemory:
         """Persist a derived memory with monotonic provenance and source caveats."""
         self._ensure_open()
         _reject_caller_supplied_provenance(metadata, operation="remember_derived")
-        operation = getattr(self._store, "remember_derived", None)
-        if callable(operation):
-            result: MemoryRecord = await operation(
-                self._scope,
-                content,
-                source_memory_ids=source_memory_ids,
-                kind=kind,
-                requested_trust=requested_trust,
-                origin=origin,
-                caveats=caveats,
-                metadata=metadata,
-                confidence=confidence,
-                idempotency_key=idempotency_key,
-            )
-            return result
-
-        # Fail closed: remember() rejects caller-supplied provenance, so a
-        # check-then-write fallback here could not mint derived provenance and
-        # is rejected instead of silently weakening trust.
-        raise StorageError(
-            "memory store does not support remember_derived; derived provenance "
-            "cannot be minted through remember()"
+        return await self._store.remember_derived(
+            self._scope,
+            content,
+            source_memory_ids=source_memory_ids,
+            kind=kind,
+            requested_trust=requested_trust,
+            origin=origin,
+            caveats=caveats,
+            metadata=metadata,
+            confidence=confidence,
+            idempotency_key=idempotency_key,
         )
 
     async def trace_downstream(self, memory_id: str) -> DownstreamBlastRadius:
         """Trace all memories in this scope transitively derived from ``memory_id``."""
         self._ensure_open()
-        operation = getattr(self._store, "trace_downstream", None)
-        if callable(operation):
-            result: DownstreamBlastRadius = await operation(self._scope, memory_id)
-            return result
-
-        all_records: builtins.list[MemoryRecord] = []
-        for status in MemoryStatus:
-            offset = 0
-            while True:
-                batch = await self.list(status=status, limit=1000, offset=offset)
-                all_records.extend(batch)
-                if len(batch) < 1000:
-                    break
-                offset += len(batch)
-        if not any(rec.id == memory_id for rec in all_records):
-            raise MemoryNotFoundError(
-                f"Memory {memory_id!r} was not found in this scope"
-            )
-        return compute_blast_radius(memory_id, all_records)
+        return await self._store.trace_downstream(self._scope, memory_id)
 
     async def rebuild(self) -> int:
         """Repair this exact scope's projections from its immutable ledger."""
@@ -481,13 +372,8 @@ class AgentMemory:
         cascade: bool = False,
     ) -> ErasureReceipt:
         """Physically erase selected memories in this exact scope."""
-        operation = self._require_store_method("erase", "physical erasure")
-        result: ErasureReceipt = await operation(
-            self._scope,
-            memory_ids,
-            cascade=cascade,
-        )
-        return result
+        self._ensure_open()
+        return await self._store.erase(self._scope, memory_ids, cascade=cascade)
 
     async def upsert_block(
         self,
@@ -500,33 +386,25 @@ class AgentMemory:
         owner_agent_id: str | None = None,
         caller_agent_id: str | None = None,
     ) -> MemoryBlock:
-        operation = self._require_store_method("upsert_block", "pinned memory blocks")
-        kwargs: dict[str, Any] = {
-            "description": description,
-            "char_limit": char_limit,
-            "read_only": read_only,
-        }
-        if owner_agent_id is not None or self._store_upsert_block_supports_owner:
-            kwargs["owner_agent_id"] = owner_agent_id
-        if caller_agent_id is not None or self._store_upsert_block_supports_caller:
-            kwargs["caller_agent_id"] = caller_agent_id
-        result: MemoryBlock = await operation(
+        self._ensure_open()
+        return await self._store.upsert_block(
             self._scope,
             label,
             value,
-            **kwargs,
+            description=description,
+            char_limit=char_limit,
+            read_only=read_only,
+            owner_agent_id=owner_agent_id,
+            caller_agent_id=caller_agent_id,
         )
-        return result
 
     async def get_block(self, label: str) -> MemoryBlock | None:
-        operation = self._require_store_method("get_block", "pinned memory blocks")
-        result: MemoryBlock | None = await operation(self._scope, label)
-        return result
+        self._ensure_open()
+        return await self._store.get_block(self._scope, label)
 
     async def list_blocks(self) -> builtins.list[MemoryBlock]:
-        operation = self._require_store_method("list_blocks", "pinned memory blocks")
-        result: builtins.list[MemoryBlock] = await operation(self._scope)
-        return result
+        self._ensure_open()
+        return await self._store.list_blocks(self._scope)
 
     async def append_block(
         self,
@@ -537,20 +415,15 @@ class AgentMemory:
         expected_version: int | None = None,
         caller_agent_id: str | None = None,
     ) -> MemoryBlock:
-        operation = self._require_store_method("append_block", "pinned memory blocks")
-        kwargs: dict[str, Any] = {
-            "separator": separator,
-            "expected_version": expected_version,
-        }
-        if caller_agent_id is not None or self._store_append_block_supports_caller:
-            kwargs["caller_agent_id"] = caller_agent_id
-        result: MemoryBlock = await operation(
+        self._ensure_open()
+        return await self._store.append_block(
             self._scope,
             label,
             text,
-            **kwargs,
+            separator=separator,
+            expected_version=expected_version,
+            caller_agent_id=caller_agent_id,
         )
-        return result
 
     async def replace_block(
         self,
@@ -561,18 +434,15 @@ class AgentMemory:
         expected_version: int | None = None,
         caller_agent_id: str | None = None,
     ) -> MemoryBlock:
-        operation = self._require_store_method("replace_block", "pinned memory blocks")
-        kwargs: dict[str, Any] = {"expected_version": expected_version}
-        if caller_agent_id is not None or self._store_replace_block_supports_caller:
-            kwargs["caller_agent_id"] = caller_agent_id
-        result: MemoryBlock = await operation(
+        self._ensure_open()
+        return await self._store.replace_block(
             self._scope,
             label,
             old_text,
             new_text,
-            **kwargs,
+            expected_version=expected_version,
+            caller_agent_id=caller_agent_id,
         )
-        return result
 
     async def delete_block(
         self,
@@ -580,33 +450,22 @@ class AgentMemory:
         *,
         caller_agent_id: str | None = None,
     ) -> bool:
-        operation = self._require_store_method("delete_block", "pinned memory blocks")
-        if caller_agent_id is not None or self._store_delete_block_supports_caller:
-            result: bool = await operation(
-                self._scope, label, caller_agent_id=caller_agent_id
-            )
-            return result
-        result = await operation(self._scope, label)
-        return result
+        self._ensure_open()
+        return await self._store.delete_block(
+            self._scope, label, caller_agent_id=caller_agent_id
+        )
 
     async def verify_chain(self) -> ChainVerificationResult:
-        operation = self._require_store_method(
-            "verify_chain", "audit journal verification"
-        )
-        result: ChainVerificationResult = await operation(self._scope)
-        return result
+        self._ensure_open()
+        return await self._store.verify_chain(self._scope)
 
     async def verify_commitments(self) -> CommitmentVerificationResult:
-        operation = self._require_store_method(
-            "verify_commitments", "commitment verification"
-        )
-        result: CommitmentVerificationResult = await operation(self._scope)
-        return result
+        self._ensure_open()
+        return await self._store.verify_commitments(self._scope)
 
     async def manifest(self) -> StoreManifest:
-        operation = self._require_store_method("manifest", "store manifests")
-        result: StoreManifest = await operation(self._scope)
-        return result
+        self._ensure_open()
+        return await self._store.manifest(self._scope)
 
     async def export_bundle(
         self,
@@ -616,42 +475,13 @@ class AgentMemory:
         allow_secrets: bool = False,
         signing_key: bytes | str | None = None,
     ) -> dict[str, Any]:
-        operation = self._require_store_method(
-            "export_bundle", "portable bundle export"
-        )
-        if not allow_secrets and signing_key is None:
-            result: dict[str, Any] = await operation(
-                self._scope,
-                include_blocks=include_blocks,
-                include_utility=include_utility,
-            )
-            return result
-        if self._store_export_bundle_supports_extended:
-            result = await operation(
-                self._scope,
-                include_blocks=include_blocks,
-                include_utility=include_utility,
-                allow_secrets=allow_secrets,
-                signing_key=signing_key,
-            )
-            return result
-        if isinstance(self._store, SQLiteMemoryStore):
-            from .portable import export_bundle as _export_bundle
-
-            result = await self._store._run(
-                _with_conn,
-                lambda conn: _export_bundle(
-                    conn,
-                    self._scope,
-                    include_blocks=include_blocks,
-                    include_utility=include_utility,
-                    allow_secrets=allow_secrets,
-                    signing_key=signing_key,
-                ),
-            )
-            return result
-        raise StorageError(
-            "Configured store does not support allow_secrets or signing_key on export_bundle"
+        self._ensure_open()
+        return await self._store.export_bundle(
+            self._scope,
+            include_blocks=include_blocks,
+            include_utility=include_utility,
+            allow_secrets=allow_secrets,
+            signing_key=signing_key,
         )
 
     async def import_bundle(
@@ -664,61 +494,15 @@ class AgentMemory:
         signing_key: bytes | str | None = None,
         overwrite_blocks: bool = False,
     ) -> ImportReport:
-        operation = self._require_store_method(
-            "import_bundle", "portable bundle import"
-        )
-        accepts_overwrite = _callable_accepts_kwarg(operation, "overwrite_blocks")
-        if not allow_rescope and signing_key is None and not overwrite_blocks:
-            result: ImportReport = await operation(
-                self._scope,
-                bundle,
-                admission_filter=admission_filter,
-                trust_ledger=trust_ledger,
-            )
-            return result
-        if (
-            (not allow_rescope and signing_key is None)
-            or self._store_import_bundle_supports_extended
-        ) and (not overwrite_blocks or accepts_overwrite):
-            kwargs: dict[str, Any] = {
-                "admission_filter": admission_filter,
-                "trust_ledger": trust_ledger,
-            }
-            if allow_rescope or signing_key is not None:
-                kwargs["allow_rescope"] = allow_rescope
-                kwargs["signing_key"] = signing_key
-            if overwrite_blocks:
-                kwargs["overwrite_blocks"] = True
-            result = await operation(
-                self._scope,
-                bundle,
-                **kwargs,
-            )
-            return result
-        if isinstance(self._store, SQLiteMemoryStore):
-            from .portable import import_bundle as _import_bundle
-
-            result = await self._store._run(
-                _with_conn,
-                lambda conn: _import_bundle(
-                    conn,
-                    self._scope,
-                    bundle,
-                    admission_filter=admission_filter,
-                    trust_ledger=trust_ledger,
-                    allow_rescope=allow_rescope,
-                    signing_key=signing_key,
-                    journal_hmac_key=self._store._hmac_key,
-                    overwrite_blocks=overwrite_blocks,
-                ),
-            )
-            return result
-        if overwrite_blocks and not accepts_overwrite:
-            raise StorageError(
-                "Configured store does not support overwrite_blocks on import_bundle"
-            )
-        raise StorageError(
-            "Configured store does not support allow_rescope or signing_key on import_bundle"
+        self._ensure_open()
+        return await self._store.import_bundle(
+            self._scope,
+            bundle,
+            admission_filter=admission_filter,
+            trust_ledger=trust_ledger,
+            allow_rescope=allow_rescope,
+            signing_key=signing_key,
+            overwrite_blocks=overwrite_blocks,
         )
 
     async def record_outcome(
@@ -735,10 +519,8 @@ class AgentMemory:
         idempotency_key: str | None = None,
         policy: PrunePolicy | None = None,
     ) -> bool:
-        operation = self._require_store_method(
-            "record_outcome", "utility ledger outcomes"
-        )
-        result: bool = await operation(
+        self._ensure_open()
+        return await self._store.record_outcome(
             self._scope,
             memory_id,
             task_id,
@@ -751,12 +533,10 @@ class AgentMemory:
             idempotency_key=idempotency_key,
             policy=policy,
         )
-        return result
 
     async def utility_stats(self, memory_id: str) -> UtilityStats:
-        operation = self._require_store_method("utility_stats", "utility ledger stats")
-        result: UtilityStats = await operation(self._scope, memory_id)
-        return result
+        self._ensure_open()
+        return await self._store.utility_stats(self._scope, memory_id)
 
     async def hidden_for(
         self,
@@ -765,22 +545,18 @@ class AgentMemory:
         *,
         policy: PrunePolicy | None = None,
     ) -> set[str]:
-        operation = self._require_store_method("hidden_for", "per-model utility hiding")
-        result: set[str] = await operation(
-            self._scope,
-            model_id,
-            memory_ids,
-            policy=policy,
+        self._ensure_open()
+        return await self._store.hidden_for(
+            self._scope, model_id, memory_ids, policy=policy
         )
-        return result
 
     async def unretire(
         self,
         memory_id: str,
         model_id: str | None = None,
     ) -> None:
-        operation = self._require_store_method("unretire", "utility unretirement")
-        await operation(self._scope, memory_id, model_id)
+        self._ensure_open()
+        await self._store.unretire(self._scope, memory_id, model_id)
 
     async def start_session(
         self,
@@ -1335,9 +1111,6 @@ class MemorySession:
         self._store = store
         self._scope = scope
         self._parent = _parent
-        self._store_get_supports_quarantined = _callable_accepts_kwarg(
-            getattr(store, "get", None), "include_quarantined"
-        )
         self.goal = goal
         self.session_id = scope.session_id
         self._finished = False
@@ -1408,23 +1181,12 @@ class MemorySession:
         include_quarantined: bool = False,
     ) -> MemoryRecord:
         self._ensure_open()
-        if self._store_get_supports_quarantined:
-            return await self._store.get(
-                self._scope,
-                memory_id,
-                include_forgotten=include_forgotten,
-                include_quarantined=include_quarantined,
-            )
-        record = await self._store.get(
+        return await self._store.get(
             self._scope,
             memory_id,
             include_forgotten=include_forgotten,
+            include_quarantined=include_quarantined,
         )
-        if not include_quarantined and record.status is MemoryStatus.QUARANTINED:
-            raise MemoryNotFoundError(
-                f"Memory {memory_id!r} was not found in this scope"
-            )
-        return record
 
     async def compile_context(
         self,
@@ -1452,13 +1214,6 @@ class MemorySession:
         offset: int = 0,
     ) -> builtins.list[MemoryRecord]:
         self._ensure_open()
-        if type(offset) is int and offset == 0:
-            return await self._store.list(
-                self._scope,
-                kind=kind,
-                status=status,
-                limit=limit,
-            )
         return await self._store.list(
             self._scope,
             kind=kind,
@@ -1487,15 +1242,7 @@ class MemorySession:
         cascade: bool = False,
     ) -> ErasureReceipt:
         self._ensure_open()
-        operation = getattr(self._store, "erase", None)
-        if not callable(operation):
-            raise StorageError("memory store does not support physical erasure")
-        result: ErasureReceipt = await operation(
-            self._scope,
-            memory_ids,
-            cascade=cascade,
-        )
-        return result
+        return await self._store.erase(self._scope, memory_ids, cascade=cascade)
 
     async def observe(
         self,

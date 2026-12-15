@@ -29,15 +29,7 @@ decay = DecayConfig.kind_aware(
 )
 ```
 
-| `MemoryKind` | Default Half-Life | Intended Role |
-| --- | ---: | --- |
-| `observation` | `14.0` days | Short-lived runtime observations |
-| `episode` | `21.0` days | Session-level task episodes |
-| `summary` | `45.0` days | Consolidated summaries |
-| `fact` | `90.0` days | Verified repository/environment facts |
-| `decision` | `90.0` days | Architectural or workflow decisions |
-| `procedure` | `180.0` days | Durable playbooks and runbooks |
-| `preference` | `None` (no decay) | Stable user preferences (`1.0` factor at any age) |
+Default per-`MemoryKind` half-lives (only `preference` is non-decaying) are listed in [CONFIGURATION.md](CONFIGURATION.md#2-kind-aware-ebbinghaus-decay-decayconfig).
 
 > **Important**: `AbstentionConfig` runs **before** decay and counterfactual utility adjustments, so aged or high-utility memories cannot surface on irrelevant queries.
 
@@ -73,7 +65,7 @@ await mem.restore(suspect_id, reason="verified against primary source")
 ```
 
 - **Strict partitioning**: `QUARANTINED` records are excluded from default `get()` (use `include_quarantined=True` for forensics), `recall()`, `list()`, `export_bundle()`, `remember_derived()`, `MemoryReviewSession`, `compile_cache_stable_context()`, and `memory_fts` rebuilds.
-- **Monotonic trust anti-laundering**: `remember_derived()` / `derive_provenance()` enforces the minimum `SourceTrust` rank across all parents (`EXTERNAL_UNTRUSTED < TOOL_OUTPUT == DERIVED_SUMMARY < VERIFIED_CODE < USER_DIRECT`), preventing untrusted content from being promoted via summarization.
+- **Monotonic trust anti-laundering**: `remember_derived()` / `derive_provenance()` enforces the minimum `SourceTrust` rank across all parents (<!-- BEGIN GENERATED: source-trust-order -->`EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` = `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT`<!-- END GENERATED: source-trust-order -->), preventing untrusted content from being promoted via summarization.
 
 ---
 

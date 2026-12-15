@@ -34,6 +34,7 @@ classifiers = [
     "Programming Language :: Python :: 3.10",
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Typing :: Typed",
@@ -65,11 +66,15 @@ dev = [
     "httpx>=0.25.0",
     "psutil>=5.9.0",
     "pydantic>=2.0.0",
-    "mypy>=1.0.0",
-    "flake8>=6.0.0",
-    "isort>=2.0.0",
-    "black>=23.0.0",
-    "ruff>=0.4.0",
+    # Optional integrations exercised via pytest.importorskip: without these the
+    # MCP SDK and tiktoken upper-bound tests are silently skipped in CI.
+    "mcp>=0.1.0,<2",
+    "tiktoken>=0.5.0",
+    # Lint, format, type and security tooling. CI installs these through this
+    # extra, and .pre-commit-config.yaml pins matching revisions.
+    "ruff>=0.17.7,<0.18",
+    "mypy>=2.4.1,<3",
+    "bandit>=1.9.4,<2",
 ]
 all = [
     "fastapi>=0.100.0",
@@ -115,29 +120,67 @@ python_classes = ["Test*"]
 python_functions = ["test_*"]
 addopts = "-v --tb=short"
 asyncio_mode = "auto"
-markers = [
-    "benchmark: marks tests as benchmarks (deselect with '-m \"not benchmark\"')",
-    "regression: marks tests as regression tests",
-    "slo: marks tests as SLO (Service Level Objective) tests",
-    "integration: marks tests requiring external services (Redis, Qdrant)",
-    "slow: marks tests as slow-running (enable with '--run-slow')",
-    "requires_redis: marks tests requiring a running Redis instance",
-    "requires_qdrant: marks tests requiring a running Qdrant instance",
-]
 
 # ── Coverage ───────────────────────────────────────────────────────────────────
+# Single source of truth (the former .coveragerc was removed). fail_under is
+# enforced by `pytest --cov` in CI.
 [tool.coverage.run]
 source = ["src"]
-omit = ["tests/*", "**/__pycache__/*"]
+branch = true
+parallel = true
+data_file = ".coverage"
 
 [tool.coverage.report]
+exclude_lines = [
+    "pragma: no cover",
+    "def __repr__",
+    "raise AssertionError",
+    "raise NotImplementedError",
+    "if __name__ == .__main__.:",
+    "if TYPE_CHECKING:",
+    "@abstractmethod",
+    "@abc.abstractmethod",
+]
+omit = [
+    "tests/*",
+    "*/__pycache__/*",
+    "*/site-packages/*",
+    "*/dist-packages/*",
+    "*/.venv/*",
+    "*/venv/*",
+    "setup.py",
+    "conftest.py",
+]
+fail_under = 80
+precision = 2
 show_missing = true
 skip_covered = false
+sort = "Cover"
 
-# ── Ruff ───────────────────────────────────────────────────────────────────────
+[tool.coverage.html]
+directory = "htmlcov"
+title = "MnemoCore Coverage Report"
+
+[tool.coverage.xml]
+output = "coverage.xml"
+
+[tool.coverage.json]
+output = "coverage.json"
+show_contexts = true
+
+# ── Ruff (lint, import sorting and formatting) ────────────────────────────────
 [tool.ruff]
 target-version = "py310"
-line-length = 120
+line-length = 88
 
 [tool.ruff.lint]
-select = ["E4", "E7", "E9", "F"]
+select = ["E4", "E7", "E9", "F", "I"]
+
+# ── Mypy ───────────────────────────────────────────────────────────────────────
+# CI and pre-commit run plain `mypy`; this section mirrors the former CLI flags
+# (--ignore-missing-imports --no-strict-optional).
+[tool.mypy]
+python_version = "3.10"
+files = ["src/mnemocore"]
+ignore_missing_imports = true
+strict_optional = false

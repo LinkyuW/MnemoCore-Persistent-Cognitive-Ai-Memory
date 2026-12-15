@@ -313,7 +313,9 @@ class ScopedProjectionStore:
 
     # ── Quantized Embeddings ─────────────────────────────────────────────────
 
-    def load_embeddings(self, embedder_id: str) -> dict[
+    def load_embeddings(
+        self, embedder_id: str
+    ) -> dict[
         str,
         tuple[tuple[str, str, str, str], tuple[float, ...], int, int, bool],
     ]:

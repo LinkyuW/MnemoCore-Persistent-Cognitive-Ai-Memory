@@ -619,7 +619,9 @@ class TestRetrievalAuditFixes:
         rec = _rec("m1", "alpha")
         for bad in (math.nan, math.inf, -math.inf, True):
             with pytest.raises(ValueError):
-                HybridRecallResult(memory=rec, lexical_score=bad, hdv_score=0.5, score=0.5)  # type: ignore[arg-type]
+                HybridRecallResult(
+                    memory=rec, lexical_score=bad, hdv_score=0.5, score=0.5
+                )  # type: ignore[arg-type]
             with pytest.raises(ValueError):
                 AbstentionConfig(min_top_score=bad)  # type: ignore[arg-type]
             with pytest.raises(ValueError):

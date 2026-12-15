@@ -35,7 +35,7 @@ JSON, strict schema. Unknown keys are **refused** (no silent typos).
   "project_name": "Acme Billing",
   "stack": ["python 3.12", "fastapi", "sqlite"],
   "conventions": [
-    "ruff + black, max line length 120",
+    "ruff check and ruff format, max line length 88",
     "no new third-party dependencies",
     "tests live under tests/ and must pass before a commit"
   ],

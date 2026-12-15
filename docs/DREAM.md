@@ -1,12 +1,12 @@
 # Dreaming — operational reference (for AI agents and operators)
 
 **Audience:** AI coding agents and operators who may *offer* memory consolidation.
-**Status:** planner + providers implemented; promotion (writing) is not.
+**Status:** the planner, settings and budget types are stable and are what the CLI uses. **Model execution is experimental:** `run_dream`, `build_dreamer`, `DreamLedger`, `validate_proposals`, `render_cluster_prompt`, the providers (`OllamaDreamer`, `OpenAICompatibleDreamer`, `NullDreamer`) and the proposal and report types are imported from `mnemocore.experimental`, have no shipped caller and are not covered by semantic versioning (see [FEATURES.md](FEATURES.md)). Promotion (writing) is not implemented.
 **Default state:** **OFF.** Nothing in MnemoCore schedules, triggers, or pays for a
 dream on its own.
 **Modules:** `mnemocore.hybrid.dream`, `mnemocore.hybrid.dream_providers`
-**CLI:** `mnemocore-v3 dream`
-**Spec (rationale):** [`docs/superpowers/specs/2026-12-14-bounded-dreamer.md`](superpowers/specs/2026-12-14-bounded-dreamer.md)
+**CLI:** `mnemocore-v3 dream` is **plan-only**: it makes no model calls and writes nothing. No CLI or MCP command executes a dream.
+**Spec (rationale):** [`docs/specs/2026-12-14-bounded-dreamer.md`](specs/2026-12-14-bounded-dreamer.md)
 
 ---
 
@@ -223,10 +223,14 @@ Always offline and read-only. JSON output:
 ## 8. Python API
 
 ```python
+# Stable: planning, settings, budgets, errors (used by `mnemocore-v3 dream`)
 from mnemocore.hybrid import (
-    DreamSettings, DreamBudget, DreamLedger, DreamError, DreamDisabledError,
-    plan_dream, run_dream, validate_proposals, render_cluster_prompt,
-    ModelProfile, resolve_model, build_dreamer,
+    DreamSettings, DreamBudget, DreamError, DreamDisabledError,
+    plan_dream, ModelProfile, resolve_model,
+)
+# Experimental: model execution (no shipped caller, no semver promise)
+from mnemocore.experimental import (
+    DreamLedger, run_dream, validate_proposals, render_cluster_prompt, build_dreamer,
 )
 
 settings = DreamSettings.from_env()          # default: disabled
@@ -239,17 +243,26 @@ Key signatures:
 
 ```python
 plan_dream(records, *, similarity_threshold=0.70, batch_size=16, max_clusters=200,
-           include_superseded=False, model=None, max_output_tokens_per_cluster=160) -> DreamPlan
+           include_superseded=False, model=None, max_output_tokens_per_cluster=160,
+           max_records=5000) -> DreamPlan
 
 run_dream(plan, dreamer, *, ledger=None, gate=None, cache=None,
           max_output_tokens_per_cluster=160) -> DreamReport
 
-validate_proposals(raw, *, allowed_ids, max_text_chars=600) -> (list[DreamProposal], list[str])
+validate_proposals(raw, *, allowed_ids, max_text_chars=600,
+                   min_source_trust=SourceTrust.EXTERNAL_UNTRUSTED,
+                   inherited_caveats=()) -> (list[DreamProposal], list[str])
 
 DreamSettings.from_env(environ=None) -> DreamSettings
 DreamSettings.ensure_enabled(action="run a model-backed dream") -> None
-build_dreamer(settings, *, api_key=None, base_url=None, host=None) -> Dreamer
+build_dreamer(settings, *, api_key=None, base_url=None, host=None,
+              allow_insecure_http=False, allow_private_hosts=False,
+              allow_remote_host=False) -> Dreamer
 ```
+
+- `plan_dream(max_records=...)` is a hard cap on the number of input records (default `5000`, the same cap the CLI uses); more records raise `DreamError` instead of being silently truncated.
+- `validate_proposals(min_source_trust=, inherited_caveats=)` stamps every accepted proposal with a trust ceiling and the caveats it must carry. `run_dream()` passes each cluster's own `min_source_trust` and `inherited_caveats`; pass them yourself only when calling `validate_proposals()` directly.
+- The `allow_*` flags on `build_dreamer()` relax the provider URL policy and are all `False` by default. `allow_insecure_http` permits plain `http://` for `openai-compat`; `allow_private_hosts` permits private or loopback IP literals for `openai-compat`; `allow_remote_host` permits a non-loopback Ollama host. Leave them off unless the endpoint is a trusted internal one.
 
 `gate` receives `(cluster, proposals)` and returns the subset it accepts; the
 difference is recorded in `DreamReport.rejected` with the reason

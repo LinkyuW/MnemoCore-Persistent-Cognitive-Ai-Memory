@@ -265,12 +265,12 @@ def run_demo() -> int:
                 "SELECT memory_id, alpha, beta FROM memory_utility ORDER BY memory_id ASC"
             ).fetchall()
 
-        assert (
-            before_memories == after_memories
-        ), "Source memories were unexpectedly modified!"
-        assert (
-            before_utility == after_utility
-        ), "Utility ledger was unexpectedly modified!"
+        assert before_memories == after_memories, (
+            "Source memories were unexpectedly modified!"
+        )
+        assert before_utility == after_utility, (
+            "Utility ledger was unexpectedly modified!"
+        )
         print("[OK] Verified source memories and utility state remain unchanged.")
     return 0
 

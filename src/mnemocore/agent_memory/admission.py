@@ -839,10 +839,6 @@ def _detect_secret_sanitized(sanitized: str) -> str | None:
     return None
 
 
-def _detect_secret(text: str) -> str | None:
-    return _detect_secret_sanitized(_sanitize_for_secret_scan(text))
-
-
 def _is_chitchat(text: str) -> bool:
     if "\n" in text:
         return False

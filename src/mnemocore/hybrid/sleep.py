@@ -1,5 +1,7 @@
 """Sleep with Ground Truth: deterministic counterfactual memory replay.
 
+Experimental: no shipped surface calls this; it may change or be removed in any minor release (see ``mnemocore.experimental``).
+
 Evaluates candidate memories against reproducible tasks using a pluggable
 deterministic verifier (``Runner``) instead of LLM-as-a-judge heuristics.
 

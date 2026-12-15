@@ -1,5 +1,11 @@
 """Zero-dependency transports for :mod:`mnemocore.hybrid.dream`.
 
+Stable: :func:`resolve_model` and :class:`DreamProviderError` (used by the
+``mnemocore-v3 dream`` plan command). Experimental: :func:`build_dreamer`,
+:class:`OpenAICompatibleDreamer` and :class:`OllamaDreamer` are not called by any
+shipped surface and may change or be removed in any minor release (see
+``mnemocore.experimental``).
+
 Two providers cover both deployment shapes:
 
 - :class:`OllamaDreamer` talks to a local Ollama daemon (``127.0.0.1:11434``),
@@ -33,7 +39,7 @@ import socket
 import ssl
 import time
 import urllib.parse
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -366,21 +372,6 @@ class _PinnedHTTPSConnection(http.client.HTTPSConnection):
             raise
 
 
-def _validate_url(
-    url: str,
-    *,
-    allow_insecure_http: bool = False,
-    allow_private_hosts: bool = False,
-    loopback_only: bool = False,
-) -> None:
-    _parse_and_validate_url(
-        url,
-        allow_insecure_http=allow_insecure_http,
-        allow_private_hosts=allow_private_hosts,
-        loopback_only=loopback_only,
-    )
-
-
 def build_dreamer(
     settings: DreamSettings,
     *,
@@ -392,6 +383,8 @@ def build_dreamer(
     allow_remote_host: bool = False,
 ) -> Dreamer:
     """Construct the dreamer a :class:`DreamSettings` selects.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
 
     Refuses to build anything while dreaming is disabled, so a billable
     transport can never exist by accident. ``provider="none"`` returns
@@ -451,6 +444,21 @@ def resolve_model(
         remote,
         key=lambda profile: profile.usd_per_mtok_input + profile.usd_per_mtok_output,
     )
+
+
+def _with_retries(max_retries: int, request: Callable[[], str]) -> str:
+    """Run *request*, retrying retryable :class:`DreamProviderError` with backoff."""
+    last_error: Exception | None = None
+    for attempt in range(max_retries + 1):
+        try:
+            return request()
+        except DreamProviderError as error:
+            last_error = error
+            if not error.retryable:
+                break
+            if attempt < max_retries:
+                time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
+    raise last_error or DreamProviderError("request failed")
 
 
 def _read_bounded_response(
@@ -605,7 +613,10 @@ def _post_json(
 
 @dataclass
 class OpenAICompatibleDreamer:
-    """Chat-completions dreamer for any OpenAI-compatible endpoint."""
+    """Chat-completions dreamer for any OpenAI-compatible endpoint.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     base_url: str = "https://api.openai.com/v1"
     model: str = "gpt-4.1-nano"
@@ -668,41 +679,38 @@ class OpenAICompatibleDreamer:
             "response_format": {"type": "json_object"},
         }
         headers = {"Authorization": f"Bearer {self._resolved_key()}"}
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = _post_json(
-                    url,
-                    payload,
-                    headers=headers,
-                    timeout=self.timeout,
-                    allow_insecure_http=self.allow_insecure_http,
-                    allow_private_hosts=self.allow_private_hosts,
+
+        def _request() -> str:
+            response = _post_json(
+                url,
+                payload,
+                headers=headers,
+                timeout=self.timeout,
+                allow_insecure_http=self.allow_insecure_http,
+                allow_private_hosts=self.allow_private_hosts,
+            )
+            choices = response.get("choices")
+            if not isinstance(choices, list) or not choices:
+                raise DreamProviderError("response has no choices", retryable=False)
+            message = (
+                choices[0].get("message") if isinstance(choices[0], dict) else None
+            )
+            content = message.get("content") if isinstance(message, dict) else None
+            if not isinstance(content, str):
+                raise DreamProviderError(
+                    "response has no message content", retryable=False
                 )
-                choices = response.get("choices")
-                if not isinstance(choices, list) or not choices:
-                    raise DreamProviderError("response has no choices", retryable=False)
-                message = (
-                    choices[0].get("message") if isinstance(choices[0], dict) else None
-                )
-                content = message.get("content") if isinstance(message, dict) else None
-                if not isinstance(content, str):
-                    raise DreamProviderError(
-                        "response has no message content", retryable=False
-                    )
-                return content
-            except DreamProviderError as error:
-                last_error = error
-                if not error.retryable:
-                    break
-                if attempt < self.max_retries:
-                    time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
-        raise last_error or DreamProviderError("request failed")
+            return content
+
+        return _with_retries(self.max_retries, _request)
 
 
 @dataclass
 class OllamaDreamer:
-    """Local Ollama dreamer (default ``http://127.0.0.1:11434``)."""
+    """Local Ollama dreamer (default ``http://127.0.0.1:11434``).
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     host: str = "http://127.0.0.1:11434"
     model: str = "llama3.1:8b"
@@ -730,30 +738,24 @@ class OllamaDreamer:
                 "num_predict": int(max_output_tokens),
             },
         }
-        last_error: Exception | None = None
-        for attempt in range(self.max_retries + 1):
-            try:
-                response = _post_json(
-                    url,
-                    payload,
-                    timeout=self.timeout,
-                    allow_insecure_http=True,
-                    allow_private_hosts=False,
-                    loopback_only=not self.allow_remote_host,
+
+        def _request() -> str:
+            response = _post_json(
+                url,
+                payload,
+                timeout=self.timeout,
+                allow_insecure_http=True,
+                allow_private_hosts=False,
+                loopback_only=not self.allow_remote_host,
+            )
+            content = response.get("response")
+            if not isinstance(content, str):
+                raise DreamProviderError(
+                    "ollama response has no 'response' text", retryable=False
                 )
-                content = response.get("response")
-                if not isinstance(content, str):
-                    raise DreamProviderError(
-                        "ollama response has no 'response' text", retryable=False
-                    )
-                return content
-            except DreamProviderError as error:
-                last_error = error
-                if not error.retryable:
-                    break
-                if attempt < self.max_retries:
-                    time.sleep(RETRY_BACKOFF_SECONDS * (attempt + 1))
-        raise last_error or DreamProviderError("request failed")
+            return content
+
+        return _with_retries(self.max_retries, _request)
 
 
 __all__ = [

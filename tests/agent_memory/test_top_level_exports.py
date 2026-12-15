@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import warnings
 from pathlib import Path
 
 try:
@@ -13,6 +14,7 @@ import pytest
 
 import mnemocore
 import mnemocore.agent_memory as agent_memory_pkg
+import mnemocore.experimental as experimental_pkg
 import mnemocore.hybrid as hybrid_pkg
 from mnemocore import (
     AbstentionConfig,
@@ -45,6 +47,7 @@ from mnemocore.agent_memory import cache_context as cache_context_mod
 from mnemocore.agent_memory import canonical as canonical_mod
 from mnemocore.agent_memory import checks as checks_mod
 from mnemocore.agent_memory import client as client_mod
+from mnemocore.agent_memory import conflicts as conflicts_mod
 from mnemocore.agent_memory import erasure as erasure_mod
 from mnemocore.agent_memory import errors as errors_mod
 from mnemocore.agent_memory import hashchain as hashchain_mod
@@ -58,8 +61,11 @@ from mnemocore.hybrid import associative as associative_mod
 from mnemocore.hybrid import conformal as conformal_mod
 from mnemocore.hybrid import context_packer as packer_mod
 from mnemocore.hybrid import contracts as contracts_mod
+from mnemocore.hybrid import dream as dream_mod
+from mnemocore.hybrid import dream_providers as dream_providers_mod
 from mnemocore.hybrid import fts_index as fts_mod
 from mnemocore.hybrid import graph_builder as graph_builder_mod
+from mnemocore.hybrid import projections as projections_mod
 from mnemocore.hybrid import query_parser as query_parser_mod
 from mnemocore.hybrid import retrieval as retrieval_mod
 from mnemocore.hybrid import runtime as runtime_mod
@@ -67,6 +73,32 @@ from mnemocore.hybrid import semantic as semantic_mod
 from mnemocore.hybrid import sleep as sleep_mod
 from mnemocore.hybrid import vector_cache as vector_cache_mod
 from mnemocore.hybrid.contracts import RetrievalRequest
+
+# Names that no shipped surface calls. They left ``mnemocore.__all__`` in v7 and
+# live in ``mnemocore.experimental``; top-level access still resolves for one
+# release but warns.
+EXPERIMENTAL_FROM_TOP_LEVEL = frozenset(
+    {
+        "ConformalCalibrationSample",
+        "ConformalThresholdResult",
+        "ContextualUtilityScore",
+        "ContradictionCandidate",
+        "ContradictionConfig",
+        "CounterfactualObservation",
+        "ReceiptError",
+        "RunResult",
+        "SleepReport",
+        "SleepTask",
+        "apply_conformal_gate",
+        "calibrate_conformal_threshold",
+        "detect_contradictions",
+        "find_contradictions",
+        "run_sleep_cycle",
+        "verdict_from_checks",
+        "verdict_from_tests",
+    }
+)
+STABLE_TOP_LEVEL_EXPORT_COUNT = 117
 
 
 def test_top_level_exports_identity_and_all() -> None:
@@ -179,6 +211,15 @@ def test_top_level_exports_identity_and_all() -> None:
 
     assert __version__ == "6.2.0"
     for name, target in expected.items():
+        if name in EXPERIMENTAL_FROM_TOP_LEVEL:
+            assert name not in mnemocore.__all__, name
+            assert name not in dir(mnemocore), name
+            assert getattr(experimental_pkg, name) is target, name
+            with pytest.warns(
+                DeprecationWarning, match=f"mnemocore.{name} is experimental"
+            ):
+                assert getattr(mnemocore, name) is target
+            continue
         assert name in mnemocore.__all__
         assert getattr(mnemocore, name) is target
     for name in (
@@ -325,6 +366,96 @@ def test_export_surface_is_consistent_across_both_levels() -> None:
     for leaked in ("Any", "TYPE_CHECKING", "annotations"):
         assert leaked not in dir(mnemocore)
         assert leaked not in dir(agent_memory_pkg)
+
+
+def test_stable_top_level_surface_is_pinned_and_free_of_experimental_names() -> None:
+    assert len(mnemocore.__all__) == STABLE_TOP_LEVEL_EXPORT_COUNT
+    assert len(set(mnemocore.__all__)) == len(mnemocore.__all__)
+    assert not set(mnemocore.__all__) & set(experimental_pkg.__all__)
+    assert not set(mnemocore.__all__) & EXPERIMENTAL_FROM_TOP_LEVEL
+    assert dir(mnemocore) == sorted(set(mnemocore.__all__))
+    # Stable names resolve without any warning.
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        for name in mnemocore.__all__:
+            getattr(mnemocore, name)
+    with pytest.raises(AttributeError):
+        mnemocore.definitely_not_a_name
+
+
+def test_from_import_of_moved_name_warns_but_still_works() -> None:
+    with pytest.warns(
+        DeprecationWarning, match="import it from mnemocore.experimental"
+    ):
+        from mnemocore import run_sleep_cycle
+    assert run_sleep_cycle is sleep_mod.run_sleep_cycle
+
+
+def test_experimental_module_contract_and_identity() -> None:
+    doc = experimental_pkg.__doc__ or ""
+    assert "experimental" in doc.lower()
+    assert "semantic versioning" in doc
+    assert "any minor release" in doc
+    names = experimental_pkg.__all__
+    assert list(names) == sorted(names)
+    assert len(set(names)) == len(names)
+    for name in names:
+        assert hasattr(experimental_pkg, name), name
+
+    # Real implementations stay in their original modules.
+    real = {
+        "DeterministicHybridRetriever": retrieval_mod.DeterministicHybridRetriever,
+        "DreamLedger": dream_mod.DreamLedger,
+        "DreamProposal": dream_mod.DreamProposal,
+        "DreamReport": dream_mod.DreamReport,
+        "Dreamer": dream_mod.Dreamer,
+        "NullDreamer": dream_mod.NullDreamer,
+        "OllamaDreamer": dream_providers_mod.OllamaDreamer,
+        "OpenAICompatibleDreamer": dream_providers_mod.OpenAICompatibleDreamer,
+        "SleepPrunePolicy": sleep_mod.SleepPrunePolicy,
+        "DEFAULT_THRESHOLD_GRID": conformal_mod.DEFAULT_THRESHOLD_GRID,
+        "GraphProjection": projections_mod.GraphProjection,
+        "MemoryTier": projections_mod.MemoryTier,
+        "TierProjection": projections_mod.TierProjection,
+        "build_dreamer": dream_providers_mod.build_dreamer,
+        "rebuild_graph_projection": projections_mod.rebuild_graph_projection,
+        "rebuild_tier_projection": projections_mod.rebuild_tier_projection,
+        "render_cluster_prompt": dream_mod.render_cluster_prompt,
+        "run_dream": dream_mod.run_dream,
+        "validate_proposals": dream_mod.validate_proposals,
+        "ContradictionCandidate": conflicts_mod.ContradictionCandidate,
+        "detect_contradictions": conflicts_mod.detect_contradictions,
+        "find_contradictions": conflicts_mod.find_contradictions,
+        "ReceiptError": checks_mod.ReceiptError,
+        "verdict_from_checks": checks_mod.verdict_from_checks,
+        "verdict_from_tests": checks_mod.verdict_from_tests,
+        "ContextualUtilityScore": utility_mod.ContextualUtilityScore,
+        "run_sleep_cycle": sleep_mod.run_sleep_cycle,
+    }
+    for name, target in real.items():
+        assert name in names, name
+        assert getattr(experimental_pkg, name) is target, name
+    assert EXPERIMENTAL_FROM_TOP_LEVEL <= set(names)
+    # Experimental-only names were never part of the top-level surface.
+    for name in ("build_dreamer", "run_dream", "DeterministicHybridRetriever"):
+        assert not hasattr(mnemocore, name)
+
+    # Dream planning, settings and the CLI error types remain stable.
+    for name in (
+        "DreamBudget",
+        "DreamError",
+        "DreamPlan",
+        "DreamProviderError",
+        "DreamSettings",
+        "ModelProfile",
+        "plan_dream",
+        "resolve_model",
+    ):
+        assert name not in names, name
+        assert name in hybrid_pkg.__all__, name
+    # CheckVerdict is a runtime dependency of UtilityLedger.record_online.
+    assert "CheckVerdict" in mnemocore.__all__
+    assert "CheckVerdict" not in names
 
 
 def test_legacy_memory_facade_still_raises_migration_error() -> None:

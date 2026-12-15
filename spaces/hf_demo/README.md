@@ -8,12 +8,12 @@ sdk_version: 5.9.1
 app_file: app.py
 pinned: false
 license: mit
-short_description: Interactive demo of MnemoCore v6.1 zero-dep SQLite AI agent memory
+short_description: Interactive demo of MnemoCore v6.2 zero-dep SQLite AI agent memory
 ---
 
 # MnemoCore Interactive Demo
 
-Live interactive sandbox for **[MnemoCore v6.1](https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory)** — a local-first, zero-dependency, bitemporal SQLite memory engine for AI agents.
+Live interactive sandbox for **[MnemoCore v6.2](https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory)** — a local-first, zero-dependency, bitemporal SQLite memory engine for AI agents.
 
 ```bash
 pip install mnemocore

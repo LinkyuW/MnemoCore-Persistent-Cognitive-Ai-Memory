@@ -417,9 +417,8 @@ class ScopedEmbeddingCache:
                     self._entries.popitem(last=False)
                     self._evictions += 1
 
-                if (
-                    self._projection_store is not None
-                    and _has_stable_embedder_identity(embedder)
+                if self._projection_store is not None and _has_stable_embedder_identity(
+                    embedder
                 ):
                     self._projection_store.upsert_embedding(
                         key=key,

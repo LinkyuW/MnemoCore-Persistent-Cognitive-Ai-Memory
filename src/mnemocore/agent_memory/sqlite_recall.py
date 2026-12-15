@@ -359,20 +359,16 @@ def _recall(
     valid_at: Optional[str] = None,
     known_at: Optional[str] = None,
     use_hdv_rerank: bool = False,
-    embedder: Optional[Callable[[str], Any]] = None,
     include_ancestors: bool = False,
 ) -> list[RecallResult]:
     """Recall refactored with explicit candidate providers + optional signals.
 
     - Starts with fts_provider (lexical).
-    - Optional embedder hook for future embedding candidates (default None = zero-dep, off).
     - Optional HDV rerank on candidates (use_hdv_rerank test hook).
     - include_ancestors: when True, also search parent scopes (e.g. project level from a session).
       Results carry their original scope so provenance is clear.
     - score_components always enriched when signals active.
     """
-    if embedder is not None:
-        raise ValidationError("embedder is not supported by SQLiteMemoryStore")
     match_query = _fts_match_query(query)
     if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
         raise ValidationError("limit must be between 1 and 1000")

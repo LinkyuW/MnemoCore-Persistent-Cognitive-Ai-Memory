@@ -2,7 +2,7 @@
 
 > **Superseded (2026-12-14):** `enhanced_dreaming` is replaced by the bounded,
 > provenance-first dreamer in
-> [`docs/superpowers/specs/2026-12-14-bounded-dreamer.md`](../superpowers/specs/2026-12-14-bounded-dreamer.md)
+> [`docs/specs/2026-12-14-bounded-dreamer.md`](../specs/2026-12-14-bounded-dreamer.md)
 > (`hybrid/dream.py`): a cheap model only *proposes* consolidations, the
 > deterministic counterfactual gate decides, and every run is budget-capped and
 > auditable. This document is kept for historical context.

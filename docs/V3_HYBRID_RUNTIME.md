@@ -1,12 +1,14 @@
 # MnemoCore v6.2.0 Hybrid Runtime & Retrieval Reference
 
-MnemoCore's hybrid retrieval layer (`mnemocore.hybrid`) runs 100% offline using only the Python standard library over SQLite `AgentMemory`. It combines lexical BM25 (`ScopedFTSIndex`), cached 256-bit `BinaryHDV` vectors (`ScopedHDVCache`), bitemporal associative graph traversal (`bitemporal_ppr`), temporal/metadata query parsing, kind-aware decay, and counterfactual ground-truth sleep.
+MnemoCore's hybrid retrieval layer (`mnemocore.hybrid`) runs 100% offline using only the Python standard library over SQLite `AgentMemory`. It combines lexical BM25 (`ScopedFTSIndex`), cached <!-- BEGIN GENERATED: hdv-bits -->256<!-- END GENERATED: hdv-bits -->-bit `BinaryHDV` vectors (`ScopedHDVCache`), bitemporal associative graph traversal (`bitemporal_ppr`), temporal/metadata query parsing, and kind-aware decay. Ground-truth sleep, conformal risk control and contradiction detection also live in this package but are **experimental** (see sections 5 to 7 and [FEATURES.md](FEATURES.md)).
 
 ---
 
 ## 1. `HybridMemoryRuntime` & `SyncHybridMemoryRuntime`
 
 `HybridMemoryRuntime` (async) and `SyncHybridMemoryRuntime` (sync) wrap a single scope-bound `AgentMemory` / `SyncAgentMemory` client with exact-scope fail-closed enforcement (`ExactScopeError`) and a per-scope `ScopedHDVCache`.
+
+`SyncHybridMemoryRuntime` is a thin wrapper, not a second implementation: it constructs one `HybridMemoryRuntime` around the `SyncAgentMemory`'s async client and drives every call on that `SyncAgentMemory`'s private event loop (`src/mnemocore/hybrid/runtime.py`). Its public methods and signatures are unchanged, and the retrieval contract (planning, PPR, abstention, caching, exact-scope checks) is the async runtime's, by construction.
 
 ```python
 from mnemocore import MemoryKind, MemoryScope, SyncHybridMemoryRuntime
@@ -28,14 +30,14 @@ with SyncHybridMemoryRuntime.open("memory.db", scope=scope, candidate_budget=500
 Key runtime guarantees:
 
 - **Pre-truncation visibility & kind filtering**: `hidden_memory_ids` (for per-model utility hiding) and `kind` filters are applied across the full `candidate_budget` **before** ranking and slicing to `limit` — never via a fixed overfetch multiplier.
-- **Per-scope `ScopedHDVCache`**: Records are encoded once per `(id, updated_at, content_sha256, encoder_version)` and cached in a bounded LRU, cutting warm runtime recall latency from ~245 ms to ~12.8 ms (`hybrid`) and ~4.0 ms (`hybrid_fts5`) on the reference corpus.
+- **Per-scope `ScopedHDVCache`**: Records are encoded once per `(id, updated_at, content_sha256, encoder_version)` and cached in a bounded LRU, so repeated recalls skip re-encoding. Latency figures are in [PERFORMANCE.md](PERFORMANCE.md).
 - **Exact-scope isolation**: Requesting any scope other than the bound scope raises `ExactScopeError`.
 
 ---
 
 ## 2. `HybridRetriever`: Fusion, 2-Stage FTS5 Scaling, Optional Semantic Embeddings, and Decay
 
-`HybridRetriever` combines `ScopedFTSIndex` (SQLite FTS5 BM25 with automatic pure-Python Okapi BM25 fallback) and bit-parallel `BinaryHDV` (`0.20 ms/record`) via calibrated `"convex"` (recommended default) or `"rrf"` fusion, followed by channel-specific score-shape abstention (`evaluate_abstention`).
+`HybridRetriever` combines `ScopedFTSIndex` (SQLite FTS5 BM25 with automatic pure-Python Okapi BM25 fallback) and bit-parallel `BinaryHDV` (encoding cost is measured in [PERFORMANCE.md](PERFORMANCE.md)) via calibrated `"convex"` (recommended default) or `"rrf"` fusion, followed by channel-specific score-shape abstention (`evaluate_abstention`).
 
 - **2-Stage FTS5 Candidate Prefiltering (1k–10k+ scale)**: Controlled via `prefilter_threshold=1_000` (the `HybridRetriever` default; `HybridMemoryRuntime` uses `DEFAULT_RUNTIME_PREFILTER_THRESHOLD = 1_500`), `prefilter_max_candidates=300`, and `prefilter_recent_fallback=64`. Corpora at or below `1,000` records evaluate every scoped candidate identically to v6.0.0; larger scopes narrow scoring to top FTS5 matches plus the most recently updated records while reporting exact `candidate_count`.
 - **Optional Pluggable Semantic Embeddings (`mnemocore.hybrid.semantic`)**: Pass any `SemanticEmbedder` (or `CallableEmbedder` / lazy `FastEmbedAdapter` via `pip install "mnemocore[semantic]"`) and optional `ScopedEmbeddingCache` with `semantic_weight in (0.0, 1.0]` on `HybridRetriever` or per-call `retrieve_with_abstention(...)` / `retrieve(...)`. When `embedder is None` or `semantic_weight == 0.0`, behavior is 100% stdlib and zero-overhead. Semantic cosine similarity blends strictly **before** abstention and utility reranking.
@@ -118,14 +120,16 @@ Discover multi-hop supporting facts with zero LLM calls:
 
 ---
 
-## 5. Submodular Context Packing & Conformal Risk Control
+## 5. Submodular Context Packing (stable) & Conformal Risk Control (experimental)
 
 - **`pack_context(hits, *, token_budget, term_weights=None, ...)`** (`mnemocore.hybrid.context_packer`): Maximizes the order-invariant monotone submodular objective `F(S) = sum(r_i) + lambda * sum(w_t * sqrt(c_t(S)))` under a strict token budget with best-singleton fallback. Pair with `compute_idf_term_weights(response.results, query=...)`.
-- **`calibrate_conformal_threshold(samples, *, alpha=0.1)` & `apply_conformal_gate(results, calibration)`** (`mnemocore.hybrid.conformal`): Split-conformal risk control over a fixed threshold grid providing finite-sample false-acceptance guarantees.
+- **Experimental: `calibrate_conformal_threshold(samples, *, alpha=0.05, grid=None)` & `apply_conformal_gate(score, calibration)`** (`mnemocore.hybrid.conformal`, import from `mnemocore.experimental`): Split-conformal risk control over a fixed threshold grid providing finite-sample false-acceptance guarantees.
 
 ---
 
-## 6. Counterfactual Sleep with Ground Truth (`sleep.py`)
+## 6. Counterfactual Sleep with Ground Truth (`sleep.py`, experimental)
+
+Experimental: no shipped surface calls this. Import it from `mnemocore.experimental`; it is not covered by semantic versioning (see [FEATURES.md](FEATURES.md)).
 
 `run_sleep_cycle(tasks, pool, runner, *, context_size=3, model_id="", agent_id="", prune_policy=None, on_observation=None, prior_observations=(), max_promotion_candidates=32, continue_on_error=False)` evaluates memories offline using a pluggable deterministic `Runner = Callable[[SleepTask, Sequence[MemoryRecord]], RunResult]` (never LLM-as-judge):
 
@@ -133,5 +137,26 @@ Discover multi-hop supporting facts with zero LLM calls:
 - **Fault tolerance**: Set `continue_on_error=True` to record runner exceptions cleanly and continue remaining tasks without aborting the cycle.
 - **Retirement & per-model hiding**: Requires `>= 2` distinct harmful tasks and Beta posterior `<= 0.3` (`PrunePolicy`). If a memory helps Model A while harming Model B, global retirement is blocked and the memory is hidden **only** for Model B (`hidden_for`).
 - **Online vs. counterfactual separation**: Unverified online feedback (`OutcomeSource.ONLINE`) has zero ranking, hiding, or retirement weight.
+
+## 7. v6.2 Additions
+
+### Intent-Aware Retrieval Planner (`plan_retrieval`)
+`HybridMemoryRuntime.recall_with_plan()` (and the sync equivalent) runs a deterministic, zero-LLM planner before scoring. `plan_retrieval(query, *, reference_time=None, enable_ppr=True, enable_temporal=True, enable_decay=True) -> RetrievalPlan` (`mnemocore.hybrid.planner`):
+
+- Strips temporal phrases into `effective_query` so FTS5/HDV scoring is not diluted by calendar words, and keeps the parsed window in `plan.temporal`.
+- Classifies `plan.intent` as `"exact_lookup"`, `"temporal"`, or `"associative_multihop"` (two or more entities or a relational cue such as `why` / `caused` / `depends` activates PPR via `plan.use_ppr`).
+- Turns recency decay off for explicit historical queries (`plan.use_decay`) and requests a lexical boost for technical identifiers (`plan.strategy_boosts`, effective in `"rrf"` mode).
+- The chosen intent is surfaced as `RetrievalObservability.intent` (alongside `ppr_used` and `fts_backend`) on `runtime.last_retrieval_observability`, and the full plan is on `PlannedRetrievalResponse.plan`. Disable planning with `HybridMemoryRuntime(..., enable_planning=False)`.
+
+### Warm FTS5 / PPR Runtime Cache
+`HybridMemoryRuntime` keeps the scope's active records, the `ScopedFTSIndex`, the `ScopedHDVCache`, and the `ScopedGraphIndex` warm between calls. They are refreshed only when the exact-scope watermark (`scope_watermark`) changes, and `remember()` patches the cache in place when the watermark advances by exactly one write. Repeated recalls therefore skip FTS5 and graph rebuilds. Reads go through a pooled SQLite connection.
+
+### Hybrid Sidecar & 1-Bit Quantization
+With `persist_projections=True` (or an explicit `ScopedProjectionStore`), the runtime persists derived state to the co-located `<db>.hybrid.db` instead of the authoritative `memory.db`: `quantized_embeddings` (1-bit sign-quantized vectors plus unit-norm `float32` vectors, used for the optional semantic lane), `graph_nodes`, `graph_edges`, and `projection_meta` (monotonic watermark). When an embedder is configured over a larger corpus, retrieval first screens candidates by Hamming similarity on the binary vectors, then reranks the survivors with exact cosine similarity. `mnemocore-mcp` opens the sidecar automatically (read-only unless `--allow-write`). The sidecar is rebuildable and is scrubbed by `erase()`; see [DEPLOYMENT.md](DEPLOYMENT.md).
+
+### Contradiction Detection (experimental)
+`find_contradictions(content, candidates, *, kind=FACT, config=None)` (pure) and `await detect_contradictions(memory, scope, content, *, kind=FACT, candidate_limit=32, config=None)` (`mnemocore.agent_memory.conflicts`, import from `mnemocore.experimental`) flag active `FACT` / `PREFERENCE` / `DECISION` / `PROCEDURE` records that a candidate write contradicts, using three explicit signals: `transition_update`, `polarity_inversion`, and `singular_slot_conflict`. Detection never writes. Opt in at write time with `AdmissionConfig(detect_contradictions=True, auto_supersede=True)` in `admit_or_skip()`; see [CONFIGURATION.md](CONFIGURATION.md) and [API.md](API.md).
+
+---
 
 See also: [Quickstart](AGENT_MEMORY_QUICKSTART.md) · [API Reference](API.md) · [Performance](PERFORMANCE.md)

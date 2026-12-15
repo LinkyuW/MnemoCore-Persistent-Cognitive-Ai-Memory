@@ -16,6 +16,9 @@ Optional extras:
 
 - `pip install "mnemocore[server]"` — optional scoped FastAPI HTTP layer (`create_v3_app`).
 - `pip install "mnemocore[dev]"` — test, typecheck, and lint toolchain.
+- `pip install "mnemocore[mcp]"` - FastMCP adapter in `mnemocore.integrations.mcp` (the stdio `mnemocore-mcp` server needs no extra).
+- `pip install "mnemocore[semantic]"` - optional dense `SemanticEmbedder` backend.
+- `pip install "mnemocore[all]"` - the `server` and `mcp` extras (not `semantic` or `dev`).
 
 ---
 
@@ -76,7 +79,7 @@ Async applications use `AgentMemory.open(path, scope=scope)` with identical meth
 
 ## 3. Hybrid Retrieval (`FTS5 BM25 + Cached BinaryHDV`) & Kind-Aware Decay
 
-Combine `ScopedFTSIndex`, `ScopedHDVCache`, `HybridRetriever`, and `DecayConfig.kind_aware()` for fast (<5 ms warm) retrieval with channel-specific abstention:
+Combine `ScopedFTSIndex`, `ScopedHDVCache`, `HybridRetriever`, and `DecayConfig.kind_aware()` for cached retrieval with channel-specific abstention (latencies: [PERFORMANCE.md](PERFORMANCE.md)):
 
 ```python
 from mnemocore import (
@@ -178,13 +181,7 @@ with SyncAgentMemory.open("forensics.db", scope=scope) as memory:
     untrusted = memory.remember(
         "External webhook claims deploy freeze starts Friday.",
         kind=MemoryKind.OBSERVATION,
-        metadata={
-            "provenance": {
-                "source_trust": SourceTrust.EXTERNAL_UNTRUSTED.value,
-                "caveats": ["unverified external feed"],
-            }
-        },
-    )
+    )  # plain remember() is stored as external_untrusted
 
     # Derived summary inherits EXTERNAL_UNTRUSTED taint and preserves all caveats
     # even if a higher trust level is requested.
@@ -193,6 +190,7 @@ with SyncAgentMemory.open("forensics.db", scope=scope) as memory:
         source_memory_ids=[untrusted.id],
         kind=MemoryKind.SUMMARY,
         requested_trust=SourceTrust.USER_DIRECT,
+        caveats=["unverified external feed"],
     )
     assert summary.metadata["provenance"]["source_trust"] == "external_untrusted"
 

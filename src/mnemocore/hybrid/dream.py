@@ -1,5 +1,14 @@
 """Bounded, provenance-first memory dreaming.
 
+Stable: planning and settings (:func:`plan_dream`, :class:`DreamSettings`,
+:class:`DreamBudget`, :class:`ModelProfile`, :class:`DreamPlan`), used by the
+``mnemocore-v3 dream`` plan command. Experimental: model execution
+(:func:`run_dream`, :func:`render_cluster_prompt`, :func:`validate_proposals`,
+:class:`DreamLedger`, :class:`Dreamer`, :class:`NullDreamer`,
+:class:`DreamProposal`, :class:`DreamReport`) is not called by any shipped
+surface and may change or be removed in any minor release (see
+``mnemocore.experimental``).
+
 A *dream* consolidates near-duplicate memories into fewer, denser notes. The
 design deliberately splits the work in two halves:
 
@@ -188,7 +197,10 @@ class DreamBudget:
 
 @dataclass(slots=True)
 class DreamLedger:
-    """Mutable token/cost accounting for one dream run."""
+    """Mutable token/cost accounting for one dream run.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     budget: DreamBudget
     model: ModelProfile | None = None
@@ -342,7 +354,10 @@ class DreamPlan:
 
 @dataclass(frozen=True, slots=True)
 class DreamProposal:
-    """One validated consolidation proposal (never written to storage here)."""
+    """One validated consolidation proposal (never written to storage here).
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     op: str
     target_ids: tuple[str, ...]
@@ -354,7 +369,10 @@ class DreamProposal:
 
 @dataclass(frozen=True, slots=True)
 class DreamReport:
-    """Outcome of :func:`run_dream`; safe to log and to serialize."""
+    """Outcome of :func:`run_dream`; safe to log and to serialize.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     clusters_planned: int
     clusters_processed: int
@@ -409,7 +427,10 @@ class DreamReport:
 
 @runtime_checkable
 class Dreamer(Protocol):
-    """Transport-agnostic proposer; must return raw JSON text."""
+    """Transport-agnostic proposer; must return raw JSON text.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     def propose(
         self, prompt: str, *, max_output_tokens: int
@@ -418,7 +439,10 @@ class Dreamer(Protocol):
 
 
 class NullDreamer:
-    """Dreamer that never proposes anything (the zero-network default)."""
+    """Dreamer that never proposes anything (the zero-network default).
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     def propose(self, prompt: str, *, max_output_tokens: int) -> str:
         return '{"proposals":[]}'
@@ -1027,6 +1051,8 @@ def render_cluster_prompt(
 ) -> str:
     """Render one bounded, injection-hardened prompt for *cluster*.
 
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+
     Memory text is treated as untrusted data: it is length-capped, invisible
     and control characters are stripped via NFKC normalization, and all markup
     characters are escaped so stored content cannot break out of its
@@ -1460,13 +1486,6 @@ def run_dream(
     )
 
 
-def chunks(items: Sequence[Any], size: int) -> list[tuple[Any, ...]]:
-    """Split *items* into deterministic batches of at most *size* elements."""
-    if not isinstance(size, int) or isinstance(size, bool) or size < 1:
-        raise DreamError("size must be a positive integer")
-    return [tuple(items[index : index + size]) for index in range(0, len(items), size)]
-
-
 __all__ = [
     "CONFLICT_REASONS",
     "DEFAULT_BATCH_SIZE",
@@ -1497,7 +1516,6 @@ __all__ = [
     "PROPOSAL_OPS",
     "PROPOSAL_SCHEMA_HINT",
     "TRUE_VALUES",
-    "chunks",
     "estimate_dream_tokens",
     "plan_dream",
     "render_cluster_prompt",

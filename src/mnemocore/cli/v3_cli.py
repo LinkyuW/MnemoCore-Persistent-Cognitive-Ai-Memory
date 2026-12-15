@@ -16,29 +16,32 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any, BinaryIO, TextIO
 
-from mnemocore._version import __version__
-from mnemocore.agent_memory import (
-    AgentMemoryError,
-    BundleError,
-    CacheStableContextConfig,
-    MemoryKind,
-    MemoryNotFoundError,
-    MemoryScope,
-    MemoryStatus,
-    SyncAgentMemory,
-    compile_cache_stable_context,
-)
-from mnemocore.agent_memory.erasure import _restrict_file_permissions
-from mnemocore.hybrid import DreamError, DreamProviderError, SyncHybridMemoryRuntime
-from mnemocore.mcp import v3_stdio
-from mnemocore.mcp.v3_stdio import (
-    DEFAULT_DB_PATH,
+from mnemocore._surface import (
+    build_context_config,
+    collect_stats_sync,
+    compile_context,
+    list_all_sync,
+    run_sync,
     serialize_block,
     serialize_history_entry,
     serialize_recall_hit,
     serialize_record,
     serialize_scope,
+    validate_identifier_text,
 )
+from mnemocore._version import __version__
+from mnemocore.agent_memory import (
+    AgentMemoryError,
+    BundleError,
+    MemoryKind,
+    MemoryScope,
+    MemoryStatus,
+    SyncAgentMemory,
+)
+from mnemocore.agent_memory.portable import restrict_bundle_file_permissions
+from mnemocore.hybrid import DreamError, DreamProviderError, SyncHybridMemoryRuntime
+from mnemocore.mcp import v3_stdio
+from mnemocore.mcp.v3_stdio import DEFAULT_DB_PATH
 
 _MAX_IMPORT_BUNDLE_BYTES = 100 * 1024 * 1024
 _MAX_ONBOARD_ANSWERS_BYTES = 256 * 1024
@@ -246,30 +249,17 @@ def build_parser() -> argparse.ArgumentParser:
     _add_common_options(p_stats, suppress_defaults=True)
 
     p_mcp = subparsers.add_parser(
-        "mcp", help="Run the zero-daemon v3 stdio MCP server."
+        "mcp",
+        help="Run the zero-daemon v3 stdio MCP server.",
+        description=(
+            "Run the zero-daemon v3 stdio MCP server. Scope and --db options are "
+            "shared with the other commands; every other option is forwarded "
+            "unchanged to the stdio server's own parser:"
+        ),
+        epilog=v3_stdio.build_parser().format_help(),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     _add_common_options(p_mcp, suppress_defaults=True)
-    p_mcp.add_argument(
-        "--allow-write",
-        action="store_true",
-        help="Enable write tools in MCP mode. Read-only by default.",
-    )
-    p_mcp.add_argument(
-        "--allow-export",
-        action="store_true",
-        help="Enable memory_export tool in MCP mode.",
-    )
-    p_mcp.add_argument(
-        "--model",
-        default=None,
-        help="Optional caller model ID for per-model utility filtering.",
-    )
-    p_mcp.add_argument(
-        "--candidate-budget",
-        type=int,
-        default=5000,
-        help="Maximum candidate records scanned by HybridMemoryRuntime (default: 5000).",
-    )
 
     p_verify = subparsers.add_parser(
         "verify", help="Verify the SHA-256 hash-chained audit journal for the scope."
@@ -449,6 +439,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=10,
         help="Maximum dynamic tail hits when --query is set (default: 10).",
     )
+    p_compile.add_argument(
+        "--model",
+        default=None,
+        help="Optional caller model ID; records hidden for it are excluded.",
+    )
+    for _flag, _label in (
+        ("max-pinned-bytes", "UTF-8 bytes for pinned core blocks"),
+        ("max-pinned-lines", "lines for pinned core blocks"),
+        ("observation-token-budget", "token budget for the observation prefix"),
+        ("tail-token-budget", "token budget for the dynamic tail"),
+    ):
+        p_compile.add_argument(
+            f"--{_flag}",
+            type=int,
+            default=None,
+            help=f"Maximum {_label} (default: library default).",
+        )
 
     p_quarantine = subparsers.add_parser(
         "quarantine",
@@ -503,36 +510,6 @@ def _resolve_common(args: argparse.Namespace) -> tuple[str, MemoryScope, bool]:
     return db_path, scope, as_json
 
 
-def _collect_stats(memory: SyncAgentMemory, scope: MemoryScope) -> dict[str, Any]:
-    by_status: dict[str, int] = {}
-    active_by_kind: dict[str, int] = {}
-    total = 0
-
-    for status in MemoryStatus:
-        status_count = 0
-        offset = 0
-        page_size = 1000
-        while True:
-            batch = memory.list(status=status, limit=page_size, offset=offset)
-            status_count += len(batch)
-            if status is MemoryStatus.ACTIVE:
-                for rec in batch:
-                    k = rec.kind.value
-                    active_by_kind[k] = active_by_kind.get(k, 0) + 1
-            if len(batch) < page_size:
-                break
-            offset += len(batch)
-        by_status[status.value] = status_count
-        total += status_count
-
-    return {
-        "scope": serialize_scope(scope),
-        "total": total,
-        "by_status": by_status,
-        "active_by_kind": active_by_kind,
-    }
-
-
 def _read_signing_key_from_env(env_var: str | None) -> str | None:
     if env_var is None:
         return None
@@ -545,13 +522,21 @@ def _read_signing_key_from_env(env_var: str | None) -> str | None:
 
 
 def _write_restricted_text(path: Path, content: str) -> None:
-    """Atomically write *content* as UTF-8 with owner-only 0600 permissions on POSIX."""
+    """Atomically write *content* as UTF-8, restricted to the current user.
+
+    Uses ``0600`` on POSIX and a current-user-only ACL on Windows (fails closed
+    with :class:`BundleError` if the ACL cannot be applied).
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = path.parent / f".{path.name}.{uuid.uuid4().hex}.tmp"
     encoded = content.encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
-        fd = os.open(tmp_path, flags, 0o600)
+        # Create the file empty and restrict it before any content is written,
+        # so bundle bytes never sit under inherited (broader) Windows ACEs.
+        os.close(os.open(tmp_path, flags, 0o600))
+        restrict_bundle_file_permissions(tmp_path)
+        fd = os.open(tmp_path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
         try:
             view = memoryview(encoded)
             written = 0
@@ -560,9 +545,8 @@ def _write_restricted_text(path: Path, content: str) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        _restrict_file_permissions(tmp_path)
+        # The ACL / mode travels with the file on rename within a directory.
         os.replace(tmp_path, path)
-        _restrict_file_permissions(path)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)
@@ -594,7 +578,11 @@ def main(
     err = stderr if stderr is not None else sys.stderr
 
     parser = build_parser()
-    args = parser.parse_args(list(argv) if argv is not None else None)
+    args, forwarded_args = parser.parse_known_args(
+        list(argv) if argv is not None else None
+    )
+    if forwarded_args and args.command != "mcp":
+        parser.error(f"unrecognized arguments: {' '.join(forwarded_args)}")
 
     try:
         db_path, scope, as_json = _resolve_common(args)
@@ -605,16 +593,10 @@ def main(
                 f"--tenant={scope.tenant_id}",
                 f"--user={scope.user_id}",
                 f"--agent={scope.agent_id}",
-                f"--candidate-budget={args.candidate_budget}",
             ]
             if scope.project_id is not None:
                 mcp_argv.append(f"--workspace={scope.project_id}")
-            if args.allow_write:
-                mcp_argv.append("--allow-write")
-            if args.allow_export:
-                mcp_argv.append("--allow-export")
-            if args.model is not None:
-                mcp_argv.append(f"--model={args.model}")
+            mcp_argv.extend(forwarded_args)
             return int(v3_stdio.main(mcp_argv, stdin=mcp_stdin, stdout=mcp_stdout))
 
         if args.command == "remember":
@@ -685,7 +667,7 @@ def main(
 
         if args.command == "stats":
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
-                payload = _collect_stats(memory, scope)
+                payload = collect_stats_sync(memory, scope)
             lines = [
                 f"Scope: tenant={scope.tenant_id} user={scope.user_id} "
                 f"agent={scope.agent_id} workspace={scope.project_id or '-'}",
@@ -753,18 +735,16 @@ def main(
             )
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
                 for status in statuses:
-                    offset = 0
-                    while len(records) < candidate_budget:
-                        page_limit = min(500, candidate_budget - len(records))
-                        page = memory.list(
-                            status=status, limit=page_limit, offset=offset
-                        )
-                        records.extend(page)
-                        offset += len(page)
-                        if len(page) < page_limit:
-                            break
                     if len(records) >= candidate_budget:
                         break
+                    records.extend(
+                        list_all_sync(
+                            memory,
+                            status=status,
+                            max_records=candidate_budget - len(records),
+                            page_size=500,
+                        )
+                    )
 
             plan = plan_dream(
                 records,
@@ -883,18 +863,15 @@ def main(
                         (MemoryStatus.ACTIVE, existing_contents),
                         (MemoryStatus.QUARANTINED, quarantined_contents),
                     ):
-                        offset = 0
-                        while len(bucket) < candidate_budget:
-                            page_limit = min(500, candidate_budget - len(bucket))
-                            page = memory.list(
+                        bucket.extend(
+                            record.content
+                            for record in list_all_sync(
+                                memory,
                                 status=status_filter,
-                                limit=page_limit,
-                                offset=offset,
+                                max_records=candidate_budget,
+                                page_size=500,
                             )
-                            bucket.extend(record.content for record in page)
-                            offset += len(page)
-                            if len(page) < page_limit:
-                                break
+                        )
                     onboarding_plan = plan_onboarding(
                         answers,
                         existing_blocks=existing_blocks_live,
@@ -920,11 +897,13 @@ def main(
 
                         receipt = apply_onboarding(
                             onboarding_plan,
-                            upsert_block=lambda label, value, **kwargs: memory.upsert_block(
-                                label,
-                                value,
-                                caller_agent_id=scope.agent_id,
-                                **kwargs,
+                            upsert_block=lambda label, value, **kwargs: (
+                                memory.upsert_block(
+                                    label,
+                                    value,
+                                    caller_agent_id=scope.agent_id,
+                                    **kwargs,
+                                )
                             ),
                             remember=_remember_seed_fact,
                         )
@@ -1144,37 +1123,33 @@ def main(
         if args.command == "compile-context":
             if not 1 <= args.limit <= _MAX_LIMIT:
                 raise ValueError(f"--limit must be between 1 and {_MAX_LIMIT}")
+            model_id = (
+                None
+                if args.model is None
+                else validate_identifier_text(args.model, "--model")
+            )
             with SyncAgentMemory.open(db_path, scope=scope) as memory:
-                active_records = []
-                offset = 0
-                page_size = 1000
-                while True:
-                    batch = memory.list(
-                        status=MemoryStatus.ACTIVE, limit=page_size, offset=offset
-                    )
-                    active_records.extend(batch)
-                    if len(batch) < page_size:
-                        break
-                    offset += len(batch)
-                blocks = memory.list_blocks()
-                history_by_id: dict[str, Sequence[Any]] = {}
-                for rec in active_records:
-                    try:
-                        history_by_id[rec.id] = memory.history(rec.id)
-                    except MemoryNotFoundError:
-                        continue
-                dynamic_hits: Sequence[Any] = ()
-                if args.query is not None:
-                    # Do not wrap borrowed `memory` in a context manager here:
-                    # closing the runtime would prematurely close `memory`.
-                    runtime = SyncHybridMemoryRuntime(memory, scope=scope)
-                    dynamic_hits = runtime.recall(scope, args.query, limit=args.limit)
-                compiled = compile_cache_stable_context(
-                    active_records,
-                    blocks=blocks,
-                    dynamic_hits=dynamic_hits,
-                    config=CacheStableContextConfig(),
-                    history_by_id=history_by_id,
+                compiled = run_sync(
+                    memory,
+                    lambda client: compile_context(
+                        client,
+                        scope,
+                        config=build_context_config(
+                            {
+                                key: getattr(args, key)
+                                for key in (
+                                    "max_pinned_bytes",
+                                    "max_pinned_lines",
+                                    "observation_token_budget",
+                                    "tail_token_budget",
+                                )
+                                if getattr(args, key) is not None
+                            }
+                        ),
+                        query=args.query,
+                        limit=args.limit,
+                        model_id=model_id,
+                    ),
                 )
             _emit(
                 out,

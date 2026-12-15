@@ -40,6 +40,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from ._util import is_positive_int
 from .blocks import MemoryBlock, render_blocks_prompt
 from .context import estimate_tokens
 from .errors import ValidationError
@@ -79,10 +80,6 @@ _QUARANTINE_CAVEAT_PREFIX = "quarantined:"
 def _truncation_notice(kind: str, kept: int, supplied: int) -> str:
     """Render one explicit truncation notice for the dynamic tail."""
     return f"{TRUNCATION_NOTICE_PREFIX}{kind} kept={kept} of={supplied} -->"
-
-
-def _is_positive_int(value: Any) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def _normalize_utc(value: datetime, field_name: str) -> datetime:
@@ -160,11 +157,6 @@ def _extract_provenance_view(
     if prov is None:
         return (_UNTRUSTED_DEFAULT_TRUST, None, ())
     return (prov.source_trust.value, prov.origin, prov.caveats)
-
-
-def _extract_trust_label(record: MemoryRecord) -> str:
-    trust, _origin, _caveats = _extract_provenance_view(record)
-    return _escape_header_field(trust)
 
 
 def quarantine_restore_caveat(entry: MemoryHistoryEntry) -> str:
@@ -325,7 +317,7 @@ class CacheStableContextConfig:
             "max_caveats_per_record",
             "max_caveat_chars",
         ):
-            if not _is_positive_int(getattr(self, name)):
+            if not is_positive_int(getattr(self, name)):
                 raise ValidationError(f"{name} must be a positive integer")
         if not isinstance(self.include_triple_timestamps, bool):
             raise ValidationError("include_triple_timestamps must be a bool")

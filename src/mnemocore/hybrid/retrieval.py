@@ -177,7 +177,10 @@ class BinaryHDV:
 
 
 class DeterministicHybridRetriever:
-    """Exact-scope union of HDV and lexical candidates with hybrid ranking."""
+    """Exact-scope union of HDV and lexical candidates with hybrid ranking.
+
+    Experimental: no shipped surface calls this; may change or be removed in any minor release (see ``mnemocore.experimental``).
+    """
 
     def retrieve(
         self,

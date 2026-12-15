@@ -847,3 +847,279 @@ def test_cli_rejects_memory_db_path_cleanly(tmp_path: Path) -> None:
     rc2 = main(["stats", "--db", ":memory:"], stdout=io.StringIO(), stderr=err_buf2)
     assert rc2 == 1
     assert ":memory:" in err_buf2.getvalue()
+
+
+def _run_cli_json(db_path: Path, *argv: str) -> tuple[int, dict, str]:
+    out, err = io.StringIO(), io.StringIO()
+    rc = main(
+        ["--db", str(db_path), "--workspace", "proj", "--json", *argv],
+        stdout=out,
+        stderr=err,
+    )
+    return rc, (json.loads(out.getvalue()) if rc == 0 else {}), err.getvalue()
+
+
+def test_cli_compile_context_shares_mcp_options_and_output(tmp_path: Path) -> None:
+    import asyncio
+
+    from mnemocore.agent_memory import (
+        MemoryKind,
+        MemoryScope,
+        OutcomeSource,
+        SyncAgentMemory,
+    )
+    from mnemocore.mcp.v3_stdio import V3StdioMCPServer
+
+    db_path = tmp_path / "ctx.db"
+    scope = MemoryScope(
+        tenant_id="local", user_id="default", agent_id="default", project_id="proj"
+    )
+    with SyncAgentMemory.open(db_path, scope=scope) as memory:
+        harmful = memory.remember(
+            "Stale deploy trick for postgres.", kind=MemoryKind.FACT
+        )
+        memory.remember("Port 5432 is the primary postgres.", kind=MemoryKind.FACT)
+        for index in (1, 2):
+            memory.record_outcome(
+                harmful.id,
+                f"t-{index}",
+                -1.0,
+                source=OutcomeSource.COUNTERFACTUAL,
+                model_id="model-b",
+            )
+
+    def _mcp(model_id: str | None, arguments: dict) -> dict:
+        async def _go() -> dict:
+            server = await V3StdioMCPServer.open(
+                db_path, scope=scope, model_id=model_id
+            )
+            try:
+                payload = await server.call_tool(
+                    "memory_compile_cache_context", arguments
+                )
+            finally:
+                await server.close()
+            return {k: v for k, v in payload.items() if k not in ("scope", "trust")}
+
+        return asyncio.run(_go())
+
+    # Default CLI output is unchanged and identical to the MCP tool defaults.
+    rc, plain, err = _run_cli_json(db_path, "compile-context", "--query", "postgres")
+    assert rc == 0, err
+    assert "Stale deploy trick" in plain["full_prompt"]
+    assert plain == _mcp(None, {"query": "postgres"})
+
+    # --model applies the same per-model hiding as the MCP --model flag.
+    rc, hidden, err = _run_cli_json(
+        db_path, "compile-context", "--query", "postgres", "--model", "model-b"
+    )
+    assert rc == 0, err
+    assert "Stale deploy trick" not in hidden["full_prompt"]
+    assert "Port 5432" in hidden["full_prompt"]
+    assert hidden == _mcp("model-b", {"query": "postgres"})
+
+    # Config flags use the shared bounds.
+    rc, tuned, err = _run_cli_json(
+        db_path,
+        "compile-context",
+        "--tail-token-budget",
+        "50",
+        "--max-pinned-lines",
+        "5",
+    )
+    assert rc == 0, err
+    assert tuned == _mcp(None, {"tail_token_budget": 50, "max_pinned_lines": 5})
+    rc, _, err = _run_cli_json(db_path, "compile-context", "--max-pinned-bytes", "0")
+    assert rc == 1
+    assert "'max_pinned_bytes' must be an integer between 1 and" in err
+
+
+def test_cli_mcp_subcommand_forwards_every_stdio_flag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemocore.mcp import v3_stdio
+
+    db_path = tmp_path / "cli_mcp_flags.db"
+    captured: list[str] = []
+
+    def _fake_stdio_main(argv: list[str], **kwargs: object) -> int:
+        captured.extend(argv)
+        return 0
+
+    monkeypatch.setattr(v3_stdio, "main", _fake_stdio_main)
+    rc = main(
+        [
+            "--db",
+            str(db_path),
+            "mcp",
+            "--workspace",
+            "w1",
+            "--admission",
+            "strict",
+            "--memory-review=assisted",
+            "--review-approved-ids",
+            "mem-1,mem-2",
+            "--max-payload-bytes=4096",
+            "--allow-write",
+        ]
+    )
+    assert rc == 0
+    assert "--workspace=w1" in captured
+    for expected in (
+        "--admission",
+        "strict",
+        "--memory-review=assisted",
+        "--review-approved-ids",
+        "mem-1,mem-2",
+        "--max-payload-bytes=4096",
+        "--allow-write",
+    ):
+        assert expected in captured
+
+    # Non-mcp commands still reject unknown flags instead of forwarding them.
+    with pytest.raises(SystemExit) as excinfo:
+        main(["stats", "--db", str(db_path), "--admission", "strict"])
+    assert excinfo.value.code == 2
+
+
+def test_cli_mcp_subcommand_runs_server_with_review_and_admission_flags(
+    tmp_path: Path,
+) -> None:
+    db_path = tmp_path / "cli_mcp_review.db"
+    req = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/list"}).encode("utf-8")
+        + b"\n"
+    )
+    out = io.BytesIO()
+    rc = main(
+        [
+            "mcp",
+            "--db",
+            str(db_path),
+            "--workspace",
+            "w1",
+            "--admission",
+            "strict",
+            "--memory-review",
+            "assisted",
+            "--review-approved-ids",
+            "mem-1",
+        ],
+        mcp_stdin=io.BytesIO(req),
+        mcp_stdout=out,
+    )
+    assert rc == 0
+    tools = {
+        t["name"] for t in json.loads(out.getvalue().decode("utf-8"))["result"]["tools"]
+    }
+    # Assisted review mode swaps the tool surface for the review tools.
+    assert "memory_review_next" in tools
+    assert "memory_review_submit" in tools
+    assert "memory_remember" not in tools
+
+
+def test_cli_export_restricts_bundle_with_portable_helper(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemocore.cli import v3_cli
+
+    db_path = tmp_path / "perm.db"
+    bundle_file = tmp_path / "bundle.json"
+    assert (
+        main(
+            ["--db", str(db_path), "--workspace", "w", "remember", "A bundled fact."],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+
+    calls: list[Path] = []
+    sizes_at_restrict: list[int] = []
+    real_restrict = v3_cli.restrict_bundle_file_permissions
+
+    def _recording_restrict(path: Path) -> None:
+        calls.append(path)
+        sizes_at_restrict.append(path.stat().st_size)
+        real_restrict(path)
+
+    monkeypatch.setattr(v3_cli, "restrict_bundle_file_permissions", _recording_restrict)
+    rc = main(
+        [
+            "--db",
+            str(db_path),
+            "--workspace",
+            "w",
+            "--json",
+            "export",
+            "--output",
+            str(bundle_file),
+        ],
+        stdout=io.StringIO(),
+        stderr=io.StringIO(),
+    )
+    assert rc == 0
+    assert bundle_file.exists()
+    # The staged temp file is restricted once, while still empty, before any
+    # bundle bytes are written; the ACL / mode travels with it on rename.
+    assert len(calls) == 1 and calls[0].parent == bundle_file.parent
+    assert calls[0] != bundle_file
+    assert sizes_at_restrict == [0]
+    assert not list(tmp_path.glob(".bundle.json.*.tmp"))
+
+    if os.name == "nt":
+        import getpass
+        import subprocess
+
+        listing = subprocess.run(
+            ["icacls", str(bundle_file)],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            check=True,
+        ).stdout
+        assert "(I)" not in listing  # inherited ACEs removed
+        assert getpass.getuser() in listing and "(F)" in listing
+    else:
+        assert stat.S_IMODE(bundle_file.stat().st_mode) == 0o600
+
+
+def test_cli_export_fails_closed_when_acl_cannot_be_applied(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from mnemocore.agent_memory import BundleError
+    from mnemocore.cli import v3_cli
+
+    db_path = tmp_path / "perm_fail.db"
+    bundle_file = tmp_path / "bundle.json"
+    assert (
+        main(
+            ["--db", str(db_path), "--workspace", "w", "remember", "Another fact."],
+            stdout=io.StringIO(),
+            stderr=io.StringIO(),
+        )
+        == 0
+    )
+
+    def _failing_restrict(path: Path) -> None:
+        raise BundleError("failed to restrict bundle file ACLs")
+
+    monkeypatch.setattr(v3_cli, "restrict_bundle_file_permissions", _failing_restrict)
+    err = io.StringIO()
+    rc = main(
+        [
+            "--db",
+            str(db_path),
+            "--workspace",
+            "w",
+            "export",
+            "--output",
+            str(bundle_file),
+        ],
+        stdout=io.StringIO(),
+        stderr=err,
+    )
+    assert rc == 1
+    assert "failed to restrict bundle file ACLs" in err.getvalue()
+    assert not bundle_file.exists()
+    assert not list(tmp_path.glob(".bundle.json.*.tmp"))

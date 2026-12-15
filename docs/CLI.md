@@ -22,6 +22,36 @@ python -m mnemocore.cli.v3_cli --help
 
 ---
 
+## Command Overview
+
+<!-- BEGIN GENERATED: cli-commands -->
+| Command | Arguments and options | Description |
+| --- | --- | --- |
+| `mnemocore-v3 remember` | `<content>` `--kind` `--confidence` `--metadata` `--idempotency-key` | Persist a new memory. |
+| `mnemocore-v3 recall` | `<query>` `--limit` `--kind` | Search memories using hybrid lexical + HDV retrieval. |
+| `mnemocore-v3 history` | `<memory_id>` | Show audit/event history for a memory ID. |
+| `mnemocore-v3 stats` | - | Show memory counts by status and kind for the bound scope. |
+| `mnemocore-v3 mcp` | `--allow-write` `--allow-export` `--model` `--admission` `--memory-review` `--review-approved-ids` `--review-approved-file` `--review-max-notes` `--review-max-input-tokens` `--review-max-output-tokens` `--review-max-per-session` `--candidate-budget` `--max-payload-bytes` | Run the zero-daemon v3 stdio MCP server. |
+| `mnemocore-v3 verify` | - | Verify the SHA-256 hash-chained audit journal for the scope. |
+| `mnemocore-v3 manifest` | - | Emit the content-free self-hashing store manifest. |
+| `mnemocore-v3 dream` | `--similarity` `--batch-size` `--max-clusters` `--max-usd` `--model` `--include-superseded` | Plan a bounded, offline memory-dreaming pass (no model calls). |
+| `mnemocore-v3 onboard` | `--answers` `--apply` | Plan or apply guided scope onboarding (dry-run by default). |
+| `mnemocore-v3 export` | `--output` `--no-blocks` `--no-utility` `--allow-secrets` `--signing-key-env` | Export a portable hash-verified memory bundle. |
+| `mnemocore-v3 import` | `<bundle_path>` `--trust-ledger` `--allow-rescope` `--signing-key-env` | Verify and import a portable memory bundle into the scope. |
+| `mnemocore-v3 blocks` | - | Manage pinned core memory blocks in the bound scope. |
+| `mnemocore-v3 blocks list` | - | List pinned memory blocks. |
+| `mnemocore-v3 blocks set` | `<label>` `<value>` `--description` `--char-limit` `--read-only` | Create or replace a pinned block. |
+| `mnemocore-v3 blocks append` | `<label>` `<text>` `--expected-version` | Append text to an existing mutable pinned block. |
+| `mnemocore-v3 compile-context` | `--query` `--limit` `--model` `--max-pinned-bytes` `--max-pinned-lines` `--observation-token-budget` `--tail-token-budget` | Compile a prompt-cache-stable context from blocks, active records, and optional query. |
+| `mnemocore-v3 quarantine` | `<memory_id>` `--reason` | Quarantine an active memory record from default recall, export, and review. |
+| `mnemocore-v3 restore` | `<memory_id>` `--reason` | Restore a quarantined memory record back to active status. |
+| `mnemocore-v3 trace-downstream` | `<memory_id>` | Trace all memories transitively derived from a root memory ID. |
+
+Scope and output options (`--db`, `--tenant`, `--user`, `--agent`, `--workspace`, `--json`) apply to every command and are omitted from the options column.
+<!-- END GENERATED: cli-commands -->
+
+---
+
 ## Global & Scope Options
 
 All scope and output flags may be placed before or after the subcommand. `mnemocore-v3` and `mnemocore-mcp` share the same defaults so CLI and MCP invocations operate on the exact same `MemoryScope`.
@@ -140,16 +170,28 @@ mnemocore-v3 --db ./memory.db blocks append notes "Switched primary region to eu
 
 ### `compile-context`
 
-Compile a deterministic, append-only prefix (pinned blocks + canonical active memories) plus an optional dynamic query tail for maximum LLM prompt-cache hit rates.
+Compile a deterministic, append-only prefix (pinned blocks + canonical active memories) plus an optional dynamic query tail for maximum LLM prompt-cache hit rates. The command uses the same `compile_context` and `build_context_config` code as the `memory_compile_cache_context` MCP tool, so the two surfaces apply the same options, model hiding and bounds.
 
 ```bash
 mnemocore-v3 --db ./memory.db compile-context --query "SQLite journal mode" --limit 10 --json
+
+# Hide records that are hidden for a model, and tighten the budgets
+mnemocore-v3 --db ./memory.db compile-context --query "SQLite" --model claude-sonnet \
+  --max-pinned-bytes 8192 --max-pinned-lines 80 \
+  --observation-token-budget 2000 --tail-token-budget 500
 ```
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `--query` | *(none)* | Optional query used to populate the dynamic tail via hybrid recall. |
-| `--limit` | `10` | Maximum dynamic tail hits when `--query` is supplied. |
+| `--limit` | `10` | Maximum dynamic tail hits when `--query` is supplied (`1` to the CLI maximum). |
+| `--model ID` | *(none)* | Caller model ID. Records hidden for that model (`hidden_for`) are excluded from the compiled context. |
+| `--max-pinned-bytes N` | library default | Maximum UTF-8 bytes for pinned core blocks. |
+| `--max-pinned-lines N` | library default | Maximum lines for pinned core blocks. |
+| `--observation-token-budget N` | library default | Token budget for the observation prefix. |
+| `--tail-token-budget N` | library default | Token budget for the dynamic tail. |
+
+Budget flags that are omitted fall back to the `CacheStableContextConfig` defaults, so output without them is unchanged. Each budget flag must be an integer from `1` up to a per-flag maximum (`build_context_config` in `src/mnemocore/_surface.py`); anything else is rejected with a message on `stderr` and exit status `1`. Covered by `tests/integrations/test_v3_cli.py::test_cli_compile_context_shares_mcp_options_and_output`.
 
 ---
 
@@ -211,7 +253,19 @@ mnemocore-v3 dream --db ./memory.db --json
 
 # Stricter clustering, smaller plan, custom budget and model profile
 mnemocore-v3 dream --db ./memory.db --similarity 0.8 --max-clusters 50 --max-usd 0.02 --model mistral-small-latest
+
+# Also consider SUPERSEDED records as consolidation candidates
+mnemocore-v3 dream --db ./memory.db --include-superseded --json
 ```
+
+| Option | Default | Description |
+| --- | --- | --- |
+| `--similarity FLOAT` | `0.70` (or `MNEMOCORE_DREAM_SIMILARITY`) | Clustering threshold in `(0, 1]`. |
+| `--batch-size N` | `16` (or `MNEMOCORE_DREAM_BATCH_SIZE`) | Clusters per dream batch, recorded in the plan. |
+| `--max-clusters N` | `200` (or `MNEMOCORE_DREAM_MAX_CLUSTERS`) | Maximum consolidated clusters per plan. |
+| `--max-usd FLOAT` | `0.05` (or `MNEMOCORE_DREAM_MAX_USD`) | Budget ceiling for one dream run, used for `budget.within_budget`. |
+| `--model NAME` | `gpt-4.1-nano` (or `MNEMOCORE_DREAM_MODEL`) | Model profile used for cost estimation only. |
+| `--include-superseded` | off (or `MNEMOCORE_DREAM_INCLUDE_SUPERSEDED`) | Include `SUPERSEDED` records, not only `ACTIVE` ones, as consolidation candidates. |
 
 **On/off:** `dream` planning is always offline and read-only. Model-backed
 runs are disabled by default and require an explicit opt-in switch
@@ -227,9 +281,11 @@ count all fit the run's ceilings; `budget.within_limits` shows each), plus
 per-cluster and per-conflict summaries. `--similarity` is a conjunctive
 threshold: BinaryHDV similarity and content-token Jaccard must both reach it.
 
-Providers (`OllamaDreamer`, `OpenAICompatibleDreamer`) and the gated proposer
-are library APIs for now: see
-[`docs/superpowers/specs/2026-12-14-bounded-dreamer.md`](superpowers/specs/2026-12-14-bounded-dreamer.md).
+Model execution (`run_dream`, the providers `OllamaDreamer` and
+`OpenAICompatibleDreamer`, and the gated proposer) is experimental: it is
+imported from `mnemocore.experimental`, has no CLI or MCP caller and is not
+covered by semantic versioning. See
+[`docs/specs/2026-12-14-bounded-dreamer.md`](specs/2026-12-14-bounded-dreamer.md).
 
 ---
 
@@ -255,7 +311,7 @@ mnemocore-v3 --db ./memory.db manifest --json
 
 ### `export`
 
-Export a canonical, hash-verified `mnemocore.portable/1` bundle. Secrets are scanned and rejected by default (`--allow-secrets` required to override). Bundle files written with `--output` are created atomically with `0600` permissions on POSIX.
+Export a canonical, hash-verified `mnemocore.portable/1` bundle. Secrets are scanned and rejected by default (`--allow-secrets` required to override). Bundle files written with `--output` are created atomically and restricted to the current user: `0600` on POSIX, and on Windows a current-user-only ACL applied through `icacls` (inherited permissions removed). Both paths use `restrict_bundle_file_permissions` from `mnemocore.agent_memory.portable`. On Windows the export fails closed with `BundleError` (exit status `1`) if the ACL cannot be applied, and symlink targets are rejected on every platform. Covered by `tests/integrations/test_v3_cli.py::test_cli_export_restricts_bundle_with_portable_helper` and `test_cli_export_fails_closed_when_acl_cannot_be_applied`.
 
 ```bash
 export MNEMOCORE_BUNDLE_KEY="replace-with-strong-secret"
@@ -266,7 +322,7 @@ mnemocore-v3 --db ./memory.db export \
 
 | Option | Default | Description |
 | --- | --- | --- |
-| `--output PATH` | stdout | Write bundle atomically to `PATH` (`0600` on POSIX). |
+| `--output PATH` | stdout | Write bundle atomically to `PATH`, owner-only (`0600` on POSIX, current-user ACL on Windows). |
 | `--no-blocks` | `false` | Exclude pinned memory blocks from the bundle. |
 | `--no-utility` | `false` | Exclude utility ledger statistics from the bundle. |
 | `--allow-secrets` | `false` | Permit exporting records flagged by `AdmissionFilter` secret checks. |
@@ -302,13 +358,21 @@ Launch the pure-stdlib JSON-RPC 2.0 stdio MCP server (`mnemocore-mcp`) directly 
 ```bash
 mnemocore-v3 --db ./memory.db --tenant local --user default --agent default \
   mcp --allow-write --allow-export --model claude-sonnet
+
+# Every stdio flag is forwarded, including the assisted review and admission flags
+mnemocore-v3 --db ./memory.db mcp --admission content \
+  --memory-review assisted --review-approved-file approved-ids.txt
 ```
+
+`mnemocore-v3 mcp` keeps the shared scope and `--db` options (`--db`, `--tenant`, `--user`, `--agent`, `--workspace`) and forwards **every other argument unchanged** to the stdio server's own parser, so the stdio server stays the single source of truth for its flags. `mnemocore-v3 mcp --help` prints the stdio server's full option list. Other commands still reject unknown flags. Covered by `tests/integrations/test_v3_cli.py::test_cli_mcp_subcommand_forwards_every_stdio_flag`.
+
+The options column of the generated command table above lists the forwarded flags. The most common ones:
 
 | Option | Default | Description |
 | --- | --- | --- |
 | `--allow-write` | `false` | Enable write tools (`memory_remember`, `memory_forget`, `memory_record_outcome`, block edits, quarantine/restore). |
 | `--allow-export` | `false` | Enable `memory_export`. |
 | `--model ID` | *(none)* | Pin caller model ID for per-model utility hiding (`hidden_for`). |
+| `--admission MODE` | off | Screen `memory_remember` writes with the `AdmissionFilter` (`content` or `strict`). |
+| `--memory-review assisted` | off | Expose only the isolated, proposals-only review endpoint (`memory_maintenance_status`, `memory_review_next`, `memory_review_submit`). |
 | `--candidate-budget N` | `5000` | Maximum candidate records scanned by `HybridMemoryRuntime`. |
-
-For advanced MCP flags (such as `--admission`, `--memory-review assisted`, `--review-approved-ids`, and `--review-approved-file`), invoke `mnemocore-mcp --help` directly.

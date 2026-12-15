@@ -198,7 +198,7 @@ def test_sidecar_canonical_key_and_wal_shm_symlink_rejection(
 
 
 @pytest.mark.asyncio
-async def test_memory_store_protocol_and_client_overwrite_blocks_guard() -> None:
+async def test_memory_store_protocol_and_client_forward_overwrite_blocks() -> None:
     sig = inspect.signature(MemoryStore.import_bundle)
     assert "overwrite_blocks" in sig.parameters
     assert sig.parameters["overwrite_blocks"].default is False
@@ -212,24 +212,6 @@ async def test_memory_store_protocol_and_client_overwrite_blocks_guard() -> None
         journal_head=None,
     )
 
-    class _LegacyStore:
-        def __init__(self) -> None:
-            self.calls: list[dict[str, Any]] = []
-
-        async def import_bundle(
-            self,
-            scope_arg: MemoryScope,
-            bundle: dict[str, Any],
-            *,
-            admission_filter: Any = None,
-            trust_ledger: bool = False,
-        ) -> ImportReport:
-            self.calls.append({"scope": scope_arg, "trust_ledger": trust_ledger})
-            return dummy_report
-
-        async def close(self) -> None:
-            return None
-
     class _OverwriteStore:
         def __init__(self) -> None:
             self.calls: list[dict[str, Any]] = []
@@ -241,6 +223,8 @@ async def test_memory_store_protocol_and_client_overwrite_blocks_guard() -> None
             *,
             admission_filter: Any = None,
             trust_ledger: bool = False,
+            allow_rescope: bool = False,
+            signing_key: Any = None,
             overwrite_blocks: bool = False,
         ) -> ImportReport:
             self.calls.append({"overwrite_blocks": overwrite_blocks})
@@ -249,18 +233,11 @@ async def test_memory_store_protocol_and_client_overwrite_blocks_guard() -> None
         async def close(self) -> None:
             return None
 
-    legacy = _LegacyStore()
-    client_legacy = AgentMemory(legacy, scope)  # type: ignore[arg-type]
-    assert await client_legacy.import_bundle({}) is dummy_report
-    assert len(legacy.calls) == 1
-
-    with pytest.raises(StorageError, match="overwrite_blocks"):
-        await client_legacy.import_bundle({}, overwrite_blocks=True)
-
-    modern = _OverwriteStore()
-    client_modern = AgentMemory(modern, scope)  # type: ignore[arg-type]
-    assert await client_modern.import_bundle({}, overwrite_blocks=True) is dummy_report
-    assert modern.calls == [{"overwrite_blocks": True}]
+    store = _OverwriteStore()
+    client = AgentMemory(store, scope)  # type: ignore[arg-type]
+    assert await client.import_bundle({}, overwrite_blocks=True) is dummy_report
+    assert await client.import_bundle({}) is dummy_report
+    assert store.calls == [{"overwrite_blocks": True}, {"overwrite_blocks": False}]
 
 
 def test_verify_commitments_joins_on_scope_key(tmp_path: Path) -> None:

@@ -11,16 +11,15 @@ import html
 import re
 import sqlite3
 import unicodedata
-from collections.abc import Iterator, Sequence
-from contextlib import contextmanager
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
-from uuid import uuid4
 
 from .errors import MemoryConflictError, MemoryNotFoundError, ValidationError
 from .models import MAX_IDENTIFIER_LENGTH, MemoryScope, utc_now
 from .sqlite_codecs import _timestamp_from_storage, _timestamp_to_storage
+from .tx import write_tx
 from .untrusted import sanitize_block_description, sanitize_block_text
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -156,16 +155,6 @@ def _get_block_owner(
     return None if row is None else str(row[0])
 
 
-def _get_scope_block_owners(conn: sqlite3.Connection, scope_key: str) -> dict[str, str]:
-    if not _table_exists(conn, "memory_block_owners"):
-        return {}
-    rows = conn.execute(
-        "SELECT label, owner_agent_id FROM memory_block_owners WHERE scope_key = ?",
-        (scope_key,),
-    ).fetchall()
-    return {str(row[0]): str(row[1]) for row in rows}
-
-
 def _check_single_writer(
     existing_owner: str | None,
     caller_agent_id: str | None,
@@ -176,29 +165,6 @@ def _check_single_writer(
             f"Memory block {label!r} is owned by agent {existing_owner!r}; "
             f"caller {caller_agent_id!r} cannot mutate it"
         )
-
-
-@contextmanager
-def _write_tx(conn: sqlite3.Connection) -> Iterator[None]:
-    """Run an atomic write transaction supporting both idle and nested connections."""
-    if conn.in_transaction:
-        savepoint = f"mnemocore_block_{uuid4().hex[:12]}"
-        conn.execute(f"SAVEPOINT {savepoint}")
-        try:
-            yield
-        except BaseException:
-            conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-            conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-            raise
-        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
-    else:
-        conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            conn.rollback()
-            raise
-        conn.commit()
 
 
 @dataclass(frozen=True, slots=True)
@@ -398,7 +364,7 @@ def upsert_block(
     _ensure_blocks_table(conn)
     scope_key = scope.scope_key
 
-    with _write_tx(conn):
+    with write_tx(conn, "mnemocore_block"):
         existing_row = _fetch_block_row(conn, scope_key, norm_label)
         if existing_row is not None:
             existing = _row_to_block(existing_row)
@@ -574,7 +540,7 @@ def append_block(
     _ensure_blocks_table(conn)
     scope_key = scope.scope_key
 
-    with _write_tx(conn):
+    with write_tx(conn, "mnemocore_block"):
         row = _fetch_block_row(conn, scope_key, norm_label)
         if row is None:
             raise MemoryNotFoundError(f"Memory block {norm_label!r} does not exist")
@@ -657,7 +623,7 @@ def replace_block(
     _ensure_blocks_table(conn)
     scope_key = scope.scope_key
 
-    with _write_tx(conn):
+    with write_tx(conn, "mnemocore_block"):
         row = _fetch_block_row(conn, scope_key, norm_label)
         if row is None:
             raise MemoryNotFoundError(f"Memory block {norm_label!r} does not exist")
@@ -734,7 +700,7 @@ def delete_block(
         return False
     scope_key = scope.scope_key
 
-    with _write_tx(conn):
+    with write_tx(conn, "mnemocore_block"):
         row = _fetch_block_row(conn, scope_key, norm_label)
         if row is None:
             return False

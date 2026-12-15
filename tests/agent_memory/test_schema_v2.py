@@ -196,11 +196,14 @@ def _database_snapshot(path):
             SELECT type, name, tbl_name, sql FROM sqlite_master
             WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name
             """).fetchall()
-        tables = [row[0] for row in connection.execute("""
+        tables = [
+            row[0]
+            for row in connection.execute("""
                 SELECT name FROM sqlite_master
                 WHERE type = 'table' AND name NOT LIKE 'sqlite_%'
                 ORDER BY name
-                """)]
+                """)
+        ]
         rows = {
             table: connection.execute(f'SELECT * FROM "{table}"').fetchall()
             for table in tables

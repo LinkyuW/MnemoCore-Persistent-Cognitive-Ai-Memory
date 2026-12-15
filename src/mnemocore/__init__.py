@@ -1,12 +1,18 @@
 """
 MnemoCore - Local-first, zero-dependency, bitemporal SQLite memory engine for AI agents.
 
-Top-level exports expose the ``AgentMemory`` / ``HybridMemoryRuntime`` API,
-pinned core memory blocks, cryptographic hash-chain audit & portable bundles,
-counterfactual utility ledger & ground-truth sleep, admission filtering,
-FTS5/HDV hybrid retrieval, HDV caching, submodular context packing,
-conformal risk control, bitemporal Personalized PageRank, associative graph
-building, and NL temporal query parsing.
+Top-level exports are the stable v7 surface: the ``AgentMemory`` /
+``HybridMemoryRuntime`` API, pinned core memory blocks, cryptographic hash-chain
+audit & portable bundles, the counterfactual utility ledger, admission
+filtering, FTS5/HDV hybrid retrieval, HDV caching, submodular context packing,
+bitemporal Personalized PageRank, associative graph building, and NL temporal
+query parsing.
+Features that no shipped surface calls (dreamer model execution, ground-truth
+sleep, conformal risk control, contradiction detection, contextual utility
+readers, verifier receipts, the deterministic retriever and tier projections)
+live in :mod:`mnemocore.experimental` and are not covered by semver. Importing
+them from this top-level package still works for one release but emits a
+``DeprecationWarning``.
 ``Memory`` remains a lazy compatibility export only so it can raise the v3
 migration error without importing any legacy engine stack.
 """
@@ -36,9 +42,6 @@ from .agent_memory import (
     ClosedStoreError,
     ContextItem,
     ContextPack,
-    ContextualUtilityScore,
-    ContradictionCandidate,
-    ContradictionConfig,
     DownstreamBlastRadius,
     ErasureReceipt,
     ImportReport,
@@ -63,7 +66,6 @@ from .agent_memory import (
     Provenance,
     PrunePolicy,
     RecallResult,
-    ReceiptError,
     ReviewBatch,
     ReviewBudget,
     ReviewFinding,
@@ -89,11 +91,9 @@ from .agent_memory import (
     compute_blast_radius,
     delete_block,
     derive_provenance,
-    detect_contradictions,
     export_bundle,
     extract_provenance,
     extract_trust,
-    find_contradictions,
     get_block,
     import_bundle,
     list_blocks,
@@ -102,8 +102,6 @@ from .agent_memory import (
     replace_block,
     upsert_block,
     utc_now,
-    verdict_from_checks,
-    verdict_from_tests,
     verify_bundle,
     verify_chain,
     verify_manifest,
@@ -114,9 +112,6 @@ from .hybrid import (
     AbstentionDecision,
     AssociativeHit,
     CallableEmbedder,
-    ConformalCalibrationSample,
-    ConformalThresholdResult,
-    CounterfactualObservation,
     DecayConfig,
     EmbeddingCacheStats,
     ExactScopeError,
@@ -126,17 +121,12 @@ from .hybrid import (
     PackedContext,
     ParsedTemporalQuery,
     RelationEdge,
-    RunResult,
     ScopedEmbeddingCache,
     ScopedFTSIndex,
     ScopedHDVCache,
     SemanticEmbedder,
-    SleepReport,
-    SleepTask,
     SyncHybridMemoryRuntime,
-    apply_conformal_gate,
     bitemporal_ppr,
-    calibrate_conformal_threshold,
     compile_metadata_filter,
     compute_decay_factor,
     compute_idf_term_weights,
@@ -148,7 +138,6 @@ from .hybrid import (
     matches_tags,
     pack_context,
     parse_temporal_query,
-    run_sleep_cycle,
 )
 
 if TYPE_CHECKING:
@@ -174,14 +163,8 @@ __all__ = [
     "ChainVerificationResult",
     "CheckVerdict",
     "ClosedStoreError",
-    "ConformalCalibrationSample",
-    "ConformalThresholdResult",
     "ContextItem",
     "ContextPack",
-    "ContextualUtilityScore",
-    "ContradictionCandidate",
-    "ContradictionConfig",
-    "CounterfactualObservation",
     "DEFAULT_KIND_HALF_LIVES_DAYS",
     "DEFAULT_MAX_PINNED_BYTES",
     "DEFAULT_MAX_PINNED_LINES",
@@ -220,7 +203,6 @@ __all__ = [
     "Provenance",
     "PrunePolicy",
     "RecallResult",
-    "ReceiptError",
     "RelationEdge",
     "ReviewBatch",
     "ReviewBudget",
@@ -228,14 +210,11 @@ __all__ = [
     "ReviewItem",
     "ReviewPolicy",
     "ReviewSubmissionResult",
-    "RunResult",
     "ScopeError",
     "ScopedEmbeddingCache",
     "ScopedFTSIndex",
     "ScopedHDVCache",
     "SemanticEmbedder",
-    "SleepReport",
-    "SleepTask",
     "SourceTrust",
     "StorageError",
     "StoreManifest",
@@ -248,10 +227,8 @@ __all__ = [
     "__version__",
     "admit_or_skip",
     "append_block",
-    "apply_conformal_gate",
     "bitemporal_ppr",
     "build_manifest",
-    "calibrate_conformal_threshold",
     "canonical_dumps",
     "canonical_loads",
     "canonical_sha256",
@@ -263,13 +240,11 @@ __all__ = [
     "cosine_similarity",
     "delete_block",
     "derive_provenance",
-    "detect_contradictions",
     "evaluate_packed_utility",
     "export_bundle",
     "extract_entities",
     "extract_provenance",
     "extract_trust",
-    "find_contradictions",
     "get_block",
     "import_bundle",
     "infer_associative_edges",
@@ -281,15 +256,35 @@ __all__ = [
     "parse_temporal_query",
     "render_blocks_prompt",
     "replace_block",
-    "run_sleep_cycle",
     "upsert_block",
     "utc_now",
-    "verdict_from_checks",
-    "verdict_from_tests",
     "verify_bundle",
     "verify_chain",
     "verify_manifest",
 ]
+
+
+_MOVED_TO_EXPERIMENTAL = frozenset(
+    {
+        "ConformalCalibrationSample",
+        "ConformalThresholdResult",
+        "ContextualUtilityScore",
+        "ContradictionCandidate",
+        "ContradictionConfig",
+        "CounterfactualObservation",
+        "ReceiptError",
+        "RunResult",
+        "SleepReport",
+        "SleepTask",
+        "apply_conformal_gate",
+        "calibrate_conformal_threshold",
+        "detect_contradictions",
+        "find_contradictions",
+        "run_sleep_cycle",
+        "verdict_from_checks",
+        "verdict_from_tests",
+    }
+)
 
 
 def __getattr__(name: str) -> Any:
@@ -298,6 +293,17 @@ def __getattr__(name: str) -> Any:
 
         globals()[name] = Memory
         return Memory
+    if name in _MOVED_TO_EXPERIMENTAL:
+        import warnings
+
+        from . import experimental
+
+        warnings.warn(
+            f"mnemocore.{name} is experimental; import it from mnemocore.experimental",
+            DeprecationWarning,
+            stacklevel=2,
+        )
+        return getattr(experimental, name)
     raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 

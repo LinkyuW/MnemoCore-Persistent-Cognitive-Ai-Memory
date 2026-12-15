@@ -150,6 +150,15 @@ mnemocore-v3 --db ./restored.db import ./backups/scope-bundle.json \
 
 If taking file-level SQLite backups instead of portable bundles, always use SQLite's online backup API or `VACUUM INTO` so WAL state is captured consistently; copying only the `.db` file while a `-wal` file is active can produce a corrupted or stale snapshot.
 
+### Hybrid Sidecar (`<db>.hybrid.db`) Is Rebuildable
+
+`mnemocore-mcp` and `HybridMemoryRuntime(persist_projections=True)` keep derived retrieval projections (associative graph state, a sync watermark, and, when a semantic embedder is configured, 1-bit quantized embeddings) in a co-located `<db>.hybrid.db` file, with `-wal` / `-shm` companions while it is open. It is a cache, not a source of truth: everything in it is derived from `memory.db`, and portable bundles never contain it.
+
+- **Backups**: you can omit it. Include it only if you also back up `memory.db` at the same point in time, and delete any existing sidecar before restoring an older `memory.db`.
+- **Rebuild**: there is no dedicated rebuild command. Stop the server, delete the `.hybrid.db` file (and its `-wal` / `-shm`), and it is created again on first use by a write-enabled runtime (`mnemocore-mcp --allow-write`, or `persist_projections=True`), then repopulated incrementally from `memory.db` via its stored watermark.
+- **Read-only servers** (`mnemocore-mcp` without `--allow-write`) never create or modify the sidecar and fall back to in-memory indexes when it is absent.
+- **Erasure**: `erase()` also scrubs the sidecar (it refuses to scrub a symlinked sidecar), so erased content does not linger in derived projections.
+
 ### Provable Forgetting (`erase()`) & Audit Verification
 
 - `memory.erase(memory_ids, cascade=...)` executes under a cooperative cross-process sidecar lock, verifies exact scope ownership, deletes target memories, salts, and utility rows, appends a content-free `erased` entry to `audit_journal`, compacts via `VACUUM`, verifies integrity/foreign keys, and returns a content-free `ErasureReceipt`.

@@ -1,5 +1,7 @@
 """Conformal Risk Control threshold calibration for MnemoCore hybrid retrieval.
 
+Experimental: no shipped surface calls this; it may change or be removed in any minor release (see ``mnemocore.experimental``).
+
 Implements split-conformal risk control (Angelopoulos et al., ICLR 2024) over
 a fixed deterministic threshold grid for bounded false-acceptance loss:
 

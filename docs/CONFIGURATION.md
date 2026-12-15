@@ -1,6 +1,6 @@
 # MnemoCore Configuration — v6.2.0
 
-MnemoCore v6.2.0 uses **typed Python dataclasses** and **explicit CLI / MCP flags**—there is no required external daemon config file, Redis/Qdrant connection string, or external API key.
+MnemoCore v6.2.0 uses **typed Python dataclasses** and **explicit CLI / MCP flags**. There is no required external daemon config file, Redis/Qdrant connection string, or external API key. The one optional exception is the opt-in dreamer (see [DREAM.md](DREAM.md)), which is off by default and can call an LLM provider (a local Ollama daemon, or a hosted OpenAI-compatible endpoint that needs `OPENAI_API_KEY`) only when you explicitly enable it. See [Environment variables](#environment-variables) for everything the code reads from the environment.
 
 ---
 
@@ -23,6 +23,10 @@ MnemoCore v6.2.0 uses **typed Python dataclasses** and **explicit CLI / MCP flag
 | `max_code_symbol_ratio` | `float` | `0.22` | Symbol density threshold for `reject_code_dumps`. |
 | `min_code_dump_lines` | `int` | `6` | Minimum line count before code-dump heuristics apply. |
 | `dedup_candidate_limit` | `int` | `200` | Maximum recent candidates inspected during near-dup checks. |
+| `detect_contradictions` | `bool` | `False` | Experimental. In `admit_or_skip()`, run zero-LLM contradiction detection (`detect_contradictions()`) against active same-scope records. The write still happens; candidate IDs are reported in `AdmissionDecision.contradiction_ids` with reason `admitted_with_contradictions`. |
+| `auto_supersede` | `bool` | `False` | Experimental. In `admit_or_skip()`, when a new `FACT` contradicts an active `FACT` (and no `valid_to` is given), call `supersede()` on it instead of a plain write (reason `admitted_superseded`). Implies the contradiction check even if `detect_contradictions` is `False`. |
+| `contradiction_candidate_limit` | `int` | `32` | Maximum candidate records fetched (FTS recall plus recent active records) per contradiction check. |
+| `contradiction_min_confidence` | `float` | `0.65` | Minimum detector confidence in `[0.0, 1.0]` for a record to be flagged as contradicted. |
 
 ---
 
@@ -53,15 +57,17 @@ decay = DecayConfig.kind_aware(
 
 `DEFAULT_KIND_HALF_LIVES_DAYS`:
 
-| `MemoryKind` | Half-Life (days) | Behavior |
-| --- | ---: | --- |
-| `observation` | `14.0` | Rapid decay for transient observations |
-| `episode` | `21.0` | Short-to-medium episodic half-life |
-| `summary` | `45.0` | Moderate retention for distilled summaries |
-| `fact` | `90.0` | Durable factual knowledge |
-| `decision` | `90.0` | Durable architectural/policy decisions |
-| `procedure` | `180.0` | Long-lived operational runbooks |
-| `preference` | `None` | Zero decay (`1.0` multiplier regardless of age) |
+<!-- BEGIN GENERATED: decay-half-lives -->
+| `MemoryKind` | Half-life (days) |
+| --- | --- |
+| `observation` | 14.0 |
+| `episode` | 21.0 |
+| `summary` | 45.0 |
+| `decision` | 90.0 |
+| `fact` | 90.0 |
+| `procedure` | 180.0 |
+| `preference` | none (zero decay) |
+<!-- END GENERATED: decay-half-lives -->
 
 ---
 
@@ -94,10 +100,12 @@ decay = DecayConfig.kind_aware(
 | `include_triple_timestamps` | `bool` | `True` | Include `created_at`, `observed_at`, and `valid_from` on observation entries. |
 | `compact_before` | `datetime \| None` | `None` | Explicit compaction cutoff watermark; keeping it fixed preserves byte-for-byte prefix stability. |
 | `deduplicate_tail` | `bool` | `True` | Skip dynamic tail hits already present in the append-only observation log. |
+| `max_caveats_per_record` | `int` | `8` | Maximum provenance caveats rendered per record; the remainder is summarized as `+N more`. |
+| `max_caveat_chars` | `int` | `200` | Maximum characters per rendered caveat; longer caveats are cut and suffixed with `...(cut)`. |
 
 ---
 
-### 5. Counterfactual Retirement & Sleep Policies (`PrunePolicy` / `SleepPrunePolicy`)
+### 5. Counterfactual Retirement & Sleep Policies (`PrunePolicy` / `SleepPrunePolicy`, experimental)
 
 `mnemocore.agent_memory.utility.PrunePolicy` and `mnemocore.hybrid.sleep.SleepPrunePolicy`:
 
@@ -129,6 +137,53 @@ decay = DecayConfig.kind_aware(
 
 ---
 
+## Environment variables
+
+There is **no `.env` loader**: nothing under `src/mnemocore` reads a `.env` file. Export variables in your shell, service manager, or MCP client config. These are the only environment variables the code reads:
+
+| Variable | Read by | Default / behavior |
+| --- | --- | --- |
+| `MNEMOCORE_DREAM` | `DreamSettings.from_env()` (also `mnemocore-v3 dream`) | Master dream switch. Unset means disabled. `1`/`true`/`yes`/`on`/`enabled` enable it; `0`/`false`/`no`/`off`/`disabled`/empty disable it; any other value raises `DreamError`. |
+| `MNEMOCORE_DREAM_PROVIDER` | `DreamSettings.from_env()` | `none` (default), `ollama`, or `openai-compat`. |
+| `MNEMOCORE_DREAM_MODEL` | `DreamSettings.from_env()` | Model ID passed to the provider. Unset uses the provider default (`llama3.1:8b` for `ollama`, `gpt-4.1-nano` for `openai-compat`); the `dream` CLI cost estimate falls back to `gpt-4.1-nano`. |
+| `MNEMOCORE_DREAM_MAX_USD` | `DreamSettings.from_env()` | Hard USD ceiling per run (default `0.05`). |
+| `MNEMOCORE_DREAM_MAX_CALLS` | `DreamSettings.from_env()` | Hard model-call ceiling (default `200`). |
+| `MNEMOCORE_DREAM_MAX_INPUT_TOKENS` | `DreamSettings.from_env()` | Hard input-token ceiling (default `120000`). |
+| `MNEMOCORE_DREAM_MAX_OUTPUT_TOKENS` | `DreamSettings.from_env()` | Hard output-token ceiling (default `20000`). |
+| `MNEMOCORE_DREAM_SIMILARITY` | `DreamSettings.from_env()` | Clustering threshold (default `0.70`). |
+| `MNEMOCORE_DREAM_MAX_CLUSTERS` | `DreamSettings.from_env()` | Maximum clusters per plan (default `200`). |
+| `MNEMOCORE_DREAM_BATCH_SIZE` | `DreamSettings.from_env()` | Clusters per batch (default `16`). |
+| `MNEMOCORE_DREAM_INCLUDE_SUPERSEDED` | `DreamSettings.from_env()` | Also consider `SUPERSEDED` records as candidates (default off). |
+| `MNEMOCORE_DREAM_ALLOW_WRITE` | `DreamSettings.from_env()` | Parsed into `DreamSettings.allow_write` (default off). Reserved: nothing in 6.2.0 writes consolidated memories. |
+| `OPENAI_API_KEY` | `OpenAICompatibleDreamer` | API key for the `openai-compat` dream provider, read when a request is made and no `api_key` was passed to `build_dreamer()` / `OpenAICompatibleDreamer`. Never read unless that provider is actually used. |
+| *(name you choose)* | `mnemocore-v3 export` / `import --signing-key-env VAR` | Holds the HMAC-SHA256 bundle signing key. The docs use `MNEMOCORE_BUNDLE_KEY` by convention; the CLI fails if the named variable is unset or empty. |
+
+On Windows, `SystemRoot` is also read to locate system tools when restricting file permissions. It is an OS variable, not a MnemoCore setting. See [DREAM.md](DREAM.md) for the dream switch matrix and [CLI.md](CLI.md) for bundle signing.
+
+---
+
+## Reference Constants
+
+User-visible defaults and limits, read from code by `scripts/docs/gen_reference.py` and verified in CI:
+
+<!-- BEGIN GENERATED: constants -->
+| Constant | Value | Source |
+| --- | --- | --- |
+| `BinaryHDV` width | 256 bits | `BinaryHDV.bits` |
+| SQLite schema version | 3 | `agent_memory.schema.SCHEMA_VERSION` |
+| Default database path (`mnemocore-v3`, `mnemocore-mcp`) | `mnemocore_v3.db` | `mcp.v3_stdio.DEFAULT_DB_PATH` |
+| Candidate budget (default / maximum) | 5000 / 10000 | `hybrid.runtime.DEFAULT_CANDIDATE_BUDGET`, `MAX_CANDIDATE_BUDGET` |
+| Maximum JSON-RPC payload (default) | 1048576 bytes | `mcp.v3_stdio.MAX_PAYLOAD_BYTES` |
+| `compile_context` token budget (default) | 1200 | `AgentMemory.compile_context(token_budget=...)` |
+| Cache-stable context defaults | `max_pinned_bytes=25600`, `max_pinned_lines=200`, `observation_token_budget=4000`, `tail_token_budget=1000` | `CacheStableContextConfig` |
+| Assisted review budget defaults | `max_notes=30`, `max_input_tokens=6000`, `max_output_tokens=1200`, `max_reviews_per_session=2`, `batch_ttl_seconds=300` | `ReviewBudget` |
+| Decay defaults (fallback half-life in days, floor, access boost) | `half_life_days=30.0`, `floor=0.3`, `access_boost=0.1` | `DecayConfig` |
+| Kind-aware decay half-lives in days (`DecayConfig.kind_aware()`) | `observation=14.0`, `episode=21.0`, `summary=45.0`, `decision=90.0`, `fact=90.0`, `procedure=180.0`, `preference=none` | `DEFAULT_KIND_HALF_LIVES_DAYS` |
+| `SourceTrust` order (lowest to highest) | `EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` = `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT` | `SourceTrust.rank` |
+<!-- END GENERATED: constants -->
+
+---
+
 ## CLI (`mnemocore-v3`) & MCP (`mnemocore-mcp`) Flags
 
 ### Global Scope & Output Flags (`mnemocore-v3`)
@@ -139,7 +194,7 @@ decay = DecayConfig.kind_aware(
 - `--agent AGENT` — Exact agent scope ID (default: `default`)
 - `--workspace WORKSPACE` — Optional project/workspace scope ID
 - `--json` — Emit machine-readable JSON output
-- `--version` — Print CLI version (`6.2.0`) and exit
+- `--version` - Print the installed CLI version and exit
 
 Key subcommand flags:
 

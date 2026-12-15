@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import sqlite3
-import unicodedata
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -12,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
+from mnemocore._surface import serialize_record, validate_identifier_text
 from mnemocore.agent_memory import (
     AgentMemory,
     MemoryKind,
@@ -49,16 +49,7 @@ def _validate_memory_id(memory_id: str) -> str:
 def _validate_scope_identifier(value: str | None, field_name: str) -> str | None:
     if value is None:
         return None
-    normalized = value.strip()
-    if not normalized:
-        raise ValueError(f"{field_name} must not be blank")
-    if len(normalized) > MAX_IDENTIFIER_LENGTH:
-        raise ValueError(
-            f"{field_name} must be at most {MAX_IDENTIFIER_LENGTH} characters"
-        )
-    if any(unicodedata.category(character) == "Cc" for character in normalized):
-        raise ValueError(f"{field_name} must not contain control characters")
-    return normalized
+    return validate_identifier_text(value, field_name)
 
 
 class V3ScopeRequest(BaseModel):
@@ -156,20 +147,6 @@ async def _authorize(request: Request, scope: MemoryScope) -> None:
         )
 
 
-def _memory(record: Any) -> dict[str, Any]:
-    return {
-        "id": record.id,
-        "kind": record.kind.value,
-        "content": record.content,
-        "metadata": dict(record.metadata),
-        "status": record.status.value,
-        "confidence": record.confidence,
-        "observed_at": record.observed_at.isoformat(),
-        "created_at": record.created_at.isoformat(),
-        "updated_at": record.updated_at.isoformat(),
-    }
-
-
 def _validate_ready_schema(path: Path) -> None:
     """Cheap read-only schema-version check for pre-initialised DB paths.
 
@@ -234,7 +211,7 @@ async def remember(request: Request, body: V3RememberRequest):
             metadata=body.metadata,
             confidence=body.confidence,
         )
-        return {"scope_key": scope.scope_key, "memory": _memory(record)}
+        return {"scope_key": scope.scope_key, "memory": serialize_record(record)}
     finally:
         await factory.close()
 
@@ -250,7 +227,7 @@ async def recall(request: Request, body: V3RecallRequest):
             "scope_key": scope.scope_key,
             "results": [
                 {
-                    "memory": _memory(result.memory),
+                    "memory": serialize_record(result.memory),
                     "score": result.score,
                     "scoring_version": result.scoring_version,
                     "score_components": dict(result.score_components),
@@ -270,7 +247,7 @@ async def get(memory_id: str, request: Request, scope: V3ScopeRequest = Depends(
     factory, runtime = await _open(request, exact_scope)
     try:
         record = await runtime.get(memory_id)
-        return {"scope_key": exact_scope.scope_key, "memory": _memory(record)}
+        return {"scope_key": exact_scope.scope_key, "memory": serialize_record(record)}
     except MemoryNotFoundError as error:
         raise HTTPException(status_code=404, detail="memory not found") from error
     finally:
@@ -285,7 +262,7 @@ async def forget(memory_id: str, request: Request, scope: V3ForgetRequest = Depe
     factory, runtime = await _open(request, exact_scope)
     try:
         record = await runtime.forget(memory_id, reason=scope.reason)
-        return {"scope_key": exact_scope.scope_key, "memory": _memory(record)}
+        return {"scope_key": exact_scope.scope_key, "memory": serialize_record(record)}
     except MemoryNotFoundError as error:
         raise HTTPException(status_code=404, detail="memory not found") from error
     finally:
