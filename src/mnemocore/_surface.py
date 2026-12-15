@@ -185,6 +185,8 @@ def validate_identifier_text(value: Any, label: str) -> str:
         raise ValueError(f"{label} must be at most {MAX_IDENTIFIER_LENGTH} characters")
     if any(unicodedata.category(ch) == "Cc" for ch in normalized):
         raise ValueError(f"{label} must not contain control characters")
+    if any(0xD800 <= ord(ch) <= 0xDFFF for ch in normalized):
+        raise ValueError(f"{label} must not contain surrogate characters")
     return normalized
 
 
@@ -202,6 +204,8 @@ async def iter_pages(
     page_size: int = DEFAULT_PAGE_SIZE,
 ) -> AsyncIterator[Sequence[MemoryRecord]]:
     """Yield successive ``memory.list()`` pages until exhausted or capped."""
+    if isinstance(page_size, bool) or not isinstance(page_size, int) or page_size < 1:
+        raise ValueError("page_size must be a positive integer")
     scanned = 0
     offset = 0
     while max_records is None or scanned < max_records:
@@ -327,9 +331,11 @@ async def compile_context(
                 scope, query, limit=limit, hidden_memory_ids=hidden_ids
             )
         else:
-            from mnemocore.hybrid import HybridMemoryRuntime
+            from mnemocore.hybrid import DecayConfig, HybridMemoryRuntime
 
-            temp_runtime = HybridMemoryRuntime(memory, scope=scope)
+            temp_runtime = HybridMemoryRuntime(
+                memory, scope=scope, decay=DecayConfig.kind_aware()
+            )
             try:
                 dynamic_hits = await temp_runtime.recall(
                     scope, query, limit=limit, hidden_memory_ids=hidden_ids

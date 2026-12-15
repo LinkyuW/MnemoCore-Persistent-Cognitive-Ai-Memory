@@ -51,7 +51,11 @@ def write_tx(
             yield
             conn.commit()
         except BaseException:
-            conn.rollback()
+            if conn.in_transaction:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             raise
         return
 

@@ -27,7 +27,7 @@ v7 consolidation work. The package version string is unchanged (`6.2.0`). Featur
 - **REST memory payload fields** `trust` (`"untrusted-stored-content"`), `scope` (`tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`), `valid_from` and `valid_to` on every `/v3/memories` response. Existing keys are unchanged.
 - **`scripts/docs/gen_reference.py`** (stdlib only): generates the MCP tool table, CLI command table (including the options `mnemocore-v3 mcp` forwards), user-visible constants, decay half-lives and the SQLite schema (main database and hybrid sidecar) inside Markdown from code. `--check` exits 1 with a diff when a block is stale, rejects malformed markers, flags hard-coded HDV widths that contradict `BinaryHDV.bits`, and requires every MCP tool to be documented in `docs/API.md`. Covered by `tests/deployment/test_docs_generated.py`.
 - **LongMemEval and LoCoMo evaluation harnesses** (`benchmarks/longmemeval_eval.py`, `benchmarks/locomo_eval.py`, shared `benchmarks/_public_eval.py` and a stdlib OpenAI-compatible client in `benchmarks/_llm_eval.py`) with an offline `--dry-run` and a deterministic mock LLM, retry, usage capture, a `--max-usd` and `--max-calls` budget guard and a response cache. Verified offline only (`benchmarks/test_public_eval_harness.py`, 38 tests). No real run exists, so no numbers are published, and the judge and answer prompts must be checked against the official repositories first.
-- **New tests**: `tests/agent_memory/test_tx.py`, `test_util.py`, `test_top_level_exports.py`, `tests/integrations/test_surface_helpers.py`, and extended CLI and API tests. The suite is 1,364 tests (1,360 collected plus 4 Hypothesis property tests), up from 1,260.
+- **New tests**: `tests/agent_memory/test_tx.py`, `test_util.py`, `test_top_level_exports.py`, `tests/integrations/test_surface_helpers.py`, and extended CLI and API tests. The suite is 1,368 tests (1,364 collected plus 4 Hypothesis property tests), up from 1,260.
 - **`docs/FEATURES.md`** (stable vs experimental feature inventory).
 
 ### Removed
@@ -40,9 +40,7 @@ v7 consolidation work. The package version string is unchanged (`6.2.0`). Featur
 ### Fixed
 
 - `write_tx`: top-level store writes use `allow_nested=False`, so a write can no longer silently join a caller's open transaction that is later rolled back (matches the previous raw `BEGIN IMMEDIATE` behavior); a nested rollback no longer masks the original SQLite error when SQLite already aborted the outer transaction.
-- CLI export on Windows: the staged bundle file is restricted to the current user before any bytes are written.
-
-- **`mnemocore-v3 export` on Windows.** It used `erasure._restrict_file_permissions`, which does nothing on Windows. It now calls `portable.restrict_bundle_file_permissions`: `0600` on POSIX, a current-user-only ACL through `icacls` on Windows, and it fails closed with `BundleError` if the ACL cannot be applied.
+- **`mnemocore-v3 export` on Windows.** It used `erasure._restrict_file_permissions`, which does nothing on Windows. It now calls `portable.restrict_bundle_file_permissions` on the staged file before any bytes are written: `0600` on POSIX, a current-user-only ACL through `icacls` on Windows, and it fails closed with `BundleError` if the ACL cannot be applied.
 - **`mnemocore-v3 mcp` dropped most stdio flags.** The subcommand re-declared only 4 of the stdio server flags, so `--admission`, `--memory-review` and the review budgets could not be passed. It now keeps the shared scope and `--db` options and forwards every other argument to the stdio server's own parser. Other commands still reject unknown flags.
 - **`mnemocore-v3 compile-context`** now honors per-model hiding (`--model`) and the same bounds as the MCP tool.
 - **Dream providers** share one retry loop (`_with_retries`) instead of two copies.

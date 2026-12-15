@@ -1284,8 +1284,11 @@ class SyncHybridMemoryRuntime:
         return self._memory._run(lambda: self._runtime.apply(plan))
 
     def close(self) -> None:
-        self._runtime._release_projections()
-        self._memory.close()
+        try:
+            with self._memory._lock:
+                self._runtime._release_projections()
+        finally:
+            self._memory.close()
 
     def __enter__(self) -> "SyncHybridMemoryRuntime":
         return self

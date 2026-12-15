@@ -38,10 +38,10 @@ jobs:
           pip install -e ".[dev]"
 
       - name: Run Ruff lint (includes import sorting)
-        run: ruff check src tests benchmarks
+        run: ruff check src tests benchmarks scripts
 
       - name: Run Ruff format check
-        run: ruff format --check --diff src tests benchmarks
+        run: ruff format --check --diff src tests benchmarks scripts
 
       - name: Run mypy (configuration in pyproject.toml)
         run: mypy
