@@ -486,6 +486,8 @@ class SQLiteMemoryStore:
         valid_at: Optional[str] = None,
         known_at: Optional[str] = None,
     ) -> builtins.list[RecallResult]:
+        if embedder is not None:
+            raise ValidationError("embedder is not supported by SQLiteMemoryStore")
         return await self._run(
             _recall,
             scope,
@@ -494,7 +496,6 @@ class SQLiteMemoryStore:
             limit=limit,
             as_of=as_of,
             use_hdv_rerank=use_hdv_rerank,
-            embedder=embedder,
             include_ancestors=include_ancestors,
             valid_at=valid_at,
             known_at=known_at,
