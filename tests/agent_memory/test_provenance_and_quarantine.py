@@ -678,7 +678,7 @@ async def test_remember_derived_is_atomic_when_relation_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P1-5: a kill between insert and relation writes leaves zero partial state."""
-    import mnemocore.agent_memory.provenance as provenance_mod
+    import mnemocore.agent_memory.sqlite_provenance as provenance_mod
     import mnemocore.agent_memory.sqlite_writes as sqlite_writes_mod
 
     db_path = tmp_path / "derived-atomic.db"

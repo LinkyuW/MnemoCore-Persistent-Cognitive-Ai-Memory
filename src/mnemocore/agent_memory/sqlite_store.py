@@ -40,16 +40,15 @@ from .models import (
     MemoryStatus,
     RecallResult,
 )
-from .provenance import (
-    DownstreamBlastRadius,
-    SourceTrust,
+from .provenance import DownstreamBlastRadius, SourceTrust
+from .sqlite_codecs import _row_to_lifecycle_record
+from .sqlite_explain import _explain
+from .sqlite_provenance import (
     _quarantine,
     _remember_derived_sqlite,
     _restore,
     _trace_downstream_sqlite,
 )
-from .sqlite_codecs import _row_to_lifecycle_record
-from .sqlite_explain import _explain
 from .sqlite_rebuild import _rebuild
 from .sqlite_recall import _apply_hdv_rerank as _recall_apply_hdv_rerank
 from .sqlite_recall import _recall
