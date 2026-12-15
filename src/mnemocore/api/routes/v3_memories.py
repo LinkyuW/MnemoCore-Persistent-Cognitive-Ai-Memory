@@ -11,7 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Depends, HTTPException, Request, status
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator
 
-from mnemocore._surface import validate_identifier_text
+from mnemocore._surface import serialize_record, validate_identifier_text
 from mnemocore.agent_memory import (
     AgentMemory,
     MemoryKind,
@@ -147,20 +147,6 @@ async def _authorize(request: Request, scope: MemoryScope) -> None:
         )
 
 
-def _memory(record: Any) -> dict[str, Any]:
-    return {
-        "id": record.id,
-        "kind": record.kind.value,
-        "content": record.content,
-        "metadata": dict(record.metadata),
-        "status": record.status.value,
-        "confidence": record.confidence,
-        "observed_at": record.observed_at.isoformat(),
-        "created_at": record.created_at.isoformat(),
-        "updated_at": record.updated_at.isoformat(),
-    }
-
-
 def _validate_ready_schema(path: Path) -> None:
     """Cheap read-only schema-version check for pre-initialised DB paths.
 
@@ -225,7 +211,7 @@ async def remember(request: Request, body: V3RememberRequest):
             metadata=body.metadata,
             confidence=body.confidence,
         )
-        return {"scope_key": scope.scope_key, "memory": _memory(record)}
+        return {"scope_key": scope.scope_key, "memory": serialize_record(record)}
     finally:
         await factory.close()
 
@@ -241,7 +227,7 @@ async def recall(request: Request, body: V3RecallRequest):
             "scope_key": scope.scope_key,
             "results": [
                 {
-                    "memory": _memory(result.memory),
+                    "memory": serialize_record(result.memory),
                     "score": result.score,
                     "scoring_version": result.scoring_version,
                     "score_components": dict(result.score_components),
@@ -261,7 +247,7 @@ async def get(memory_id: str, request: Request, scope: V3ScopeRequest = Depends(
     factory, runtime = await _open(request, exact_scope)
     try:
         record = await runtime.get(memory_id)
-        return {"scope_key": exact_scope.scope_key, "memory": _memory(record)}
+        return {"scope_key": exact_scope.scope_key, "memory": serialize_record(record)}
     except MemoryNotFoundError as error:
         raise HTTPException(status_code=404, detail="memory not found") from error
     finally:
@@ -276,7 +262,7 @@ async def forget(memory_id: str, request: Request, scope: V3ForgetRequest = Depe
     factory, runtime = await _open(request, exact_scope)
     try:
         record = await runtime.forget(memory_id, reason=scope.reason)
-        return {"scope_key": exact_scope.scope_key, "memory": _memory(record)}
+        return {"scope_key": exact_scope.scope_key, "memory": serialize_record(record)}
     except MemoryNotFoundError as error:
         raise HTTPException(status_code=404, detail="memory not found") from error
     finally:
