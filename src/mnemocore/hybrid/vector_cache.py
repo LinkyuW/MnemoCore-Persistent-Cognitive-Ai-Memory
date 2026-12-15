@@ -83,6 +83,10 @@ class ScopedHDVCache:
         self._encoder_version = encoder_version
         self._lock = threading.RLock()
         self._entries: OrderedDict[str, tuple[CacheKey, int]] = OrderedDict()
+        # Lexical token sets share the vector entries' keys and lifecycle:
+        # invalidate/sync_with/clear and LRU eviction drop both together, so
+        # forgotten, quarantined or erased content never lingers here either.
+        self._token_sets: dict[str, tuple[CacheKey, frozenset[str]]] = {}
         self._hits = 0
         self._misses = 0
         self._evictions = 0
@@ -156,10 +160,35 @@ class ScopedHDVCache:
             self._entries.move_to_end(record.id)
 
             while len(self._entries) > self._max_entries:
-                self._entries.popitem(last=False)
+                evicted_id, _ = self._entries.popitem(last=False)
+                self._token_sets.pop(evicted_id, None)
                 self._evictions += 1
 
             return vector
+
+    def get_or_tokenize(
+        self,
+        record: MemoryRecord,
+        *,
+        tokenize: Callable[[str], frozenset[str]],
+    ) -> frozenset[str]:
+        """Return the cached lexical token set for *record*, tokenizing on a miss.
+
+        Token sets are only kept for records whose HDV vector is cached under
+        the same key, so they are bounded by ``max_entries`` and are evicted
+        or invalidated together with the vector.
+        """
+        key = self.make_key(record)
+        with self._lock:
+            existing = self._token_sets.get(record.id)
+            if existing is not None and existing[0] == key:
+                return existing[1]
+        tokens = tokenize(record.content)
+        with self._lock:
+            vector_entry = self._entries.get(record.id)
+            if vector_entry is not None and vector_entry[0] == key:
+                self._token_sets[record.id] = (key, tokens)
+        return tokens
 
     def invalidate(self, memory_id: str) -> bool:
         """Remove *memory_id* from the cache if present."""
@@ -167,6 +196,7 @@ class ScopedHDVCache:
             raise ValueError("memory_id must be a non-empty string")
         with self._lock:
             removed = self._entries.pop(memory_id, None)
+            self._token_sets.pop(memory_id, None)
             return removed is not None
 
     def sync_with(self, active_records: Iterable[MemoryRecord]) -> int:
@@ -185,12 +215,15 @@ class ScopedHDVCache:
             stale_ids = [mid for mid in self._entries if mid not in active_ids]
             for mid in stale_ids:
                 del self._entries[mid]
+            for mid in [mid for mid in self._token_sets if mid not in active_ids]:
+                del self._token_sets[mid]
             return len(stale_ids)
 
     def clear(self, *, reset_stats: bool = False) -> None:
         """Clear all cached vectors (and optionally reset counters)."""
         with self._lock:
             self._entries.clear()
+            self._token_sets.clear()
             if reset_stats:
                 self._hits = 0
                 self._misses = 0
