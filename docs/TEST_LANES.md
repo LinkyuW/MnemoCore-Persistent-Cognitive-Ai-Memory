@@ -71,14 +71,14 @@ PYTHONPATH=src python -m pytest tests/deployment -q
 $env:PYTHONPATH = "src"
 
 # Full local suite
-python -m pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py benchmarks/test_agent_memory_baseline.py -q
+python -m pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py benchmarks/test_agent_memory_baseline.py benchmarks/test_public_eval_harness.py -q
 ```
 
 > **Windows App Control / Hypothesis note**: On Windows environments where Windows App Control blocks `hypothesis`'s native `_native` extension DLL during plugin discovery, pass `-p no:hypothesispytest` and exclude the Hypothesis-only property file locally (Linux CI always runs `tests/test_binary_hdv_properties.py` in full across Python 3.10 to 3.13):
 >
 > ```powershell
 > $env:PYTHONPATH = "src"
-> python -m pytest -p no:hypothesispytest --ignore=tests/test_binary_hdv_properties.py tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py benchmarks/test_agent_memory_baseline.py -q
+> python -m pytest -p no:hypothesispytest --ignore=tests/test_binary_hdv_properties.py tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py benchmarks/test_agent_memory_baseline.py benchmarks/test_public_eval_harness.py -q
 > ```
 
 ---

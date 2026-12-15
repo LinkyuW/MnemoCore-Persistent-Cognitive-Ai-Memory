@@ -29,11 +29,11 @@ flowchart TD
         Hybrid["HybridRetriever<br/>FTS5 BM25 + ScopedHDVCache + Bitemporal PPR"]
         Compiler["Context Compiler<br/>pack_context + CacheStableContextCompiler"]
         Provenance["ASI06 Provenance & Quarantine<br/>SourceTrust + Blast Radius"]
-        Utility["Counterfactual Utility & Sleep<br/>UtilityLedger + run_sleep_cycle"]
+        Utility["Counterfactual Utility & Sleep<br/>UtilityLedger + run_sleep_cycle (experimental)"]
         Review["Assisted Review<br/>MemoryReviewSession (Proposals-Only)"]
         Planner["Retrieval Planner<br/>plan_retrieval (intent-aware)"]
-        Conflicts["Contradiction Detection<br/>find_contradictions / detect_contradictions"]
-        Dreamer["Dreamer<br/>bounded, proposals-only consolidation"]
+        Conflicts["Contradiction Detection (experimental)<br/>find_contradictions / detect_contradictions"]
+        Dreamer["Dreamer<br/>plan stable, model execution experimental"]
         Onboarding["Onboarding<br/>plan_onboarding / apply_onboarding"]
         Sidecar[("Hybrid Sidecar<br/>rebuildable .hybrid.db file")]
     end
@@ -136,7 +136,7 @@ Every query, index, and trigger enforces exact `scope_key` boundaries (`tenant_i
    - Score-shape & coverage abstention (`AbstentionConfig`) fires **before** counterfactual utility reranking so off-topic or unanswerable queries cannot be rescued by stale utility scores.
    - `DecayConfig.kind_aware()` applies Ebbinghaus decay differentiated by `MemoryKind` (fast decay for `observation` / `episode`, slow for `fact` / `decision` / `procedure`, zero decay for `preference`).
 5. **Prompt-Cache-Stable Context Compilation**:
-   - `pack_context()` performs token-budgeted submodular diversity packing (`MAX_CONTEXT_TOKENS`).
+   - `pack_context()` performs token-budgeted submodular diversity packing (caller-supplied `token_budget`).
    - `CacheStableContextCompiler` lays out an append-only prefix (`memory_blocks` capped at `25 KiB` / `200` lines + append-only `ACTIVE` observations sorted by `(created_at, id)`) followed by a `CACHE_BREAKPOINT_MARKER` and dynamic per-turn recall tail, preserving 100% byte-for-byte prefix stability across turns.
 
 ---
@@ -157,7 +157,7 @@ Every query, index, and trigger enforces exact `scope_key` boundaries (`tenant_i
 
 - **OWASP ASI06 Provenance Anti-Laundering**: `Provenance` records (`source_trust`, `derived_from`, `origin`, `caveats`) enforce monotonic minimum trust (`derive_provenance` / `remember_derived`) so unverified `EXTERNAL_UNTRUSTED` inputs can never be laundered into `USER_DIRECT` or `VERIFIED_CODE` through summarization.
 - **Quarantine & Blast Radius Forensics**: `quarantine()` partitions compromised memories out of default `get()`, `recall()`, `list()`, `export_bundle()`, `remember_derived()`, and `MemoryReviewSession`, while `trace_downstream()` runs cycle-safe BFS (`DownstreamBlastRadius`) over `derived_from` and `memory_relations`. `restore()` cleanly re-admits verified records.
-- **Counterfactual Utility & Sleep-with-Ground-Truth**: `UtilityLedger` maintains `ONLINE_RANK_WEIGHT == 0.0` so noisy online signals never mutate rank; verified `counterfactual` / `verified_check` outcomes require `>= 2` distinct harmful tasks before retiring or per-model hiding.
+- **Counterfactual Utility & Sleep-with-Ground-Truth** (sleep cycle is experimental): `UtilityLedger` maintains `ONLINE_RANK_WEIGHT == 0.0` so noisy online signals never mutate rank; verified `counterfactual` / `verified_check` outcomes require `>= 2` distinct harmful tasks before retiring or per-model hiding.
 - **Portable Bundles & Assisted Review**: `export_bundle` / `import_bundle` produce canonical integer-milli JSON bundles (`mnemocore.portable/1`) with optional HMAC-SHA256 signatures and secret scanning; `--memory-review assisted` exposes 3 strictly read-only, budget-bounded proposal tools over out-of-band approved IDs.
 
 ---

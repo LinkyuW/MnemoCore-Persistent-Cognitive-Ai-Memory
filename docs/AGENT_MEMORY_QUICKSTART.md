@@ -18,7 +18,7 @@ Optional extras:
 - `pip install "mnemocore[dev]"` — test, typecheck, and lint toolchain.
 - `pip install "mnemocore[mcp]"` - FastMCP adapter in `mnemocore.integrations.mcp` (the stdio `mnemocore-mcp` server needs no extra).
 - `pip install "mnemocore[semantic]"` - optional dense `SemanticEmbedder` backend.
-- `pip install "mnemocore[all]"` - every optional extra.
+- `pip install "mnemocore[all]"` - the `server` and `mcp` extras (not `semantic` or `dev`).
 
 ---
 

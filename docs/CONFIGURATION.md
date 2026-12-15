@@ -105,7 +105,7 @@ decay = DecayConfig.kind_aware(
 
 ---
 
-### 5. Counterfactual Retirement & Sleep Policies (`PrunePolicy` / `SleepPrunePolicy`)
+### 5. Counterfactual Retirement & Sleep Policies (`PrunePolicy` / `SleepPrunePolicy`, experimental)
 
 `mnemocore.agent_memory.utility.PrunePolicy` and `mnemocore.hybrid.sleep.SleepPrunePolicy`:
 

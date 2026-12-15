@@ -120,7 +120,7 @@ Discover multi-hop supporting facts with zero LLM calls:
 
 ---
 
-## 5. Submodular Context Packing & Conformal Risk Control (experimental)
+## 5. Submodular Context Packing (stable) & Conformal Risk Control (experimental)
 
 - **`pack_context(hits, *, token_budget, term_weights=None, ...)`** (`mnemocore.hybrid.context_packer`): Maximizes the order-invariant monotone submodular objective `F(S) = sum(r_i) + lambda * sum(w_t * sqrt(c_t(S)))` under a strict token budget with best-singleton fallback. Pair with `compute_idf_term_weights(response.results, query=...)`.
 - **Experimental: `calibrate_conformal_threshold(samples, *, alpha=0.05, grid=None)` & `apply_conformal_gate(score, calibration)`** (`mnemocore.hybrid.conformal`, import from `mnemocore.experimental`): Split-conformal risk control over a fixed threshold grid providing finite-sample false-acceptance guarantees.

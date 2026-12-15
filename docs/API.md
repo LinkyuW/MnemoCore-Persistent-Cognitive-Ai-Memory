@@ -49,7 +49,7 @@ Implemented in `mnemocore.agent_memory.conflicts`; import from `mnemocore.experi
 - `ReviewBudget`, `ReviewPolicy(enabled=False, approved_scope=..., approved_ids=None, approval_verifier=None, allow_metadata_approval=False, ...)`, `MemoryReviewSession` (`maintenance_status()`, `next_batch()`, `submit_review()`).
 
 ### Hybrid Retrieval (`mnemocore.hybrid`)
-- `HybridMemoryRuntime` / `SyncHybridMemoryRuntime`: `.recall(scope, query, *, limit=10, hidden_memory_ids=None, kind=None)`, `.recall_with_plan(scope, query, *, limit=10, hidden_memory_ids=None, kind=None, reference_time=None, utility_scores=None, utility_weight=0.0, abstention=None) -> PlannedRetrievalResponse`, `.remember(...)`, `.get(...)`, `.forget(...)`, `.apply(plan)`, `.last_retrieval_observability`. Constructor options include `enable_planning`, `enable_ppr`, `ppr_weight`, `projection_store`, and `persist_projections`.
+- `HybridMemoryRuntime` / `SyncHybridMemoryRuntime`: `.recall(scope, query, *, limit=10, hidden_memory_ids=None, kind=None, reference_time=None, utility_scores=None, utility_weight=0.0)`, `.recall_with_plan(scope, query, *, limit=10, hidden_memory_ids=None, kind=None, reference_time=None, utility_scores=None, utility_weight=0.0, abstention=None) -> PlannedRetrievalResponse`, `.remember(...)`, `.get(...)`, `.forget(...)`, `.apply(plan)`, `.last_retrieval_observability`. Constructor options include `enable_planning`, `enable_ppr`, `ppr_weight`, `projection_store`, and `persist_projections`.
 - `plan_retrieval(query, *, reference_time=None, enable_ppr=True, enable_temporal=True, enable_decay=True) -> RetrievalPlan` (`mnemocore.hybrid.planner`): deterministic, zero-LLM intent planner. `RetrievalPlan` carries `original_query`, `effective_query`, `intent` (`"exact_lookup"`, `"temporal"`, `"associative_multihop"`), `temporal`, `entities`, `use_ppr`, `use_decay`, `has_technical_identifiers`, `strategy_boosts`. Also `filter_records_by_temporal_plan`, `record_matches_temporal_plan`, `RetrievalIntent`.
 - `RetrievalObservability(candidate_count, scoring_version, abstained, abstention_reason, intent, ppr_used, fts_backend)` (`mnemocore.hybrid.contracts`): content-free diagnostics of the latest retrieval; `intent` is the planner intent.
 - `ScopedProjectionStore.for_main_db(path, *, scope, read_only=False)` (`mnemocore.hybrid`): rebuildable `<db>.hybrid.db` sidecar (`quantized_embeddings`, `graph_nodes`, `graph_edges`, `projection_meta`).
@@ -140,7 +140,7 @@ Everything below is **experimental**: implemented and tested, but not called by 
 from mnemocore.experimental import run_sleep_cycle, calibrate_conformal_threshold
 ```
 
-Importing any of these names from the top-level `mnemocore` package still works for one release but emits `DeprecationWarning: mnemocore.<name> is experimental; import it from mnemocore.experimental`.
+The 17 of these names that were previously exported from the top-level `mnemocore` package still import from there for one release but emit `DeprecationWarning: mnemocore.<name> is experimental; import it from mnemocore.experimental`. The others were never top-level; import them from `mnemocore.experimental`.
 
 | Group | Names |
 | --- | --- |

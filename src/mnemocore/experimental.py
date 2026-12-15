@@ -36,8 +36,9 @@ Groups
   ``MemoryTier``, ``TierProjection``, ``GraphProjection``,
   ``rebuild_tier_projection``, ``rebuild_graph_projection``.
 
-Importing these names from the top-level ``mnemocore`` package still works for
-one release but emits a :class:`DeprecationWarning`.
+The 17 names that were previously exported from the top-level ``mnemocore``
+package still import from there for one release but emit a
+:class:`DeprecationWarning`. The others were never top-level.
 """
 
 from __future__ import annotations
