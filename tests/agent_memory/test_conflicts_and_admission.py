@@ -10,6 +10,7 @@ import pytest
 
 import mnemocore
 import mnemocore.agent_memory as agent_memory_pkg
+import mnemocore.experimental as mnemocore_experimental
 from mnemocore.agent_memory import (
     AdmissionConfig,
     AgentMemory,
@@ -245,11 +246,17 @@ async def test_admit_or_skip_override_dup_preserves_admitted_decision(
         assert old_rec.id in res.decision.contradiction_ids
 
 
-def test_conflict_exports_consistent_across_levels() -> None:
-    assert mnemocore.ContradictionCandidate is ContradictionCandidate
-    assert mnemocore.ContradictionConfig is ContradictionConfig
-    assert mnemocore.detect_contradictions is detect_contradictions
-    assert mnemocore.find_contradictions is find_contradictions
+def test_conflict_exports_are_experimental_and_consistent() -> None:
+    for name, target in (
+        ("ContradictionCandidate", ContradictionCandidate),
+        ("ContradictionConfig", ContradictionConfig),
+        ("detect_contradictions", detect_contradictions),
+        ("find_contradictions", find_contradictions),
+    ):
+        assert name not in mnemocore.__all__
+        assert getattr(mnemocore_experimental, name) is target
+        with pytest.warns(DeprecationWarning, match="mnemocore.experimental"):
+            assert getattr(mnemocore, name) is target
     assert agent_memory_pkg.find_contradictions is find_contradictions
 
 
