@@ -1173,7 +1173,7 @@ def test_caveat_overflow_raises_bundle_error(tmp_path: Path) -> None:
         assert conn.execute("SELECT COUNT(*) FROM memories").fetchone()[0] == 0
 
 
-async def test_client_import_fallback_keeps_keyed_chain_valid(tmp_path: Path) -> None:
+async def test_client_import_keeps_keyed_chain_valid(tmp_path: Path) -> None:
     from mnemocore.agent_memory.client import AgentMemory
     from mnemocore.agent_memory.sqlite_store import SQLiteMemoryStore
 
@@ -1182,7 +1182,6 @@ async def test_client_import_fallback_keeps_keyed_chain_valid(tmp_path: Path) ->
     store = await SQLiteMemoryStore.open(tmp_path / "keyed.db", hmac_key=b"k" * 16)
     try:
         memory = AgentMemory(store, scope)
-        memory._store_import_bundle_supports_extended = False
         report = await memory.import_bundle(bundle, allow_rescope=True)
         assert report.imported == 1
         result = await memory.verify_chain()

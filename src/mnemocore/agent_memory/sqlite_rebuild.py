@@ -26,6 +26,7 @@ from .sqlite_codecs import (
 )
 from .sqlite_writes import _canonical_json, _connection_scope
 from .timeline import parse_superseded_payload
+from .tx import write_tx
 
 
 def _record_from_remembered_event(path: Path, event: MemoryEvent) -> MemoryRecord:
@@ -731,8 +732,7 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("BEGIN IMMEDIATE")
+            with write_tx(connection):
                 rows = connection.execute(
                     """
                     SELECT * FROM memory_events
@@ -871,11 +871,7 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
                     """,
                     plan.relations,
                 )
-                connection.commit()
                 return len(plan.records)
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(
             f"Failed to rebuild memory projections in {path}: {error}"

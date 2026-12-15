@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -676,14 +678,15 @@ async def test_remember_derived_is_atomic_when_relation_write_fails(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """P1-5: a kill between insert and relation writes leaves zero partial state."""
-    import mnemocore.agent_memory.provenance as provenance_mod
+    import mnemocore.agent_memory.sqlite_provenance as provenance_mod
+    import mnemocore.agent_memory.sqlite_writes as sqlite_writes_mod
 
     db_path = tmp_path / "derived-atomic.db"
     scope = _scope()
     async with await AgentMemory.open(db_path, scope=scope) as mem:
         src = await mem.remember("source for atomic derived")
 
-        real_connect = provenance_mod._connect
+        real_connect = sqlite_writes_mod._connect
 
         class _KillerConnection:
             def __init__(self, real: sqlite3.Connection) -> None:
@@ -704,10 +707,15 @@ async def test_remember_derived_is_atomic_when_relation_write_fails(
                     raise RuntimeError("simulated kill during relation write")
                 return self._real.execute(sql, parameters)
 
-        def wrapped_connect(path: Path) -> Any:
-            return _KillerConnection(real_connect(path))
+        @contextmanager
+        def killer_scope(path: Path) -> Iterator[Any]:
+            real = real_connect(path)
+            try:
+                yield _KillerConnection(real)
+            finally:
+                real.close()
 
-        monkeypatch.setattr(provenance_mod, "_connect", wrapped_connect)
+        monkeypatch.setattr(provenance_mod, "_connection_scope", killer_scope)
         with pytest.raises(RuntimeError, match="simulated kill"):
             await mem.remember_derived(
                 "derived that must not partially persist",

@@ -10,7 +10,7 @@ import stat
 import threading
 import unicodedata
 import weakref
-from collections.abc import Callable, Iterator, Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from datetime import timedelta
@@ -52,6 +52,7 @@ from .sqlite_codecs import (
 )
 from .store import MemoryWrite
 from .timeline import build_superseded_payload, parse_superseded_payload
+from .tx import write_tx
 
 # Process-wide caches keyed by file identity (st_dev, st_ino[, st_mode]) to avoid
 # redundant `PRAGMA journal_mode=WAL` header checks and `chmod 0o600` syscalls on
@@ -165,20 +166,8 @@ def _bind_connection(
 
 
 @contextmanager
-def _connection_scope(
-    path: Path,
-    *,
-    connect_fn: Callable[[Path], sqlite3.Connection] | None = None,
-) -> Iterator[sqlite3.Connection]:
+def _connection_scope(path: Path) -> Iterator[sqlite3.Connection]:
     """Yield a thread-bound reusable SQLite connection or open a short-lived one."""
-    if connect_fn is not None and connect_fn is not _connect:
-        connection = connect_fn(path)
-        try:
-            yield connection
-        finally:
-            connection.close()
-        return
-
     key = _canonical_path_key(path) if str(path) != ":memory:" else ":memory:"
     by_path: dict[str, sqlite3.Connection] | None = getattr(
         _THREAD_ACTIVE_CONNS, "by_path", None
@@ -703,8 +692,7 @@ def _remember(
 ) -> MemoryRecord:
     try:
         with _connection_scope(path) as connection:
-            try:
-                connection.execute("BEGIN IMMEDIATE")
+            with write_tx(connection):
                 record = _remember_on_conn(
                     connection,
                     path,
@@ -719,11 +707,7 @@ def _remember(
                     valid_to=valid_to,
                     hmac_key=hmac_key,
                 )
-                connection.commit()
                 return record
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(f"Failed to remember memory in {path}: {error}") from error
 
@@ -756,8 +740,7 @@ def _remember_many(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("BEGIN IMMEDIATE")
+            with write_tx(connection):
                 for source_id in source_ids:
                     source = connection.execute(
                         "SELECT status FROM memories WHERE scope_key = ? AND id = ?",
@@ -899,11 +882,7 @@ def _remember_many(
                         hmac_key=hmac_key,
                     )
                     records.append(record)
-                connection.commit()
                 return records
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(f"Failed to remember memories in {path}: {error}") from error
 
@@ -954,8 +933,7 @@ def _forget(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("BEGIN IMMEDIATE")
+            with write_tx(connection):
                 existing = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
                     (scope.scope_key, memory_id),
@@ -967,7 +945,6 @@ def _forget(
 
                 record = _row_to_record(path, existing)
                 if record.status is MemoryStatus.FORGOTTEN:
-                    connection.commit()
                     return record
                 if record.status is not MemoryStatus.ACTIVE:
                     raise MemoryConflictError(
@@ -1127,11 +1104,7 @@ def _forget(
                         "forgotten memory projection disappeared during forget"
                     )
                 result = _row_to_record(path, forgotten)
-                connection.commit()
                 return result
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(f"Failed to forget memory in {path}: {error}") from error
 
@@ -1176,9 +1149,7 @@ def _supersede(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-
+            with write_tx(connection):
                 # A well-formed retry key is deliberately consulted before any
                 # validation of the new payload or source id.
                 if isinstance(idempotency_key, str):
@@ -1205,7 +1176,6 @@ def _supersede(
                                 "Idempotent supersession refers to a missing replacement projection"
                             )
                         replacement = _row_to_record(path, replacement_row)
-                        connection.commit()
                         return replacement
 
                 normalized_idempotency_key = _validate_supersede_idempotency_key(
@@ -1556,11 +1526,7 @@ def _supersede(
                     created_at=timestamp,
                     hmac_key=hmac_key,
                 )
-                connection.commit()
                 return replacement
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(f"Failed to supersede memory in {path}: {error}") from error
 

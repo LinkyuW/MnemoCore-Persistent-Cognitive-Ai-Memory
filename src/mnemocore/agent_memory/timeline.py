@@ -10,6 +10,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
+from ._util import format_utc_micro
 from .errors import StorageError, ValidationError
 from .models import (
     MAX_IDENTIFIER_LENGTH,
@@ -71,12 +72,7 @@ class SupersessionReplay:
     evidence_source_memory_id: str
 
 
-def _canonical_timestamp(value: datetime) -> str:
-    return (
-        value.astimezone(timezone.utc)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
+_canonical_timestamp = format_utc_micro
 
 
 def _parse_query_timestamp(value: Any, name: str) -> datetime:

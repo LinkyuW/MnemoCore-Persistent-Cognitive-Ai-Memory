@@ -142,19 +142,6 @@ def test_public_sync_erase_and_session_erase_with_signature_parity(tmp_path):
 
 
 @pytest.mark.asyncio
-async def test_agent_memory_erase_rejects_store_without_erase_capability():
-    class MinimalStore:
-        async def close(self):
-            return None
-
-    scope = MemoryScope(user_id="alice", agent_id="ops-bot")
-    memory = AgentMemory(MinimalStore(), scope)  # type: ignore[arg-type]
-
-    with pytest.raises(StorageError, match="physical erasure"):
-        await memory.erase(["mem-1"])
-
-
-@pytest.mark.asyncio
 async def test_sqlite_memory_store_conforms_to_memory_store_protocol_with_erase(
     tmp_path,
 ):

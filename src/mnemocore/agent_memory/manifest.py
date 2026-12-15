@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from types import MappingProxyType
 from typing import Any
 
+from ._util import format_utc_micro
 from .canonical import canonical_sha256
 from .errors import ValidationError
 from .hashchain import verify_chain
@@ -201,7 +202,7 @@ def build_manifest(
     timestamp = (
         generated_at
         if generated_at is not None
-        else utc_now().isoformat(timespec="microseconds").replace("+00:00", "Z")
+        else format_utc_micro(utc_now())
     )
     body = _manifest_body(
         format=MANIFEST_FORMAT,

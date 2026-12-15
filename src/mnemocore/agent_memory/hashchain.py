@@ -12,6 +12,7 @@ from dataclasses import dataclass
 from typing import Any
 from uuid import uuid4
 
+from ._util import format_utc_micro, key_to_bytes
 from .canonical import canonical_dumps, canonical_loads, canonical_sha256
 from .errors import ValidationError
 from .models import utc_now
@@ -49,15 +50,7 @@ def _normalize_trigger_sql(sql: str) -> str:
 def _normalize_hmac_key(hmac_key: bytes | str | None) -> bytes | None:
     if hmac_key is None:
         return None
-    if isinstance(hmac_key, str):
-        key_bytes = hmac_key.encode("utf-8")
-    elif isinstance(hmac_key, (bytes, bytearray)):
-        key_bytes = bytes(hmac_key)
-    else:
-        raise ValidationError("hmac_key must be bytes, str, or None")
-    if not key_bytes:
-        raise ValidationError("hmac_key must not be empty")
-    return key_bytes
+    return key_to_bytes(hmac_key, "hmac_key", ValidationError, "bytes, str, or None")
 
 
 @dataclass(frozen=True, slots=True)
@@ -393,7 +386,7 @@ def append_journal_entry(
     timestamp = (
         created_at
         if created_at is not None
-        else utc_now().isoformat(timespec="microseconds").replace("+00:00", "Z")
+        else format_utc_micro(utc_now())
     )
     resolved_entry_id = uuid4().hex if entry_id is None else entry_id
     prev_seq, prev_hash = journal_head(conn, scope_key)

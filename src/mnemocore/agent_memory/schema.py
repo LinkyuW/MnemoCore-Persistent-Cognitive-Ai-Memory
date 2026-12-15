@@ -23,6 +23,7 @@ from .models import (
     MemoryScope,
     MemoryStatus,
 )
+from .tx import write_tx
 
 SCHEMA_VERSION = 3
 
@@ -1501,31 +1502,29 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
 def initialize_or_migrate(connection: sqlite3.Connection, path: Path) -> None:
     """Initialize or migrate *connection* atomically, validating exact fingerprints."""
     try:
-        connection.execute("BEGIN IMMEDIATE")
-        version = connection.execute("PRAGMA user_version").fetchone()[0]
-        if version == 0:
-            _execute_statements(connection, _TABLE_SCHEMA_V3)
-            _validate_tables(connection, _TABLE_INFO_V3)
-            _execute_statements(connection, _AUXILIARY_SCHEMA_V3)
-        elif version == 1:
-            _validate_schema(connection, 1)
-            _migrate_v1_to_v2(connection)
-            _migrate_v2_to_v3(connection)
-        elif version == 2:
-            _validate_schema(connection, 2)
-            _migrate_v2_to_v3(connection)
-        elif version != SCHEMA_VERSION:
-            raise sqlite3.DatabaseError(
-                f"unsupported schema version {version}; expected {SCHEMA_VERSION}"
-            )
-        _validate_schema(connection, SCHEMA_VERSION)
-        if version == SCHEMA_VERSION:
-            for statement in _PERFORMANCE_INDEX_STATEMENTS_V3:
-                connection.execute(statement)
-        connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-        connection.commit()
+        with write_tx(connection):
+            version = connection.execute("PRAGMA user_version").fetchone()[0]
+            if version == 0:
+                _execute_statements(connection, _TABLE_SCHEMA_V3)
+                _validate_tables(connection, _TABLE_INFO_V3)
+                _execute_statements(connection, _AUXILIARY_SCHEMA_V3)
+            elif version == 1:
+                _validate_schema(connection, 1)
+                _migrate_v1_to_v2(connection)
+                _migrate_v2_to_v3(connection)
+            elif version == 2:
+                _validate_schema(connection, 2)
+                _migrate_v2_to_v3(connection)
+            elif version != SCHEMA_VERSION:
+                raise sqlite3.DatabaseError(
+                    f"unsupported schema version {version}; expected {SCHEMA_VERSION}"
+                )
+            _validate_schema(connection, SCHEMA_VERSION)
+            if version == SCHEMA_VERSION:
+                for statement in _PERFORMANCE_INDEX_STATEMENTS_V3:
+                    connection.execute(statement)
+            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
     except sqlite3.Error as error:
-        connection.rollback()
         original_cause: BaseException = error
         while original_cause.__cause__ is not None:
             original_cause = original_cause.__cause__

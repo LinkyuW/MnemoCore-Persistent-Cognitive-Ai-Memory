@@ -8,18 +8,13 @@ import math
 from collections.abc import Mapping
 from typing import Any
 
+from ._util import reject_surrogates
 from .errors import ValidationError
 
 _MAX_DEPTH = 100
 
 
-def _reject_surrogates(value: str, path: str) -> None:
-    try:
-        value.encode("utf-8")
-    except UnicodeEncodeError as error:
-        raise ValidationError(
-            f"canonical JSON rejects lone UTF-16 surrogate at {path}"
-        ) from error
+_SURROGATE_MESSAGE = "canonical JSON rejects lone UTF-16 surrogate at {}"
 
 
 def _normalize_value(
@@ -36,7 +31,7 @@ def _normalize_value(
     if value is None or isinstance(value, bool):
         return value
     if isinstance(value, str):
-        _reject_surrogates(value, path)
+        reject_surrogates(value, _SURROGATE_MESSAGE, path)
         return value
     if isinstance(value, int):
         return value
@@ -56,7 +51,7 @@ def _normalize_value(
                     raise ValidationError(
                         f"canonical JSON object keys must be strings at {path}"
                     )
-                _reject_surrogates(key, f"{path}.<key>")
+                reject_surrogates(key, _SURROGATE_MESSAGE, f"{path}.<key>")
                 normalized[key] = _normalize_value(
                     item,
                     f"{path}.{key}",

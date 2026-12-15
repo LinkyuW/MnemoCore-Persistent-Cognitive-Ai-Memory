@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, BinaryIO
 from uuid import uuid4
 
+from ._util import format_utc_micro
 from .errors import (
     MemoryConflictError,
     MemoryNotFoundError,
@@ -209,22 +210,6 @@ def _finalize_hybrid_sidecar_scrub(sidecar_path: Path, tmp_sidecar: Path) -> Non
     for suffix in ("-wal", "-shm"):
         Path(f"{sidecar_path}{suffix}").unlink(missing_ok=True)
     _restrict_file_permissions(sidecar_path)
-
-
-def _scrub_hybrid_sidecar(
-    db_path: Path,
-    scope_key: str,
-    erased: set[str],
-) -> None:
-    """Physically erase *erased* IDs from co-located ``<db>.hybrid.db`` sidecar."""
-    prepared = _prepare_hybrid_sidecar_scrub(db_path, scope_key, erased)
-    if prepared is None:
-        return
-    sidecar_path, tmp_sidecar = prepared
-    try:
-        _finalize_hybrid_sidecar_scrub(sidecar_path, tmp_sidecar)
-    finally:
-        _cleanup_temp_db_files(tmp_sidecar)
 
 
 def _iter_chunks(
@@ -666,9 +651,7 @@ def physically_erase(
             retained_count = int(retained_row[0]) if retained_row is not None else 0
             erased_ids = tuple(sorted(erased))
             erased_at = utc_now()
-            erased_at_str = erased_at.isoformat(timespec="microseconds").replace(
-                "+00:00", "Z"
-            )
+            erased_at_str = format_utc_micro(erased_at)
             journal_entry = append_journal_entry(
                 rewritten,
                 scope_key=scope_key,

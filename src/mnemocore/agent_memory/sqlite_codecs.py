@@ -11,6 +11,7 @@ from enum import Enum
 from pathlib import Path
 from typing import Any, Optional, TypeVar
 
+from ._util import format_utc_micro
 from .errors import AgentMemoryError, StorageError, ValidationError
 from .models import (
     MemoryEvent,
@@ -26,12 +27,7 @@ from .models import (
 _EnumT = TypeVar("_EnumT", bound=Enum)
 
 
-def _timestamp_to_storage(value: datetime) -> str:
-    return (
-        value.astimezone(timezone.utc)
-        .isoformat(timespec="microseconds")
-        .replace("+00:00", "Z")
-    )
+_timestamp_to_storage = format_utc_micro
 
 
 def _timestamp_from_storage(value: str, name: str) -> datetime:

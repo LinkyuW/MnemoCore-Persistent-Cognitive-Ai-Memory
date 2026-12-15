@@ -40,16 +40,15 @@ from .models import (
     MemoryStatus,
     RecallResult,
 )
-from .provenance import (
-    DownstreamBlastRadius,
-    SourceTrust,
+from .provenance import DownstreamBlastRadius, SourceTrust
+from .sqlite_codecs import _row_to_lifecycle_record
+from .sqlite_explain import _explain
+from .sqlite_provenance import (
     _quarantine,
     _remember_derived_sqlite,
     _restore,
     _trace_downstream_sqlite,
 )
-from .sqlite_codecs import _row_to_lifecycle_record
-from .sqlite_explain import _explain
 from .sqlite_rebuild import _rebuild
 from .sqlite_recall import _apply_hdv_rerank as _recall_apply_hdv_rerank
 from .sqlite_recall import _recall
@@ -487,6 +486,8 @@ class SQLiteMemoryStore:
         valid_at: Optional[str] = None,
         known_at: Optional[str] = None,
     ) -> builtins.list[RecallResult]:
+        if embedder is not None:
+            raise ValidationError("embedder is not supported by SQLiteMemoryStore")
         return await self._run(
             _recall,
             scope,
@@ -495,7 +496,6 @@ class SQLiteMemoryStore:
             limit=limit,
             as_of=as_of,
             use_hdv_rerank=use_hdv_rerank,
-            embedder=embedder,
             include_ancestors=include_ancestors,
             valid_at=valid_at,
             known_at=known_at,
