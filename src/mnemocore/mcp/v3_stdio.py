@@ -6,6 +6,7 @@ import argparse
 import asyncio
 import json
 import math
+import re
 import sqlite3
 import stat
 import sys
@@ -62,6 +63,8 @@ MAX_PAYLOAD_BYTES = 1_048_576
 MIN_PAYLOAD_BYTES = 128
 MAX_CONFIGURABLE_PAYLOAD_BYTES = 64 * 1024 * 1024
 MAX_HEADER_BYTES = 16_384
+# RFC 7230 Content-Length is 1*DIGIT; anything else desyncs framing.
+_CONTENT_LENGTH_RE = re.compile(r"[0-9]{1,20}")
 MAX_DRAIN_BYTES = 2 * 1024 * 1024
 MAX_APPROVED_FILE_BYTES = 5 * 1024 * 1024
 
@@ -265,7 +268,16 @@ def read_framed_message(
                     f"Malformed header line: {decoded!r}", fatal=not drained
                 )
             key, val = decoded.split(":", 1)
-            headers[key.strip().lower()] = val.strip()
+            normalized_key = key.strip().lower()
+            normalized_val = val.strip()
+            previous = headers.get(normalized_key)
+            if previous is not None and previous != normalized_val:
+                drained = _drain_headers(stream, header_bytes)
+                raise ProtocolParseError(
+                    f"Conflicting duplicate {normalized_key} header",
+                    fatal=not drained,
+                )
+            headers[normalized_key] = normalized_val
 
             line = stream.readline(MAX_HEADER_BYTES + 1)
             if not line:
@@ -282,12 +294,12 @@ def read_framed_message(
 
         if "content-length" not in headers:
             raise ProtocolParseError("Missing Content-Length header")
-        try:
-            content_length = int(headers["content-length"])
-        except ValueError as exc:
-            raise ProtocolParseError("Invalid Content-Length header") from exc
-        if content_length < 0:
-            raise ProtocolParseError("Negative Content-Length header")
+        # RFC 7230: Content-Length is 1*DIGIT. ``int()`` would also accept
+        # "1_0", "+5", and surrounding whitespace, which desyncs framing.
+        raw_length = headers["content-length"]
+        if not _CONTENT_LENGTH_RE.fullmatch(raw_length):
+            raise ProtocolParseError("Invalid Content-Length header")
+        content_length = int(raw_length)
         if content_length > max_payload_bytes:
             drained = _drain_bytes(stream, content_length, max_drain=drain_limit)
             raise PayloadTooLargeError(
@@ -462,6 +474,14 @@ def _tool_definitions(
                         "type": "boolean",
                         "default": False,
                         "description": "Whether to return forgotten records.",
+                    },
+                    "include_quarantined": {
+                        "type": "boolean",
+                        "default": False,
+                        "description": (
+                            "Whether to return quarantined records (needed to review "
+                            "content that was quarantined in this scope)."
+                        ),
                     },
                 },
                 "required": ["memory_id"],
@@ -1088,8 +1108,13 @@ class V3StdioMCPServer:
             if not isinstance(memory_id, str) or not memory_id.strip():
                 raise ValueError("'memory_id' must be a non-empty string")
             include_forgotten = _parse_bool_arg(arguments, "include_forgotten", False)
+            include_quarantined = _parse_bool_arg(
+                arguments, "include_quarantined", False
+            )
             record = await self._memory.get(
-                memory_id, include_forgotten=include_forgotten
+                memory_id,
+                include_forgotten=include_forgotten,
+                include_quarantined=include_quarantined,
             )
             return serialize_record(record)
 
@@ -1834,14 +1859,20 @@ async def _run_server(
             raise ValueError(
                 "--memory-review assisted requires an explicit non-empty --workspace"
             )
-        raw_ids: list[str] = []
+        # `None` means "no allowlist configured" (distinct from an explicit empty
+        # allowlist, which approves nothing); only build a list when the operator
+        # actually supplied IDs, otherwise the diagnostic
+        # `missing_trusted_approval` reason can never be produced.
+        raw_ids: list[str] | None = None
         if args.review_approved_ids:
-            raw_ids.extend(
+            raw_ids = [
                 part.strip()
                 for part in args.review_approved_ids.split(",")
                 if part.strip()
-            )
+            ]
         if args.review_approved_file:
+            if raw_ids is None:
+                raw_ids = []
             raw_ids.extend(_load_approved_ids_from_file(args.review_approved_file))
         budget = ReviewBudget(
             max_notes=args.review_max_notes,

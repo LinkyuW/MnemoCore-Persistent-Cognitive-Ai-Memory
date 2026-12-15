@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI, Request, status
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import ValidationError as PydanticValidationError
 
@@ -29,6 +30,22 @@ from mnemocore.api.scope_authorization import ScopeAuthorizer
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_BODY_BYTES = 512 * 1024
+
+# Starlette renamed the 413 status constant in 0.47 while the ``server`` extra
+# still allows much older FastAPI/Starlette releases.
+_HTTP_413_CONTENT_TOO_LARGE = getattr(status, "HTTP_413_CONTENT_TOO_LARGE", 413)
+
+
+def _json_safe_loc(loc: Any) -> list[Any]:
+    """Return a validation error location that is always JSON serialisable."""
+    parts = loc if isinstance(loc, (list, tuple)) else (loc,)
+    return [
+        part
+        if isinstance(part, (str, int)) and not isinstance(part, bool)
+        else str(part)
+        for part in parts
+    ]
+
 
 _SECURITY_HEADERS: tuple[tuple[bytes, bytes], ...] = (
     (b"x-content-type-options", b"nosniff"),
@@ -147,7 +164,7 @@ class _BodySizeLimitMiddleware:
             declared_length = next(iter(parsed_values))
             if declared_length > self.max_body_bytes:
                 response = JSONResponse(
-                    status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                    status_code=_HTTP_413_CONTENT_TOO_LARGE,
                     content={"detail": "request body too large"},
                 )
                 await response(scope, receive, send)
@@ -176,7 +193,7 @@ class _BodySizeLimitMiddleware:
                 total_bytes += len(chunk)
                 if total_bytes > self.max_body_bytes:
                     response = JSONResponse(
-                        status_code=status.HTTP_413_CONTENT_TOO_LARGE,
+                        status_code=_HTTP_413_CONTENT_TOO_LARGE,
                         content={"detail": "request body too large"},
                     )
                     await response(scope, receive, send)
@@ -319,19 +336,34 @@ def create_v3_app(
             content={"detail": detail},
         )
 
+    def _validation_details(errors: Any) -> list[dict[str, Any]]:
+        # Never echo ``err["input"]``: the stock handler mirrors request body
+        # fragments back to the caller, and non-JSON values (NaN, Infinity, lone
+        # surrogates) make it raise, turning a 422 into a 500.
+        return [
+            {
+                "loc": _json_safe_loc(err.get("loc", ())),
+                "msg": str(err.get("msg", "Validation error")),
+                "type": str(err.get("type", "value_error")),
+            }
+            for err in errors
+        ]
+
+    @app.exception_handler(RequestValidationError)
+    async def handle_request_validation_error(
+        _request: Request, exc: RequestValidationError
+    ) -> JSONResponse:
+        return JSONResponse(
+            status_code=422, content={"detail": _validation_details(exc.errors())}
+        )
+
     @app.exception_handler(PydanticValidationError)
     async def handle_pydantic_validation_error(
         _request: Request, exc: PydanticValidationError
     ) -> JSONResponse:
-        details = [
-            {
-                "loc": list(err.get("loc", ())),
-                "msg": str(err.get("msg", "Validation error")),
-                "type": str(err.get("type", "value_error")),
-            }
-            for err in exc.errors()
-        ]
-        return JSONResponse(status_code=422, content={"detail": details})
+        return JSONResponse(
+            status_code=422, content={"detail": _validation_details(exc.errors())}
+        )
 
     app.include_router(v3_memories_router)
     return app

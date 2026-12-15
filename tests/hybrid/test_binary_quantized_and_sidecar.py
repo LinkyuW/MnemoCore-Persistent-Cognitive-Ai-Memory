@@ -903,3 +903,52 @@ def test_runtime_open_closes_memory_on_init_failure(tmp_path: Path) -> None:
     with SyncAgentMemory.open(db_path, scope=scope) as mem:
         rec = mem.remember("post-failure write ok", kind=MemoryKind.FACT)
         assert rec.id
+
+
+class _ModelLessEmbedder:
+    """An embedder with no ``model_name``: identity must still be unique per object."""
+
+    def __init__(self, vector: tuple[float, ...]) -> None:
+        self._vector = vector
+
+    def embed(self, text: str) -> tuple[float, ...]:
+        return self._vector
+
+
+def test_embedder_identity_is_never_reused_between_live_instances() -> None:
+    """``id()`` must not key the cache: CPython reuses heap addresses.
+
+    Regression: two different models of the same class could share one identity
+    (a freed instance's address is reused), so a fresh embedder was served the
+    previous model's vectors with no error.
+    """
+    from mnemocore.hybrid.semantic import _embedder_identity
+
+    first = _ModelLessEmbedder((1.0, 0.0))
+    second = _ModelLessEmbedder((0.0, 1.0))
+    identities = {_embedder_identity(first), _embedder_identity(second)}
+    assert len(identities) == 2
+    # Stable per live object.
+    assert _embedder_identity(first) == _embedder_identity(first)
+
+    callable_ids = {
+        _embedder_identity(CallableEmbedder(lambda text: (1.0, 0.0))),
+        _embedder_identity(CallableEmbedder(lambda text: (1.0, 0.0))),
+    }
+    assert len(callable_ids) == 2
+
+
+def test_embedding_cache_does_not_serve_one_model_another_models_vectors(
+    tmp_path: Path,
+) -> None:
+    """A per-call embedder must never be served a previous model's vector."""
+    scope = MemoryScope(tenant_id="acme", user_id="alice", agent_id="bot")
+    record = MemoryRecord("m-1", scope, MemoryKind.FACT, "cache identity probe")
+    cache = ScopedEmbeddingCache(scope, max_entries=16)
+
+    first = cache.get_or_embed_quantized(record, _ModelLessEmbedder((1.0, 0.0)))
+    for _ in range(8):
+        fresh = _ModelLessEmbedder((0.0, 1.0))
+        served = cache.get_or_embed_quantized(record, fresh)
+        assert served[0] == (0.0, 1.0)
+        assert served[0] != first[0]

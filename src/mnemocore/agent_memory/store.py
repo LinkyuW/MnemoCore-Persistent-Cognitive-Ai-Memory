@@ -195,6 +195,7 @@ class MemoryStore(Protocol):
         memory_ids: Sequence[str],
         *,
         cascade: bool = False,
+        erase_blocks: bool = False,
     ) -> ErasureReceipt: ...
 
     async def upsert_block(

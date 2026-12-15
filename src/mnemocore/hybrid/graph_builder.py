@@ -34,7 +34,7 @@ from mnemocore.agent_memory import MemoryRecord, MemoryScope
 
 from .associative import RelationEdge
 from .contracts import ExactScopeError
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 from .fts_index import DEFAULT_STOPWORDS, _tokenize
 from .projection_store import ScopedProjectionStore
 from .retrieval import BinaryHDV
@@ -367,9 +367,18 @@ def extract_entities(text: str) -> tuple[str, ...]:
 
         words = [m.group(0) for m in span_matches]
         span_start = span_matches[0].start()
-        # Trim leading stopwords from multi-word capitalized phrases (e.g., "The Project Atlas").
-        while words and words[0].casefold() in _ENTITY_STOPWORDS:
-            words.pop(0)
+        # Trim leading stopwords from multi-word capitalized phrases (e.g., "The
+        # Project Atlas"). Bounded by an index scan: ``words.pop(0)`` here made a
+        # single greedy title-case span quadratic (a 100 KB run of "The " cost
+        # seconds of CPU), which is reachable from untrusted record content.
+        first_kept = 0
+        while (
+            first_kept < len(words)
+            and words[first_kept].casefold() in _ENTITY_STOPWORDS
+        ):
+            first_kept += 1
+        if first_kept:
+            words = words[first_kept:]
         if not words:
             continue
         if len(words) >= 2:
@@ -468,6 +477,12 @@ def infer_associative_edges(
 ) -> tuple[RelationEdge, ...]:
     """Infer bounded, exact-scope associative :class:`RelationEdge` links.
 
+    Determinism note: with a persistent projection store the incremental path
+    keeps the documented bounds, but its eviction policy is arrival-ordered, so
+    a long-lived process can hold a slightly different edge set than a cold
+    rebuild of the same records. Treat ``edges()`` as "a valid bounded graph for
+    this record set", not as a byte-stable function of the input.
+
     Emits:
     - ``co_entity`` edges weighted by per-scope entity IDF overlap (skipping
       high-frequency hub entities above
@@ -484,8 +499,9 @@ def infer_associative_edges(
       exceeds ``max_hdv_candidates`` records.
 
     Only active and historical superseded records within the same scope
-    can be linked. Outgoing edges per source node are capped at
-    ``max_edges_per_node`` by descending confidence.
+    can be linked. Each node's total incident degree (in + out) is capped at
+    ``max_edges_per_node`` by descending confidence, applied symmetrically so a
+    hub cannot monopolise the graph from either side.
     """
     _validate_infer_params(
         synonymy_threshold=synonymy_threshold,
@@ -497,12 +513,12 @@ def infer_associative_edges(
         max_hdv_candidates=max_hdv_candidates,
     )
 
-    # Deduplicate keeping the latest record per (scope_key, id) BEFORE
-    # eligibility filtering so a later QUARANTINED/FORGOTTEN revision
-    # cleanly suppresses any earlier ACTIVE snapshot.
-    latest_by_scope_and_id: dict[tuple[str, str], MemoryRecord] = {}
-    for record in records:
-        latest_by_scope_and_id[(record.scope.scope_key, record.id)] = record
+    # Deduplicate keeping the latest revision per (scope_key, id) BEFORE
+    # eligibility filtering so a QUARANTINED/FORGOTTEN revision cleanly
+    # suppresses an earlier ACTIVE snapshot, whatever the input order is.
+    latest_by_scope_and_id = dedupe_latest_revisions(
+        records, key=lambda record: (record.scope.scope_key, record.id)
+    )
 
     by_scope: dict[str, list[MemoryRecord]] = defaultdict(list)
     for (skey, _rid), record in latest_by_scope_and_id.items():
@@ -1080,13 +1096,16 @@ class ScopedGraphIndex:
             ):
                 return self._edges_cache
 
-            latest_by_id: dict[str, MemoryRecord] = {}
             for rec in records:
                 if rec.scope != self._scope:
                     raise ExactScopeError(
                         "record scope does not match the ScopedGraphIndex scope"
                     )
-                latest_by_id[rec.id] = rec
+            # Order-independent revision collapse: a historical snapshot may
+            # carry an older ACTIVE revision after a newer QUARANTINED one, and
+            # "last iteration wins" would resurrect the quarantined record as a
+            # graph node (see mnemocore.hybrid.eligibility).
+            latest_by_id = dedupe_latest_revisions(records)
 
             eligible_list = [
                 rec
@@ -1103,18 +1122,17 @@ class ScopedGraphIndex:
             for mid, rec in eligible.items():
                 updated_iso = rec.updated_at.isoformat()
                 prev = self._nodes.get(mid)
-                if (
-                    prev is not None
-                    and prev.updated_at == updated_iso
-                    and prev.status == rec.status.value
-                ):
-                    continue
                 content_hash = hashlib.sha256(rec.content.encode("utf-8")).hexdigest()
+                # Content hash is a real dirty signal: an imported/restored
+                # snapshot can change content or session without bumping
+                # `updated_at`, and stale edges would keep pointing at the old
+                # lineage.
                 if (
                     prev is None
                     or prev.updated_at != updated_iso
-                    or prev.content_sha256 != content_hash
                     or prev.status != rec.status.value
+                    or prev.content_sha256 != content_hash
+                    or prev.session_id != _extract_session_id(rec)
                 ):
                     dirty_records.append((rec, content_hash))
 

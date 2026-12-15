@@ -84,7 +84,7 @@ def _quarantine(
 
                 record = _row_to_record(path, existing)
                 if record.status is not MemoryStatus.ACTIVE:
-                    raise ValidationError(
+                    raise MemoryConflictError(
                         f"Memory {memory_id!r} cannot be quarantined because its status is "
                         f"{record.status.value!r}"
                     )
@@ -275,7 +275,9 @@ def _restore(
 
                 record = _row_to_record(path, existing)
                 if record.status is not MemoryStatus.QUARANTINED:
-                    raise ValidationError(
+                    # Forgetting is terminal: a forgotten record has no
+                    # `restored` transition, so this is a state conflict.
+                    raise MemoryConflictError(
                         f"Memory {memory_id!r} cannot be restored because its status is "
                         f"{record.status.value!r}"
                     )
@@ -568,7 +570,9 @@ def _remember_derived_sqlite(
                             f"Memory {source_id!r} was not found in this scope"
                         )
                     if rec.status is not MemoryStatus.ACTIVE:
-                        raise ValidationError(
+                        # A resolved-but-wrong lifecycle state is a conflict, not
+                        # malformed input: same class as restore()/forget().
+                        raise MemoryConflictError(
                             f"Derived source {source_id!r} must be active, found {rec.status.value!r}"
                         )
                     sources.append(rec)

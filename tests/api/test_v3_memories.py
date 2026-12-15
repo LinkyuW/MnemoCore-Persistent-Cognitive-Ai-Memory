@@ -421,3 +421,38 @@ def test_v3_memory_payload_carries_scope_trust_and_validity_window(tmp_path):
         json={**_scope(), "query": "serializer fact"},
     )
     assert recall.json()["results"][0]["memory"]["trust"] == "untrusted-stored-content"
+
+
+@pytest.mark.parametrize(
+    "raw_body",
+    [
+        '{"tenant_id":"t","user_id":"u","agent_id":"a","content":"n","metadata":{"x":NaN}}',
+        '{"tenant_id":"t","user_id":"u","agent_id":"a","content":"n","confidence":NaN}',
+        '{"tenant_id":"t","user_id":"u","agent_id":"a","content":"n","confidence":Infinity}',
+    ],
+)
+def test_v3_request_validation_errors_are_422_not_500(tmp_path, raw_body):
+    """A non-JSON-serialisable field must not turn validation into a 500.
+
+    FastAPI raises ``RequestValidationError`` (not pydantic's ``ValidationError``)
+    for request parsing, and its stock handler echoes ``input`` back through
+    ``json.dumps``, which raises on NaN/Infinity and answers 500.
+    """
+
+    class _AllowAllAuthorizer:
+        async def authorize(self, request, scope):
+            return True
+
+    client = _client(tmp_path / "v3.sqlite", authorizer=_AllowAllAuthorizer())
+    response = client.post(
+        "/v3/memories",
+        content=raw_body,
+        headers={"content-type": "application/json"},
+    )
+
+    assert response.status_code == 422, response.text
+    assert "Internal Server Error" not in response.text
+    detail = response.json()["detail"]
+    assert detail and set(detail[0]) == {"loc", "msg", "type"}
+    # The raw request value is never mirrored back to the caller.
+    assert "input" not in detail[0]

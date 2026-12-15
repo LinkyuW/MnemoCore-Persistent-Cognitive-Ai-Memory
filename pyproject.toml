@@ -105,11 +105,32 @@ path = "src/mnemocore/_version.py"
 packages = ["src/mnemocore"]
 
 [tool.hatch.build.targets.sdist]
+# An explicit, complete list: a source distribution must build, run the
+# documented test suite, and resolve every link the README points at. The root
+# manifests and the two workflow files are included because `tests/deployment`
+# and `tests/integrations` read them, so an unpacked sdist can run the suite
+# it ships (`python scripts/ops/check_links.py` and `pytest tests/deployment`
+# both pass from the extracted tree).
 include = [
     "src/",
-    "README.md",
-    "LICENSE",
+    "tests/",
+    "benchmarks/",
+    "scripts/",
+    "docs/",
+    "examples/",
+    "integrations/",
+    "spaces/",
+    ".github/workflows/",
     "CHANGELOG.md",
+    "CONTRIBUTING.md",
+    "LICENSE",
+    "README.md",
+    "ROADMAP.md",
+    "SECURITY.md",
+    "glama.json",
+    "pyproject.toml",
+    "server.json",
+    "smithery.yaml",
 ]
 
 # ── Pytest ─────────────────────────────────────────────────────────────────────

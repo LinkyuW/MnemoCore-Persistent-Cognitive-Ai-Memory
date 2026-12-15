@@ -16,8 +16,13 @@ import argparse
 import re
 import sys
 from pathlib import Path
+from urllib.parse import unquote
 
-_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)")
+# The target is captured up to the closing parenthesis so legal Markdown such as
+# ``[x](my file.md)`` (spaces) or ``[x](a%20b.md)`` is checked too; an optional
+# ``"title"`` suffix is stripped afterwards.
+_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)]*)\)")
+_TITLE_SUFFIX_RE = re.compile(r'\s+(?:"[^"]*"|\'[^\']*\')\s*$')
 _SKIP_PREFIXES = ("http://", "https://", "mailto:", "#", "<")
 _SKIP_FILES = frozenset(
     {"CHANGELOG.md"}
@@ -41,10 +46,10 @@ def check(root: Path) -> list[tuple[Path, str]]:
         except OSError:
             continue
         for match in _LINK_RE.finditer(text):
-            target = match.group(1).strip()
+            target = _TITLE_SUFFIX_RE.sub("", match.group(1)).strip()
             if not target or target.startswith(_SKIP_PREFIXES):
                 continue
-            target = target.split("#", 1)[0].strip()
+            target = unquote(target).split("#", 1)[0].strip()
             if not target or target.startswith("/"):
                 continue
             if path.name in _SKIP_FILES:

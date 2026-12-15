@@ -434,7 +434,14 @@ class SQLiteMemoryStore:
         return await self._run(_rebuild, scope)
 
     async def scope_watermark(self, scope: MemoryScope) -> tuple[int, int, str]:
-        """Return a monotonic content-free change marker for *scope*."""
+        """Return a content-free change marker for *scope*.
+
+        The marker combines the newest ``memory_events`` rowid, the active
+        memory count, and the newest ``memories.updated_at``. It changes
+        whenever the scope's events or active set change; it is not guaranteed
+        to increase monotonically, because ``physically_erase()`` rewrites the
+        database file and rowids are not preserved.
+        """
         return await self._run(_with_conn, lambda conn: _scope_watermark(conn, scope))
 
     async def erase(
@@ -443,6 +450,7 @@ class SQLiteMemoryStore:
         memory_ids: Sequence[str],
         *,
         cascade: bool = False,
+        erase_blocks: bool = False,
     ) -> ErasureReceipt:
         def _erase_and_invalidate(
             path: Path,
@@ -450,6 +458,7 @@ class SQLiteMemoryStore:
             ids: Sequence[str],
             *,
             cascade: bool,
+            erase_blocks: bool,
         ) -> ErasureReceipt:
             _close_cached_connections(path)
             try:
@@ -458,6 +467,7 @@ class SQLiteMemoryStore:
                     scope_key,
                     ids,
                     cascade=cascade,
+                    erase_blocks=erase_blocks,
                     hmac_key=self._hmac_key,
                 )
             finally:
@@ -470,6 +480,7 @@ class SQLiteMemoryStore:
             scope.scope_key,
             memory_ids,
             cascade=cascade,
+            erase_blocks=erase_blocks,
         )
 
     async def recall(
@@ -541,6 +552,7 @@ class SQLiteMemoryStore:
                 read_only=read_only,
                 owner_agent_id=owner_agent_id,
                 caller_agent_id=caller_agent_id,
+                hmac_key=self._hmac_key,
             ),
         )
 
@@ -583,6 +595,7 @@ class SQLiteMemoryStore:
                 separator=separator,
                 expected_version=expected_version,
                 caller_agent_id=caller_agent_id,
+                hmac_key=self._hmac_key,
             ),
         )
 
@@ -606,6 +619,7 @@ class SQLiteMemoryStore:
                 new_text,
                 expected_version=expected_version,
                 caller_agent_id=caller_agent_id,
+                hmac_key=self._hmac_key,
             ),
         )
 
@@ -619,7 +633,11 @@ class SQLiteMemoryStore:
         return await self._run(
             _with_conn,
             lambda conn: _delete_block(
-                conn, scope, label, caller_agent_id=caller_agent_id
+                conn,
+                scope,
+                label,
+                caller_agent_id=caller_agent_id,
+                hmac_key=self._hmac_key,
             ),
         )
 

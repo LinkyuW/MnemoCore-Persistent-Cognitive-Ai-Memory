@@ -9,12 +9,12 @@ import pytest
 from mnemocore.agent_memory import (
     AgentMemory,
     AgentMemoryError,
+    MemoryConflictError,
     MemoryKind,
     MemoryNotFoundError,
     MemoryScope,
     MemoryWrite,
     SyncAgentMemory,
-    ValidationError,
 )
 from mnemocore.hybrid import (
     SCORING_VERSION,
@@ -290,7 +290,7 @@ def test_sync_runtime_rejects_an_inactive_plan_source_without_writing(tmp_path):
             ),
         )
 
-        with pytest.raises(ValidationError, match="source must be active"):
+        with pytest.raises(MemoryConflictError, match="source must be active"):
             SyncHybridMemoryRuntime(memory, scope=scope).apply(plan)
 
         assert "sync plan must never be written" not in {
@@ -448,7 +448,7 @@ async def test_apply_rejects_superseded_or_contradicted_sources_without_writes(
             )
             before = [record.id for record in await memory.list()]
 
-            with pytest.raises(ValidationError, match="source must be active"):
+            with pytest.raises(MemoryConflictError, match="source must be active"):
                 await runtime.apply(plan)
 
             assert [record.id for record in await memory.list()] == before

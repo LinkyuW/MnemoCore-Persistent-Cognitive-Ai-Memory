@@ -846,10 +846,16 @@ class MemoryReviewSession:
         )
 
 
-def parse_approved_ids(raw: Iterable[str] | None) -> frozenset[str]:
-    """Normalize an optional iterable of approved memory IDs into a frozenset."""
+def parse_approved_ids(raw: Iterable[str] | None) -> frozenset[str] | None:
+    """Normalize an optional iterable of approved memory IDs.
+
+    ``None`` (no configured allowlist) stays ``None`` so
+    :class:`ReviewPolicy` keeps its documented "no allowlist" semantics; an
+    explicit empty iterable stays an explicit empty allowlist that approves
+    nothing.
+    """
     if raw is None:
-        return frozenset()
+        return None
     if isinstance(raw, (str, bytes, Mapping)) or not isinstance(raw, Iterable):
         raise ValidationError("approved_ids must be an iterable of strings")
     result: set[str] = set()

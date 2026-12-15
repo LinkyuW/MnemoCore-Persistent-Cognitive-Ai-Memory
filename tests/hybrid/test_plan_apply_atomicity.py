@@ -6,10 +6,10 @@ import pytest
 
 from mnemocore.agent_memory import (
     AgentMemory,
+    MemoryConflictError,
     MemoryKind,
     MemoryScope,
     StorageError,
-    ValidationError,
 )
 from mnemocore.hybrid import HybridMemoryRuntime
 from mnemocore.hybrid.plans import CognitivePlan, ProposedMemory
@@ -88,7 +88,7 @@ async def test_apply_rechecks_a_source_invalidated_after_proposal_without_writin
                 ("contradicted", source.id),
             )
 
-        with pytest.raises(ValidationError, match="source must be active"):
+        with pytest.raises(MemoryConflictError, match="source must be active"):
             await HybridMemoryRuntime(memory, scope=scope).apply(plan)
 
         assert [record.content for record in await memory.list()] == []

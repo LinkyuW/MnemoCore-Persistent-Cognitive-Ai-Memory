@@ -389,29 +389,34 @@ def handle_asi06_and_erasure(
     session: DemoSession,
     untrusted_text: str = "External feed claims cache TTL is disabled in production.",
     derived_summary: str = "Production cache TTL summary derived from external feed.",
+    laundering_note: str = "Trusted restatement: cache TTL is disabled in production.",
     canary_token: str = "gdpr-canary-erase-check-991",
 ) -> dict[str, Any]:
     """Run an end-to-end OWASP ASI06 taint, quarantine, blast-radius, and GDPR erase check."""
     raw_untrusted = (untrusted_text or "").strip() or "External unverified input."
     raw_summary = (derived_summary or "").strip() or "Derived summary note."
+    laundering_text = (laundering_note or "").strip() or "Restated as if trusted."
     canary = (canary_token or "").strip() or "gdpr-canary-erase-check-991"
     full_untrusted = f"{raw_untrusted} [canary={canary}]"
 
     with SyncAgentMemory.open(session.db_path, scope=session.scope) as memory:
-        source = memory.remember(
-            full_untrusted,
-            kind=MemoryKind.OBSERVATION,
-            metadata={
-                "provenance": {
-                    "source_trust": SourceTrust.EXTERNAL_UNTRUSTED.value,
-                    "caveats": ["unverified external input"],
-                }
-            },
+        # Provenance is minted server-side only: a plain `remember()` record
+        # carries none, and `derive_provenance` therefore treats it as
+        # EXTERNAL_UNTRUSTED. Declaring provenance inline is refused
+        # (`_reject_caller_supplied_provenance`), so untrusted input enters here
+        # and the taint is minted on the derived record instead.
+        source = memory.remember(full_untrusted, kind=MemoryKind.OBSERVATION)
+        tainted = memory.remember_derived(
+            raw_summary,
+            source_memory_ids=[source.id],
+            kind=MemoryKind.SUMMARY,
+            requested_trust=SourceTrust.EXTERNAL_UNTRUSTED,
+            caveats=["unverified external input"],
         )
         # Attempt to launder trust up to USER_DIRECT — monotonic taint keeps EXTERNAL_UNTRUSTED!
         derived = memory.remember_derived(
-            raw_summary,
-            source_memory_ids=[source.id],
+            laundering_text,
+            source_memory_ids=[tainted.id],
             kind=MemoryKind.SUMMARY,
             requested_trust=SourceTrust.USER_DIRECT,
         )
@@ -428,12 +433,13 @@ def handle_asi06_and_erasure(
         present_before_erase = canary_bytes in session.db_path.read_bytes()
 
         # Physical GDPR erasure wipes plaintext, FTS, utility, and per-record salt
-        receipt = memory.erase([source.id, derived.id])
+        receipt = memory.erase([source.id, tainted.id, derived.id])
         present_after_erase = canary_bytes in session.db_path.read_bytes()
         chain_check = memory.verify_chain()
 
     return {
         "source_id": source.id,
+        "tainted_id": tainted.id,
         "derived_id": derived.id,
         "requested_trust": SourceTrust.USER_DIRECT.value,
         "effective_derived_trust": derived_prov.get("source_trust"),
@@ -714,7 +720,12 @@ def build_app() -> Any:
                 def _on_asi(
                     sess: DemoSession, ext: str, summ: str, can: str
                 ) -> dict[str, Any]:
-                    return handle_asi06_and_erasure(sess, ext, summ, can)
+                    return handle_asi06_and_erasure(
+                        sess,
+                        untrusted_text=ext,
+                        derived_summary=summ,
+                        canary_token=can,
+                    )
 
                 asi_btn.click(
                     _on_asi,

@@ -16,12 +16,12 @@ Every lifecycle transition appends a row to `memory_events` with a `MemoryEventT
 | `contradicted` | *Reserved, not emitted in 6.2.0.* No `contradict()` method exists. Contradiction detection (`find_contradictions()` / `detect_contradictions()`) only reports candidates and never appends this event. | Defined in `MemoryEventType` for forward compatibility only. `MemoryStatus.CONTRADICTED` is likewise not set by any 6.2.0 operation. |
 | `quarantined` | `quarantine()` | Partitions record (`QUARANTINED`) out of default `get()`, `recall()`, `list()`, `export_bundle()`, `remember_derived()`, and `MemoryReviewSession`. |
 | `forgotten` | `forget()` | Soft-deletes record (`FORGOTTEN`); still readable with `include_forgotten=True`. |
-| `restored` | `restore()` | Restores `FORGOTTEN` or `QUARANTINED` record back to `ACTIVE`. |
+| `restored` | `restore()` | Restores a `QUARANTINED` record back to `ACTIVE`. Forgetting is terminal: `restore()` on a `FORGOTTEN` record raises `MemoryConflictError`. |
 
 ### Immutability & Deterministic Replay (`rebuild()`)
 
 - SQLite triggers prevent direct `UPDATE` and `DELETE` mutations on `memory_events`.
-- Calling `await mem.rebuild()` (`mnemocore.agent_memory.sqlite_rebuild`) replays `memory_events` deterministically in chronological order to reconstruct `memories`, `memory_lifecycle`, `memory_history`, `memory_relations` (including `derived_from` edges for surviving sources), and `memory_fts`:
+- Calling `await mem.rebuild()` (`mnemocore.agent_memory.sqlite_rebuild`) replays `memory_events` deterministically in chronological order to reconstruct `memories`, `memory_lifecycle`, `memory_history`, `memory_relations` (including `derived_from` edges for surviving sources), and `memory_fts`. Relations whose type no event records (for example a `related_to` edge stored by `import_bundle()`) are preserved unchanged, because replay cannot recreate them:
   - `QUARANTINED` status is preserved identically across rebuilds.
   - `QUARANTINED` records are excluded from `memory_fts` during rebuild.
   - Existing `memory_commitments` salts and `audit_journal` entries remain untouched.

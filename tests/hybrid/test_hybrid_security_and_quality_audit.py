@@ -474,18 +474,30 @@ class TestContextPackerAuditFixes:
 
 class TestGraphBuilderAuditFixes:
     def test_h1_redos_patterns_complete_in_milliseconds(self) -> None:
+        # Budgets are deliberately loose (5x or more above observed wall-clock
+        # time, which is ~12ms/~190ms/~270ms here): the regressions they guard
+        # against are super-linear blow-ups (0.9s-32s), while a tight budget
+        # measured under a coverage trace is flaky on shared CI runners.
         path_payload = ".a/" * 4000 + "x"
         t0 = time.perf_counter()
         extract_entities(path_payload)
         elapsed_path = time.perf_counter() - t0
-        assert elapsed_path < 0.2
+        assert elapsed_path < 1.0
 
         # ~100KB of title-case words (previously O(N^2) prefix slicing -> 32s + 700MB)
         title_payload = "Alpha " * 16_000
         t1 = time.perf_counter()
         extract_entities(title_payload)
         elapsed_title = time.perf_counter() - t1
-        assert elapsed_title < 0.5
+        assert elapsed_title < 1.5
+
+        # ~100KB single span that is entirely leading stopwords: trimming used
+        # to be a `list.pop(0)` loop, i.e. O(n^2) in the span length (~2.3s).
+        stopword_payload = "The " * 25_000
+        t2 = time.perf_counter()
+        assert extract_entities(stopword_payload) == ()
+        elapsed_stopwords = time.perf_counter() - t2
+        assert elapsed_stopwords < 1.5
 
     def test_h8_symmetric_incident_degree_cap_eliminates_hub_bias(self) -> None:
         scope = _scope("alice")
@@ -628,6 +640,15 @@ class TestRetrievalAuditFixes:
                 HybridRetriever(fts_weight=bad)  # type: ignore[arg-type]
             with pytest.raises(ValueError):
                 HybridRetriever(hdv_min_similarity=bad)  # type: ignore[arg-type]
+
+    def test_fusion_weights_with_an_infinite_sum_are_rejected(self) -> None:
+        """Each weight is finite but their sum can overflow to +inf.
+
+        Regression: ``1e308 + 1e308`` normalised every channel to ``0.0``, which
+        silently zeroed the whole score scale and made every query abstain.
+        """
+        with pytest.raises(ValueError, match="finite sum"):
+            HybridRetriever(fts_weight=1e308, lexical_weight=1e308, hdv_weight=1e308)
 
     def test_m2_dedup_latest_before_is_retrievable(self) -> None:
         scope = _scope("alice")

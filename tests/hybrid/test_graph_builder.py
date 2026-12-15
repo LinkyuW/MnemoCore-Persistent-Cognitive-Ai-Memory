@@ -527,3 +527,51 @@ class TestHybridQueryLengthCap:
         with pytest.raises(ValueError, match="at most"):
             RetrievalRequest(scope=_scope(), query="a" * (MAX_QUERY_LENGTH + 1))
         RetrievalRequest(scope=_scope(), query="a" * MAX_QUERY_LENGTH)
+
+
+def test_metadata_only_session_id_does_not_pin_the_graph_dirty_forever() -> None:
+    """A session id stored in metadata must not disable the incremental fast path.
+
+    Regression: the dirty check compared the node's stored ``session_id`` (which
+    is derived from ``scope.session_id`` *or* ``metadata['session_id']``) with
+    ``record.scope.session_id``, so a metadata-only session id made every record
+    permanently dirty: one write re-extracted entities and rebuilt edges for the
+    whole scope.
+    """
+    from mnemocore.hybrid import graph_builder
+
+    scope = _scope()
+    records = [
+        MemoryRecord(
+            f"m-{index}",
+            scope,
+            MemoryKind.FACT,
+            f"record {index} mentions module{index} and service{index}",
+            metadata={"session_id": "sess-1"},
+            observed_at=_T0,
+            created_at=_T0,
+            updated_at=_T0,
+        )
+        for index in range(6)
+    ]
+
+    calls = 0
+    original = graph_builder.extract_entities
+
+    def counted(text: str):
+        nonlocal calls
+        calls += 1
+        return original(text)
+
+    graph_builder.extract_entities = counted
+    try:
+        index = graph_builder.ScopedGraphIndex(scope)
+        index.sync_records(records)
+        first_pass = calls
+        assert first_pass == len(records)
+
+        # Nothing changed: no record may be re-extracted.
+        index.sync_records(records)
+        assert calls == first_pass
+    finally:
+        graph_builder.extract_entities = original

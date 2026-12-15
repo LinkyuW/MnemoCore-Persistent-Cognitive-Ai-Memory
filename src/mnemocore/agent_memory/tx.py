@@ -74,4 +74,12 @@ def write_tx(
             except sqlite3.Error:
                 pass
         raise
-    conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+    # The same abort can happen *without* an exception reaching us (the block
+    # handled it itself), and then the savepoint no longer exists: releasing it
+    # would raise `no such savepoint` and blame the caller for a handled state.
+    if not conn.in_transaction:
+        return
+    try:
+        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+    except sqlite3.Error:
+        pass

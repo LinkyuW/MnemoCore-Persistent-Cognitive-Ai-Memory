@@ -12,7 +12,7 @@ from enum import Enum
 from mnemocore.agent_memory import MemoryKind, MemoryRecord, MemoryScope
 
 from .contracts import ExactScopeError
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 
 
 class MemoryTier(str, Enum):
@@ -61,13 +61,16 @@ def _exact_scope_records(
 ) -> tuple[MemoryRecord, ...]:
     if not isinstance(scope, MemoryScope):
         raise TypeError("scope must be a MemoryScope")
-    deduped: dict[str, MemoryRecord] = {}
+    checked: list[MemoryRecord] = []
     for record in records:
         if not isinstance(record, MemoryRecord):
             raise TypeError("records must contain only MemoryRecord")
         if record.scope != scope:
             raise ExactScopeError("record scope does not match the projection scope")
-        deduped[record.id] = record
+        checked.append(record)
+    # Order-independent revision collapse: "last iteration wins" would let a
+    # historical snapshot resurrect a quarantined revision into a projection.
+    deduped = dedupe_latest_revisions(checked)
     return tuple(record for record in deduped.values() if is_retrievable(record))
 
 

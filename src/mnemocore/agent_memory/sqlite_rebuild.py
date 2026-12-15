@@ -25,8 +25,14 @@ from .sqlite_codecs import (
     _timestamp_to_storage,
 )
 from .sqlite_writes import _canonical_json, _connection_scope
+from .timeline import _RELATION_TYPE as _SUPERSEDES
 from .timeline import parse_superseded_payload
 from .tx import write_tx
+
+# Edge types this module can replay from `memory_events`; every other stored
+# relation type (e.g. a "related_to" edge from an imported bundle) has no event
+# source and must survive `rebuild()` untouched.
+_DERIVED_FROM = "derived_from"
 
 
 def _record_from_remembered_event(path: Path, event: MemoryEvent) -> MemoryRecord:
@@ -763,9 +769,29 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
                     plan,
                     set(scope_projection_ids),
                 )
+                # Only replayable edge types are rebuilt. `import_bundle()` can
+                # store relation types that no event records (e.g.
+                # "related_to"); those are captured here and restored after the
+                # projection rewrite, otherwise the `ON DELETE CASCADE` on
+                # memories would silently drop them on every repair.
+                preserved_relations = [
+                    tuple(row)
+                    for row in connection.execute(
+                        """
+                        SELECT id, scope_key, source_id, target_id, relation_type,
+                               valid_from, valid_to, confidence, event_id, created_at
+                        FROM memory_relations
+                        WHERE scope_key = ? AND relation_type NOT IN (?, ?)
+                        """,
+                        (scope.scope_key, _SUPERSEDES, _DERIVED_FROM),
+                    ).fetchall()
+                ]
                 connection.execute(
-                    "DELETE FROM memory_relations WHERE scope_key = ?",
-                    (scope.scope_key,),
+                    """
+                    DELETE FROM memory_relations
+                    WHERE scope_key = ? AND relation_type IN (?, ?)
+                    """,
+                    (scope.scope_key, _SUPERSEDES, _DERIVED_FROM),
                 )
                 connection.execute(
                     "DELETE FROM memory_evidence WHERE scope_key = ?",
@@ -871,6 +897,23 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
                     """,
                     plan.relations,
                 )
+                restorable = [
+                    row
+                    for row in preserved_relations
+                    if row[2] in plan.records
+                    and row[3] in plan.records
+                    and row[8] in plan.event_ids
+                ]
+                if restorable:
+                    connection.executemany(
+                        """
+                        INSERT OR IGNORE INTO memory_relations (
+                            id, scope_key, source_id, target_id, relation_type,
+                            valid_from, valid_to, confidence, event_id, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        restorable,
+                    )
                 return len(plan.records)
     except sqlite3.Error as error:
         raise StorageError(

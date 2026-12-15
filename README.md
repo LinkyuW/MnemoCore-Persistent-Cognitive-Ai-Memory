@@ -22,7 +22,7 @@ MnemoCore gives an AI agent durable memory in a single SQLite file. There is no 
 - **Bitemporal history.** Updates supersede instead of overwrite, so you can ask what was true at a time and what was known at a time.
 - **Hybrid retrieval without an LLM.** SQLite FTS5 BM25 plus 256-bit binary vectors, with abstention when nothing matches well. Local embeddings are an optional extra.
 - **Auditable.** Hash-chained audit journal, content commitments, physical `erase()`, provenance tracking with quarantine, and portable hash-verified bundles.
-- **Three ways in.** A Python API, the `mnemocore-v3` CLI, and a stdio MCP server (`mnemocore-mcp`, read-only by default). An optional FastAPI app is available.
+- **Three ways in.** A Python API, the `mnemocore-v3` CLI, and a stdio MCP server (`mnemocore-mcp`, read-only tools by default). An optional FastAPI app is available. "Read-only" gates the *tool surface*: the store file is still opened for reading, so point `--db` at an existing database if you need a read-only mount.
 
 The full inventory, split into stable and experimental features, is in [docs/FEATURES.md](docs/FEATURES.md).
 
@@ -124,7 +124,7 @@ MnemoCore is a beta (see [docs/BETA_POLICY.md](docs/BETA_POLICY.md)): no product
 - **Released version:** 6.2.0 on PyPI. Development is now the v7 consolidation: a feature freeze until a baseline and public benchmark numbers exist. Plan and phases: [docs/ROADMAP.md](docs/ROADMAP.md).
 - **Stable surface:** the 117 names exported from `mnemocore`, the CLI, the MCP server and the REST layer.
 - **Experimental:** everything in `mnemocore.experimental` (36 names: dreamer model execution, ground-truth sleep, conformal risk control, contradiction detection, utility readers and verifier receipts, the deterministic retriever, tier and graph projections). These are implemented and tested but no shipped surface calls them. They are not covered by semantic versioning. The 17 of them that used to be in the top-level `mnemocore` namespace still import from there for one release and emit a `DeprecationWarning`; import everything from `mnemocore.experimental`. Details: [docs/FEATURES.md](docs/FEATURES.md).
-- **Tests:** 1,368 offline tests (1,364 collected by pytest plus 4 Hypothesis property tests), counted with the command in [docs/TEST_LANES.md](docs/TEST_LANES.md). No external service or API key is needed.
+- **Tests:** 1,409 offline tests (1,408 pass and one POSIX-only mode-bits test skips on Windows; the Hypothesis property tests are part of the count), collected with the command in [docs/TEST_LANES.md](docs/TEST_LANES.md). No external service or API key is needed.
 - **Benchmarks:** the retrieval and consequence benchmarks in `benchmarks/` are deterministic synthetic tests on small generated corpora (66 records for retrieval). They check behavior (scope isolation, bitemporal updates, abstention, packing) and are not real-world accuracy numbers. **No public LongMemEval or LoCoMo numbers exist yet.** The harnesses (`benchmarks/longmemeval_eval.py`, `benchmarks/locomo_eval.py`) are verified offline only, and their prompts must be checked against the official repositories before any number is published. Latency figures live in one place: [docs/PERFORMANCE.md](docs/PERFORMANCE.md).
 - **Known gaps:**
   - Core recall needs a SQLite build with FTS5.
@@ -154,6 +154,7 @@ Reproduce with `PYTHONPATH=src python benchmarks/retrieval_eval.py`. Scores near
 - Optional REST API: `pip install "mnemocore[server]"`, then `mnemocore.api.create_v3_app(sqlite_path, scope_authorizer=...)`.
 - Registry manifests: [server.json](server.json) (official MCP Registry, `io.github.robinalg87/mnemocore-mcp`), [smithery.yaml](smithery.yaml), [glama.json](glama.json)
 - [Roadmap](docs/ROADMAP.md) · [Status snapshot](docs/status/2026-12-15-v6.2.0-status.md) · [Changelog](CHANGELOG.md) · [Archived pre-v3 notes](docs/archive/README.md)
+- [Full-system review, 2026-12-15](docs/reviews/2026-12-15-full-system-review.md): what was audited, every finding with its evidence, what was fixed and what was deliberately left as documented behaviour — 40 findings in pass 1 (§1-§12) plus 20 in the follow-up pass over the fixed state (§13)
 - [Security policy](SECURITY.md) · [Beta policy](docs/BETA_POLICY.md) · [Contributing](CONTRIBUTING.md)
 
 ## License

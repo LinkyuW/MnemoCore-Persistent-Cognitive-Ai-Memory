@@ -24,6 +24,7 @@ from mnemocore.agent_memory import (
     SyncAgentMemory,
 )
 from mnemocore.agent_memory.sqlite_writes import _connection_scope
+from mnemocore.agent_memory.tx import write_tx
 
 from .associative import AssociativeHit, bitemporal_ppr
 from .contracts import (
@@ -171,8 +172,10 @@ def _persist_plan_derived_relations(
     """Persist ``derived_from`` lineage relations for plan proposals with sources."""
     with _connection_scope(path) as connection:
         connection.row_factory = sqlite3.Row
-        try:
-            connection.execute("BEGIN IMMEDIATE")
+        # `write_tx` commits on an idle connection and switches to a savepoint
+        # when one is already open; a raw BEGIN IMMEDIATE would raise "cannot
+        # start a transaction within a transaction" in that case.
+        with write_tx(connection, "mnemocore_plan_lineage"):
             for record, proposal in zip(records, proposals, strict=True):
                 if not proposal.source_memory_ids:
                     continue
@@ -208,10 +211,6 @@ def _persist_plan_derived_relations(
                             created_ts,
                         ),
                     )
-            connection.commit()
-        except Exception:
-            connection.rollback()
-            raise
 
 
 async def _record_plan_lineage_async(
@@ -1036,7 +1035,16 @@ class HybridMemoryRuntime:
         return record
 
     async def apply(self, plan: CognitivePlan | ValidatedPlan) -> PlanApplyReceipt:
-        """Freshly validate and atomically apply a remember-only cognitive plan."""
+        """Freshly validate and apply a remember-only cognitive plan.
+
+        The memories are written in one store transaction; the ``derived_from``
+        lineage edges for proposals that name sources are then written in a
+        second, short transaction (the store API has no "write memories and
+        relations" primitive). A lineage failure therefore raises after the
+        memories committed: the receipt is not returned, and a retry with the
+        same plan inserts the proposals again because they carry no idempotency
+        key. Re-validate against the store before retrying.
+        """
         validated_plan = _freshly_validate(self._scope, plan)
         records = await self._memory.remember_many_with_active_sources(
             _plan_writes(validated_plan),

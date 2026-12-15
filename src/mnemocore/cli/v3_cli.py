@@ -39,6 +39,7 @@ from mnemocore.agent_memory import (
     SyncAgentMemory,
 )
 from mnemocore.agent_memory.portable import restrict_bundle_file_permissions
+from mnemocore.agent_memory.untrusted import strip_invisible
 from mnemocore.hybrid import DreamError, DreamProviderError, SyncHybridMemoryRuntime
 from mnemocore.mcp import v3_stdio
 from mnemocore.mcp.v3_stdio import DEFAULT_DB_PATH
@@ -50,12 +51,23 @@ _MAX_LIMIT = 1000
 
 def _read_bounded_answers_text(answers_arg: str) -> str:
     if answers_arg == "-":
-        raw = sys.stdin.read(_MAX_ONBOARD_ANSWERS_BYTES + 1)
-        if len(raw.encode("utf-8")) > _MAX_ONBOARD_ANSWERS_BYTES:
+        # Read bytes where possible: text-mode stdin translates CRLF to LF, so a
+        # character cap can let through roughly twice the documented byte cap.
+        # Streams without a byte buffer (e.g. io.StringIO in embedders/tests)
+        # still get the same byte-accurate check after encoding.
+        buffer = getattr(sys.stdin, "buffer", None)
+        if buffer is not None:
+            raw_bytes = buffer.read(_MAX_ONBOARD_ANSWERS_BYTES + 1)
+        else:
+            raw_bytes = sys.stdin.read(_MAX_ONBOARD_ANSWERS_BYTES + 1).encode("utf-8")
+        if len(raw_bytes) > _MAX_ONBOARD_ANSWERS_BYTES:
             raise ValueError(
                 f"--answers stdin exceeds maximum size of {_MAX_ONBOARD_ANSWERS_BYTES} bytes"
             )
-        return raw
+        try:
+            return raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise ValueError(f"--answers stdin must be valid UTF-8: {error}") from error
     path = Path(answers_arg)
     try:
         lstat_res = path.lstat()
@@ -486,6 +498,12 @@ def build_parser() -> argparse.ArgumentParser:
     return root
 
 
+# Integrity commands must never create a database: on a mistyped or moved path
+# they would otherwise report a freshly created empty file as a valid chain
+# ("Chain valid=True entries=0") and exit 0.
+_EXISTING_DB_REQUIRED_COMMANDS = frozenset({"manifest", "verify"})
+
+
 def _resolve_common(args: argparse.Namespace) -> tuple[str, MemoryScope, bool]:
     db_path = args.db if args.db is not None else DEFAULT_DB_PATH
     if db_path == ":memory:":
@@ -495,6 +513,14 @@ def _resolve_common(args: argparse.Namespace) -> tuple[str, MemoryScope, bool]:
     if Path(db_path).is_dir():
         raise ValueError(
             f"--db path points to a directory, expected a SQLite database file: {db_path}"
+        )
+    if (
+        getattr(args, "command", None) in _EXISTING_DB_REQUIRED_COMMANDS
+        and not Path(db_path).exists()
+    ):
+        raise ValueError(
+            f"--db database file does not exist: {db_path} "
+            f"('{args.command}' never creates one; check the path)"
         )
     tenant = args.tenant if args.tenant is not None else "local"
     user = args.user if args.user is not None else "default"
@@ -555,6 +581,19 @@ def _write_restricted_text(path: Path, content: str) -> None:
         raise
 
 
+def _terminal_safe(line: str) -> str:
+    """Strip invisible/control characters before writing a line to a terminal.
+
+    Stored content and pinned block values are untrusted by contract
+    (``agent_memory.untrusted``); without this guard a hostile write can plant
+    ANSI/OSC escape sequences (screen clearing, window-title spoofing, OSC 52
+    clipboard writes) that would execute in the operator's terminal on the next
+    ``recall``/``remember``/``blocks list``. ``--json`` output is unaffected
+    because ``json.dumps`` already escapes control characters.
+    """
+    return strip_invisible(line, preserve_newlines=True)
+
+
 def _emit(
     out: TextIO, payload: Any, *, as_json: bool, text_lines: Sequence[str]
 ) -> None:
@@ -562,7 +601,7 @@ def _emit(
         out.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
     else:
         for line in text_lines:
-            out.write(line + "\n")
+            out.write(_terminal_safe(line) + "\n")
     out.flush()
 
 
@@ -986,7 +1025,9 @@ def main(
                 f"checked={commitments.checked_count} "
                 f"mismatched={len(commitments.mismatched_ids)} "
                 f"missing={len(commitments.missing_ids)} "
-                f"unanchored={len(commitments.unanchored_ids)}"
+                f"unanchored={len(commitments.unanchored_ids)} "
+                f"blocks_checked={commitments.block_checked_count} "
+                f"blocks_mismatched={len(commitments.block_mismatched_labels)}"
             )
             _emit(out, payload, as_json=as_json, text_lines=lines)
             return 0 if verification.valid and commitments.valid else 1

@@ -24,7 +24,7 @@ from pathlib import Path
 from mnemocore.agent_memory import MemoryRecord, MemoryScope
 
 from .contracts import ExactScopeError
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 
 _TOKEN_RE = re.compile(r"[^\W_]+", re.UNICODE)
 _MAX_QUERY_TERMS = 64
@@ -324,10 +324,11 @@ class ScopedFTSIndex:
         Duplicate record IDs are deduplicated deterministically by keeping the
         latest record for each ID.
         """
-        deduped: dict[str, MemoryRecord] = {}
+        validated: list[MemoryRecord] = []
         for record in records:
             self._check_record(record)
-            deduped[record.id] = record
+            validated.append(record)
+        deduped = dedupe_latest_revisions(validated)
         materialized = tuple(
             r for r in deduped.values() if is_retrievable(r, historical=historical)
         )

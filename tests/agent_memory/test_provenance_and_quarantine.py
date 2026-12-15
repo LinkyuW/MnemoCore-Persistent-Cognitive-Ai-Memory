@@ -348,7 +348,9 @@ async def test_quarantine_partition_restore_rebuild_and_erasure(tmp_path: Path) 
         assert quarantined.status is MemoryStatus.QUARANTINED
 
         # Reject invalid transitions (already quarantined, blank reason, missing ID).
-        with pytest.raises(ValidationError):
+        # A wrong current state is a lifecycle *conflict* (HTTP 409), not an
+        # invalid argument (422); blank arguments stay ValidationError.
+        with pytest.raises(MemoryConflictError):
             await mem.quarantine(ext.id, reason="twice")
         with pytest.raises(ValidationError):
             await mem.quarantine(verified.id, reason="   ")
@@ -374,7 +376,8 @@ async def test_quarantine_partition_restore_rebuild_and_erasure(tmp_path: Path) 
         }
         assert quarantined_ids == {ext.id}
 
-        with pytest.raises(ValidationError):
+        # A quarantined source is a lifecycle conflict (409), not invalid input.
+        with pytest.raises(MemoryConflictError, match="must be active"):
             await mem.remember_derived(
                 "Attempt using quarantined source",
                 source_memory_ids=[ext.id],
@@ -419,7 +422,7 @@ async def test_quarantine_partition_restore_rebuild_and_erasure(tmp_path: Path) 
             hit.memory.id for hit in await mem.recall("vendor claim", limit=10)
         }
 
-        with pytest.raises(ValidationError):
+        with pytest.raises(MemoryConflictError):
             await mem.restore(ext.id, reason="already active")
 
         await mem.rebuild()
@@ -1001,3 +1004,40 @@ async def test_fts_maintenance_is_gated_on_scope_and_id_uniqueness(
     async with await AgentMemory.open(db_path, scope=scope_b) as mem:
         hits = await mem.recall("Beta scope FTS canary", limit=10)
         assert any(hit.memory.id == rec_b.id for hit in hits)
+
+
+@pytest.mark.asyncio
+async def test_non_active_derived_source_is_a_lifecycle_conflict(
+    tmp_path: Path,
+) -> None:
+    """A resolved-but-inactive source must raise MemoryConflictError (409), not 422.
+
+    Regression: the L-4 conflict-class pass covered restore/forget/quarantine but
+    left ``remember_derived`` and ``remember_many_with_active_sources`` mapping a
+    wrong lifecycle state to ``ValidationError``.
+    """
+    from mnemocore.agent_memory.sqlite_store import SQLiteMemoryStore
+
+    db_path = tmp_path / "derived-conflict.db"
+    scope = MemoryScope(tenant_id="acme", user_id="alice", agent_id="bot")
+    store = await SQLiteMemoryStore.open(db_path)
+    async with AgentMemory(store, scope) as memory:
+        source = await memory.remember(
+            "vendor timeout is 30s", kind=MemoryKind.OBSERVATION
+        )
+        await memory.quarantine(source.id, reason="under review")
+
+        with pytest.raises(MemoryConflictError, match="must be active"):
+            await memory.remember_derived(
+                "summary of the vendor timeout", source_memory_ids=[source.id]
+            )
+
+        with pytest.raises(MemoryConflictError, match="plan source must be active"):
+            await memory.remember_many_with_active_sources(
+                [
+                    MemoryWrite(
+                        kind=MemoryKind.FACT, content="derived note", confidence=1.0
+                    )
+                ],
+                source_memory_ids=[source.id],
+            )

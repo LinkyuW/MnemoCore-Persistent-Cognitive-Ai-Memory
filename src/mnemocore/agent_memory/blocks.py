@@ -7,6 +7,7 @@ and optimistic compare-and-swap (CAS) versioning to prevent lost updates.
 
 from __future__ import annotations
 
+import hashlib
 import html
 import re
 import sqlite3
@@ -16,11 +17,60 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from ._util import reject_surrogates
 from .errors import MemoryConflictError, MemoryNotFoundError, ValidationError
 from .models import MAX_IDENTIFIER_LENGTH, MemoryScope, utc_now
 from .sqlite_codecs import _timestamp_from_storage, _timestamp_to_storage
 from .tx import write_tx
 from .untrusted import sanitize_block_description, sanitize_block_text
+
+# Journal event types for pinned-block mutations. Block bodies are rendered
+# into every prompt, so their writes belong in the same hash-chained journal as
+# memory writes and are verifiable by `verify_commitments()`.
+_BLOCK_WRITTEN = "block_written"
+_BLOCK_DELETED = "block_deleted"
+
+
+def _append_block_journal_entry(
+    conn: sqlite3.Connection,
+    *,
+    scope_key: str,
+    event_type: str,
+    label: str,
+    version: int,
+    value: str | None,
+    description: str | None,
+    read_only: bool,
+    created_at: str,
+    hmac_key: bytes | str | None,
+) -> None:
+    """Append one content-free, hash-chained record of a block mutation."""
+    if not _table_exists(conn, "audit_journal"):
+        return
+    from .hashchain import append_journal_entry
+
+    payload: dict[str, Any] = {
+        "label": label,
+        "version": int(version),
+        "read_only": bool(read_only),
+    }
+    if value is not None:
+        payload["value_sha256"] = hashlib.sha256(value.encode("utf-8")).hexdigest()
+    if description is not None:
+        payload["description_sha256"] = hashlib.sha256(
+            description.encode("utf-8")
+        ).hexdigest()
+    append_journal_entry(
+        conn,
+        scope_key=scope_key,
+        event_type=event_type,
+        memory_id=None,
+        commitment=None,
+        payload=payload,
+        created_at=created_at,
+        hmac_key=hmac_key,
+    )
+
 
 _LABEL_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _MAX_LABEL_LENGTH = 128
@@ -61,6 +111,7 @@ def _normalize_label(label: str) -> str:
     if not isinstance(label, str):
         raise ValidationError("label must be a string")
     cleaned = label.strip()
+    _reject_block_surrogates(cleaned, "label")
     if not cleaned or len(cleaned) > _MAX_LABEL_LENGTH or not _LABEL_RE.match(cleaned):
         raise ValidationError(
             f"label must match {_LABEL_RE.pattern} and be 1..{_MAX_LABEL_LENGTH} chars"
@@ -72,6 +123,17 @@ def _validate_scope(scope: MemoryScope) -> MemoryScope:
     if not isinstance(scope, MemoryScope):
         raise ValidationError("scope must be a MemoryScope")
     return scope
+
+
+def _reject_block_surrogates(value: str, name: str) -> str:
+    """Reject lone UTF-16 surrogates the way ``MemoryRecord`` does.
+
+    Without this the same string that ``remember()`` rejects with a
+    ``ValidationError`` would reach the SQLite bind here and leak a raw
+    ``UnicodeEncodeError`` out of the public block API.
+    """
+    reject_surrogates(value, "{} must not contain lone UTF-16 surrogates", name)
+    return value
 
 
 def _validate_char_limit(char_limit: Any) -> int:
@@ -87,6 +149,7 @@ def _validate_char_limit(char_limit: Any) -> int:
 def _validate_description(description: str) -> str:
     if not isinstance(description, str):
         raise ValidationError("description must be a string")
+    _reject_block_surrogates(description, "description")
     if len(description) > _MAX_DESCRIPTION_LENGTH:
         raise ValidationError(
             f"description must be at most {_MAX_DESCRIPTION_LENGTH} characters"
@@ -112,6 +175,7 @@ def _validate_agent_id(value: str | None, name: str) -> str | None:
     if not isinstance(value, str):
         raise ValidationError(f"{name} must be a string or None")
     cleaned = value.strip()
+    _reject_block_surrogates(cleaned, name)
     if not cleaned:
         raise ValidationError(f"{name} must not be blank")
     if len(cleaned) > MAX_IDENTIFIER_LENGTH:
@@ -184,9 +248,11 @@ class MemoryBlock:
     def __post_init__(self) -> None:
         if not isinstance(self.scope_key, str) or not self.scope_key.strip():
             raise ValidationError("scope_key must be a non-empty string")
+        _reject_block_surrogates(self.scope_key, "scope_key")
         object.__setattr__(self, "label", _normalize_label(self.label))
         if not isinstance(self.value, str):
             raise ValidationError("value must be a string")
+        _reject_block_surrogates(self.value, "value")
         object.__setattr__(self, "description", _validate_description(self.description))
         char_limit = _validate_char_limit(self.char_limit)
         if len(self.value) > char_limit:
@@ -334,6 +400,7 @@ def upsert_block(
     expected_version: int | None = None,
     owner_agent_id: str | None = None,
     caller_agent_id: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> MemoryBlock:
     """Create or replace a pinned memory block in *scope*.
 
@@ -349,6 +416,7 @@ def upsert_block(
     norm_label = _normalize_label(label)
     if not isinstance(value, str):
         raise ValidationError("value must be a string")
+    _reject_block_surrogates(value, "value")
     norm_desc = _validate_description(description)
     norm_limit = _validate_char_limit(char_limit)
     if not isinstance(read_only, bool):
@@ -471,6 +539,19 @@ def upsert_block(
                 (scope_key, norm_label, effective_owner, now_str),
             )
 
+        _append_block_journal_entry(
+            conn,
+            scope_key=scope_key,
+            event_type=_BLOCK_WRITTEN,
+            label=norm_label,
+            version=new_version,
+            value=value,
+            description=norm_desc,
+            read_only=read_only,
+            created_at=now_str,
+            hmac_key=hmac_key,
+        )
+
     return MemoryBlock(
         scope_key=scope_key,
         label=norm_label,
@@ -526,14 +607,17 @@ def append_block(
     separator: str = "\n",
     expected_version: int | None = None,
     caller_agent_id: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> MemoryBlock:
     """Append *text* to an existing mutable block with optional CAS and owner checks."""
     scope = _validate_scope(scope)
     norm_label = _normalize_label(label)
     if not isinstance(text, str) or not text:
         raise ValidationError("text must be a non-empty string")
+    _reject_block_surrogates(text, "text")
     if not isinstance(separator, str):
         raise ValidationError("separator must be a string")
+    _reject_block_surrogates(separator, "separator")
     expected = _validate_expected_version(expected_version)
     norm_caller = _validate_agent_id(caller_agent_id, "caller_agent_id")
 
@@ -586,6 +670,18 @@ def append_block(
             raise MemoryConflictError(
                 f"Concurrent modification detected for block {norm_label!r}"
             )
+        _append_block_journal_entry(
+            conn,
+            scope_key=scope_key,
+            event_type=_BLOCK_WRITTEN,
+            label=norm_label,
+            version=new_version,
+            value=updated_value,
+            description=existing.description,
+            read_only=existing.read_only,
+            created_at=now_str,
+            hmac_key=hmac_key,
+        )
 
     return MemoryBlock(
         scope_key=scope_key,
@@ -609,6 +705,7 @@ def replace_block(
     *,
     expected_version: int | None = None,
     caller_agent_id: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> MemoryBlock:
     """Replace *old_text* with *new_text* in an existing block with CAS and owner checks."""
     scope = _validate_scope(scope)
@@ -617,6 +714,8 @@ def replace_block(
         raise ValidationError("old_text must be a non-empty string")
     if not isinstance(new_text, str):
         raise ValidationError("new_text must be a string")
+    _reject_block_surrogates(old_text, "old_text")
+    _reject_block_surrogates(new_text, "new_text")
     expected = _validate_expected_version(expected_version)
     norm_caller = _validate_agent_id(caller_agent_id, "caller_agent_id")
 
@@ -671,6 +770,18 @@ def replace_block(
             raise MemoryConflictError(
                 f"Concurrent modification detected for block {norm_label!r}"
             )
+        _append_block_journal_entry(
+            conn,
+            scope_key=scope_key,
+            event_type=_BLOCK_WRITTEN,
+            label=norm_label,
+            version=new_version,
+            value=updated_value,
+            description=existing.description,
+            read_only=existing.read_only,
+            created_at=now_str,
+            hmac_key=hmac_key,
+        )
 
     return MemoryBlock(
         scope_key=scope_key,
@@ -691,6 +802,7 @@ def delete_block(
     label: str,
     *,
     caller_agent_id: str | None = None,
+    hmac_key: bytes | str | None = None,
 ) -> bool:
     """Delete a mutable memory block in *scope*; enforces ``read_only`` and ownership."""
     scope = _validate_scope(scope)
@@ -719,6 +831,19 @@ def delete_block(
             conn.execute(
                 "DELETE FROM memory_block_owners WHERE scope_key = ? AND label = ?",
                 (scope_key, norm_label),
+            )
+        if cur.rowcount == 1:
+            _append_block_journal_entry(
+                conn,
+                scope_key=scope_key,
+                event_type=_BLOCK_DELETED,
+                label=norm_label,
+                version=existing.version,
+                value=None,
+                description=None,
+                read_only=False,
+                created_at=_timestamp_to_storage(_monotonic_now(existing.updated_at)),
+                hmac_key=hmac_key,
             )
         return cur.rowcount == 1
 

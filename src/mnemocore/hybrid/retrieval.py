@@ -19,7 +19,7 @@ from mnemocore.agent_memory import MemoryKind, MemoryRecord
 from mnemocore.agent_memory.models import utc_now
 
 from .contracts import ExactScopeError, HybridRecallResult, RetrievalRequest
-from .eligibility import is_retrievable
+from .eligibility import dedupe_latest_revisions, is_retrievable
 from .fts_index import DEFAULT_STOPWORDS, ScopedFTSIndex, _tokenize
 from .semantic import (
     ScopedEmbeddingCache,
@@ -193,12 +193,12 @@ class DeterministicHybridRetriever:
             raise ExactScopeError(
                 "vector_cache scope does not match the retrieval request scope"
             )
-        # Deduplicate keeping the latest record per ID BEFORE is_retrievable()
-        # so a newer quarantined/forgotten revision suppresses an older active copy.
-        latest_scoped: dict[str, MemoryRecord] = {}
-        for memory in records:
-            if memory.scope == request.scope:
-                latest_scoped[memory.id] = memory
+        # Deduplicate keeping the latest revision per ID BEFORE is_retrievable()
+        # so a newer quarantined/forgotten revision suppresses an older active
+        # copy regardless of the order the caller supplied the snapshots in.
+        latest_scoped = dedupe_latest_revisions(
+            memory for memory in records if memory.scope == request.scope
+        )
 
         query_has_features = bool(_hdv_features(request.query))
         query_hdv = BinaryHDV.encode(request.query) if query_has_features else 0
@@ -682,6 +682,12 @@ class HybridRetriever:
     backed by a bounded per-scope :class:`ScopedHDVCache`) via calibrated
     convex combination or Reciprocal Rank Fusion (RRF), then applies
     channel-specific score-shape abstention.
+
+    ``fts_weight``/``lexical_weight``/``hdv_weight`` apply to
+    ``fusion_mode="convex"`` only. Under ``fusion_mode="rrf"`` ranking is
+    derived from per-channel ranks and ``rrf_k`` (a ``strategy_boosts`` entry
+    for ``"ppr"`` is accepted but unused), so changing those weights has no
+    effect on the result order.
     """
 
     def __init__(
@@ -769,6 +775,11 @@ class HybridRetriever:
 
         self._fusion_mode = fusion_mode
         total_w = fts_weight + lexical_weight + hdv_weight
+        if not math.isfinite(total_w):
+            # Each weight is finite on its own, but their *sum* can overflow to
+            # +inf (e.g. 1e308 + 1e308), which would normalise every channel to
+            # 0.0 and silently zero the whole score scale.
+            raise ValueError("fusion weights must have a finite sum")
         self._fts_weight = fts_weight / total_w
         self._lexical_weight = lexical_weight / total_w
         self._hdv_weight = hdv_weight / total_w
@@ -852,12 +863,12 @@ class HybridRetriever:
         decay_active = decay is not None and decay.enabled
         ref_time = _normalize_reference_time(reference_time) if decay_active else None
 
-        # Deduplicate keeping the latest record per ID BEFORE is_retrievable()
-        # so a newer quarantined/forgotten revision suppresses an older active copy.
-        latest_scoped: dict[str, MemoryRecord] = {}
-        for memory in records:
-            if memory.scope == request.scope:
-                latest_scoped[memory.id] = memory
+        # Deduplicate keeping the latest revision per ID BEFORE is_retrievable()
+        # so a newer quarantined/forgotten revision suppresses an older active
+        # copy regardless of the order the caller supplied the snapshots in.
+        latest_scoped = dedupe_latest_revisions(
+            memory for memory in records if memory.scope == request.scope
+        )
 
         scoped_records = [
             memory

@@ -370,10 +370,21 @@ class AgentMemory:
         memory_ids: Sequence[str],
         *,
         cascade: bool = False,
+        erase_blocks: bool = False,
     ) -> ErasureReceipt:
-        """Physically erase selected memories in this exact scope."""
+        """Physically erase selected memories in this exact scope.
+
+        ``erase_blocks=True`` also removes this scope's pinned memory blocks and
+        block ownership rows; per-memory erasure never redacts block content by
+        default.
+        """
         self._ensure_open()
-        return await self._store.erase(self._scope, memory_ids, cascade=cascade)
+        return await self._store.erase(
+            self._scope,
+            memory_ids,
+            cascade=cascade,
+            erase_blocks=erase_blocks,
+        )
 
     async def upsert_block(
         self,
@@ -864,9 +875,16 @@ class SyncAgentMemory:
         memory_ids: Sequence[str],
         *,
         cascade: bool = False,
+        erase_blocks: bool = False,
     ) -> ErasureReceipt:
         """Synchronously physically erase selected memories in this exact scope."""
-        return self._run(lambda: self._client.erase(memory_ids, cascade=cascade))
+        return self._run(
+            lambda: self._client.erase(
+                memory_ids,
+                cascade=cascade,
+                erase_blocks=erase_blocks,
+            )
+        )
 
     def upsert_block(
         self,
@@ -1240,9 +1258,15 @@ class MemorySession:
         memory_ids: Sequence[str],
         *,
         cascade: bool = False,
+        erase_blocks: bool = False,
     ) -> ErasureReceipt:
         self._ensure_open()
-        return await self._store.erase(self._scope, memory_ids, cascade=cascade)
+        return await self._store.erase(
+            self._scope,
+            memory_ids,
+            cascade=cascade,
+            erase_blocks=erase_blocks,
+        )
 
     async def observe(
         self,
@@ -1421,8 +1445,15 @@ class SyncMemorySession:
         memory_ids: Sequence[str],
         *,
         cascade: bool = False,
+        erase_blocks: bool = False,
     ) -> ErasureReceipt:
-        return self._run(lambda: self._session.erase(memory_ids, cascade=cascade))
+        return self._run(
+            lambda: self._session.erase(
+                memory_ids,
+                cascade=cascade,
+                erase_blocks=erase_blocks,
+            )
+        )
 
     def observe(
         self,

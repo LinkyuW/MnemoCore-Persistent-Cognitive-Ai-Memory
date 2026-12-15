@@ -47,8 +47,8 @@ PYTHONPATH=src python -m pytest tests/hybrid/test_context_packer.py -v
 Ruff is the only linter, import sorter and formatter. black, isort and flake8 are not used. All tool configuration lives in `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.coverage.*]`), and the `dev` extra pins the tool versions that `.pre-commit-config.yaml` and CI use.
 
 ```bash
-ruff check src tests benchmarks
-ruff format --check --diff src tests benchmarks   # drop --check --diff to apply
+ruff check src tests benchmarks scripts
+ruff format --check --diff src tests benchmarks scripts   # drop --check --diff to apply
 mypy                                              # configuration comes from pyproject.toml
 PYTHONPATH=src python scripts/ops/check_links.py
 PYTHONPATH=src python scripts/docs/gen_reference.py --check

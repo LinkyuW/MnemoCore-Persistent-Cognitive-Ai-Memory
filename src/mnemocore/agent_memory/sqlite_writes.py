@@ -751,7 +751,11 @@ def _remember_many(
                             f"Memory {source_id!r} was not found in this scope"
                         )
                     if source["status"] != MemoryStatus.ACTIVE.value:
-                        raise ValidationError("plan source must be active")
+                        # Same conflict semantics as remember_derived/restore: the
+                        # source exists but its lifecycle state forbids the write.
+                        raise MemoryConflictError(
+                            f"plan source must be active, found {source['status']!r}"
+                        )
                 records: builtins.list[MemoryRecord] = []
                 for write in writes:
                     now = utc_now()
