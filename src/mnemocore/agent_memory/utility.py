@@ -15,8 +15,7 @@ import json
 import math
 import sqlite3
 import uuid
-from collections.abc import Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -26,6 +25,7 @@ from .checks import CheckVerdict
 from .errors import MemoryNotFoundError, ValidationError
 from .models import MemoryScope, utc_now
 from .schema import UTILITY_SCHEMA_STATEMENTS
+from .tx import write_tx
 
 ONLINE_RANK_WEIGHT: float = 0.0
 POOL_K: float = 2.0
@@ -251,32 +251,8 @@ class UtilityLedger:
     ) -> None:
         self._conn = conn
         if ensure_schema:
-            with self._write_tx():
+            with write_tx(self._conn, "utility_sp"):
                 ensure_utility_tables(self._conn)
-
-    @contextmanager
-    def _write_tx(self) -> Iterator[None]:
-        if self._conn.in_transaction:
-            sp_name = f"utility_sp_{uuid.uuid4().hex[:12]}"
-            self._conn.execute(f"SAVEPOINT {sp_name}")
-            try:
-                yield
-            except BaseException:
-                self._conn.execute(f"ROLLBACK TO {sp_name}")
-                self._conn.execute(f"RELEASE {sp_name}")
-                raise
-            else:
-                self._conn.execute(f"RELEASE {sp_name}")
-            return
-
-        self._conn.execute("BEGIN IMMEDIATE")
-        try:
-            yield
-        except BaseException:
-            self._conn.execute("ROLLBACK")
-            raise
-        else:
-            self._conn.execute("COMMIT")
 
     def _scope_key(self, scope: MemoryScope) -> str:
         if not isinstance(scope, MemoryScope):
@@ -477,7 +453,7 @@ class UtilityLedger:
         now = _utc_iso()
         active_policy = PrunePolicy() if policy is None else policy
 
-        with self._write_tx():
+        with write_tx(self._conn, "utility_sp"):
             has_memories = (
                 self._conn.execute(
                     "SELECT 1 FROM sqlite_master "
@@ -644,7 +620,7 @@ class UtilityLedger:
             dict.fromkeys(_validate_non_blank(m, "memory_id") for m in memory_ids)
         )
 
-        with self._write_tx():
+        with write_tx(self._conn, "utility_sp"):
             settled_row = self._conn.execute(
                 "SELECT COUNT(*) FROM memory_outcome_observations "
                 "WHERE scope_key = ? AND task_id = ? AND source = ?",
@@ -1039,7 +1015,7 @@ class UtilityLedger:
         dormant_out: list[str] = []
         now = _utc_iso()
 
-        with self._write_tx():
+        with write_tx(self._conn, "utility_sp"):
             if memory_ids is None:
                 candidate_ids = [
                     str(r[0])
@@ -1158,7 +1134,7 @@ class UtilityLedger:
             raise ValidationError("policy must be a PrunePolicy or None")
         now = _utc_iso()
 
-        with self._write_tx():
+        with write_tx(self._conn, "utility_sp"):
             if not mod:
                 row = self._conn.execute(
                     "SELECT retired FROM memory_utility "
@@ -1407,7 +1383,7 @@ class UtilityLedger:
 
         now = _utc_iso()
         applied = 0
-        with self._write_tx():
+        with write_tx(self._conn, "utility_sp"):
             for mid, mod, helpful, harmful, baseline, hidden, unretired_at in validated:
                 owner_row = self._conn.execute(
                     "SELECT scope_key FROM memory_utility WHERE memory_id = ?",

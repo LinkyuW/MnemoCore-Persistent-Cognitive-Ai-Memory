@@ -49,6 +49,7 @@ from .sqlite_writes import (
     _connection_scope,
     _remember_on_conn,
 )
+from .tx import write_tx
 
 MAX_ORIGIN_LENGTH = 256
 MAX_CAVEAT_COUNT = 64
@@ -521,8 +522,7 @@ def _quarantine(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("BEGIN IMMEDIATE")
+            with write_tx(connection):
                 existing = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
                     (scope.scope_key, memory_id),
@@ -691,11 +691,7 @@ def _quarantine(
                         "quarantined memory projection disappeared during quarantine"
                     )
                 result = _row_to_record(path, quarantined_row)
-                connection.commit()
                 return result
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(f"Failed to quarantine memory in {path}: {error}") from error
 
@@ -717,8 +713,7 @@ def _restore(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("BEGIN IMMEDIATE")
+            with write_tx(connection):
                 existing = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
                     (scope.scope_key, memory_id),
@@ -888,11 +883,7 @@ def _restore(
                         "restored memory projection disappeared during restore"
                     )
                 result = _row_to_record(path, restored_row)
-                connection.commit()
                 return result
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(f"Failed to restore memory in {path}: {error}") from error
 
@@ -964,9 +955,7 @@ def _remember_derived_sqlite(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            try:
-                connection.execute("BEGIN IMMEDIATE")
-
+            with write_tx(connection):
                 # An idempotency-key replay must map to a remembered event with
                 # the same source set (order-independent) and compatible kind.
                 if clean_idempotency_key is not None:
@@ -1010,7 +999,6 @@ def _remember_derived_sqlite(
                                 "idempotency_key replay with a different memory kind "
                                 "is not allowed"
                             )
-                        connection.commit()
                         return replay
 
                 # Re-check that all sources are ACTIVE inside the same transaction.
@@ -1101,11 +1089,7 @@ def _remember_derived_sqlite(
                                 created_ts,
                             ),
                         )
-                connection.commit()
                 return created
-            except Exception:
-                connection.rollback()
-                raise
     except sqlite3.Error as error:
         raise StorageError(
             f"Failed to remember derived memory in {path}: {error}"

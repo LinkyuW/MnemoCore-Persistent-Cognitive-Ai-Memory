@@ -24,7 +24,6 @@ from .blocks import (
     _table_exists,
     _validate_char_limit,
     _validate_description,
-    _write_tx,
 )
 from .canonical import canonical_dumps, canonical_sha256
 from .errors import ValidationError
@@ -42,6 +41,7 @@ from .models import (
 )
 from .provenance import MAX_CAVEAT_COUNT, Provenance, SourceTrust
 from .sqlite_codecs import _timestamp_from_storage, _timestamp_to_storage
+from .tx import write_tx
 from .sqlite_writes import _canonical_json, _record_observation_payload
 from .utility import UtilityLedger
 
@@ -1397,7 +1397,7 @@ def import_bundle(
     journal_head_hash: str | None = None
     memory_event_ids: dict[str, str] = {}
 
-    with _write_tx(conn):
+    with write_tx(conn, "mnemocore_block"):
         # Pre-check cross-scope ID conflicts, inactive existing records, and
         # target references atomically inside the write transaction.
         existing_scope_memory_ids: set[str] = set()
