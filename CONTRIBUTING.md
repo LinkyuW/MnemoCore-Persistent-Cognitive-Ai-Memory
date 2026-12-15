@@ -23,10 +23,13 @@ pip install -e ".[dev]"
 ## Running Tests
 
 ```bash
-# Run the full v3 test suite
-PYTHONPATH=src python -m pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment benchmarks/test_agent_memory_baseline.py tests/test_version_contract.py tests/test_binary_hdv_properties.py -q
+# Full v3 suite (the same paths as the CI test-v3 job; see docs/TEST_LANES.md)
+PYTHONPATH=src python -m pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment tests/test_version_contract.py tests/test_binary_hdv_properties.py benchmarks/test_agent_memory_baseline.py -q
 
-# Run with coverage
+# Include the offline LongMemEval/LoCoMo harness tests too
+PYTHONPATH=src python -m pytest tests/agent_memory tests/hybrid tests/integrations tests/api tests/deployment benchmarks tests/test_version_contract.py tests/test_binary_hdv_properties.py -q
+
+# Run with coverage (settings live in [tool.coverage.*] in pyproject.toml, fail_under = 80)
 PYTHONPATH=src python -m pytest tests/agent_memory tests/hybrid --cov=src/mnemocore --cov-report=html
 
 # Run a single test file
@@ -41,19 +44,24 @@ PYTHONPATH=src python -m pytest tests/hybrid/test_context_packer.py -v
 
 ## Code Quality
 
+Ruff is the only linter, import sorter and formatter. black, isort and flake8 are not used. All tool configuration lives in `pyproject.toml` (`[tool.ruff]`, `[tool.mypy]`, `[tool.coverage.*]`), and the `dev` extra pins the tool versions that `.pre-commit-config.yaml` and CI use.
+
 ```bash
-ruff check src tests
-black --target-version py310 --check src tests
-isort --profile black --check-only src tests
-flake8 --max-line-length=120 --extend-ignore=E203,W503,C901,E704 src tests
-mypy src/mnemocore --ignore-missing-imports --no-strict-optional
+ruff check src tests benchmarks
+ruff format --check --diff src tests benchmarks   # drop --check --diff to apply
+mypy                                              # configuration comes from pyproject.toml
+PYTHONPATH=src python scripts/ops/check_links.py
+PYTHONPATH=src python scripts/docs/gen_reference.py --check
 ```
+
+The same checks run in the CI `lint` job. `ruff format --check` is a hard gate, so run `ruff format` before you push. If you changed an MCP tool, CLI command, constant or schema table, run `PYTHONPATH=src python scripts/docs/gen_reference.py` to refresh the generated blocks (the text between `BEGIN GENERATED` and `END GENERATED` markers) instead of editing them by hand.
 
 ### Code Style Guidelines
 
-- Follow PEP 8. CI formats with `black` and `isort --profile black` (88 characters); `flake8` and `ruff` enforce a 120-character hard limit.
+- Follow PEP 8. Ruff selects `E4`, `E7`, `E9`, `F` and `I` and formats at a line length of 88.
 - Use `from __future__ import annotations` and explicit type hints for all public functions and dataclasses.
 - Write concise docstrings for classes and public functions.
+- Features that no shipped surface (CLI, MCP, REST, integrations) calls at runtime are exported from `mnemocore.experimental`, not from the top-level package, and are not covered by semver. See [docs/FEATURES.md](docs/FEATURES.md).
 
 ## Version Numbers
 
@@ -80,6 +88,8 @@ src/mnemocore/
   cli/            # Pure-stdlib v3 CLI (mnemocore-v3 / mnemocore-cli)
   mcp/            # Pure-stdlib stdio MCP server (mnemocore-mcp)
   integrations/   # Framework-neutral tool & adapter bindings
+  _surface.py     # Private helpers shared by the CLI, MCP server, REST API and runtime
+  experimental.py # Experimental exports (no semver promise)
 
 tests/
   agent_memory/   # Core SQLite, bitemporal, erasure, admission, and export tests

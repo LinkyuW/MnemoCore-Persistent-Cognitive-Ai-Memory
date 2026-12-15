@@ -146,7 +146,7 @@ Every query, index, and trigger enforces exact `scope_key` boundaries (`tenant_i
 | Component | Module | What it does |
 | --- | --- | --- |
 | Retrieval planner | `mnemocore.hybrid.planner` | `plan_retrieval()` produces a `RetrievalPlan` (effective query, intent, entities, `use_ppr`, `use_decay`). Used by `HybridMemoryRuntime.recall_with_plan()`. |
-| Contradiction detection | `mnemocore.agent_memory.conflicts` | `find_contradictions()` (pure) and `detect_contradictions()` (async, scope-checked) flag active stateful memories that a candidate write contradicts, with no LLM. Optional write-time use via `AdmissionConfig(detect_contradictions=True, auto_supersede=True)` in `admit_or_skip()`. |
+| Contradiction detection (experimental) | `mnemocore.agent_memory.conflicts` | Import from `mnemocore.experimental`; no shipped surface calls it. `find_contradictions()` (pure) and `detect_contradictions()` (async, scope-checked) flag active stateful memories that a candidate write contradicts, with no LLM. Optional write-time use via `AdmissionConfig(detect_contradictions=True, auto_supersede=True)` in `admit_or_skip()`. |
 | Dreamer | `mnemocore.hybrid.dream`, `dream_providers` | Opt-in, budget-bounded consolidation. Deterministic clustering and validation; an optional LLM only proposes. Never writes to storage. See [DREAM.md](DREAM.md). |
 | Onboarding | `mnemocore.onboarding` | `plan_onboarding()` / `apply_onboarding()` turn guided answers into pinned core blocks and seed facts, idempotently. See [ONBOARDING.md](ONBOARDING.md). |
 | Hybrid sidecar | `mnemocore.hybrid.projection_store` | Rebuildable `<db>.hybrid.db` projections (see above). |

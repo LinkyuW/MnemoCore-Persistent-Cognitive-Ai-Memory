@@ -5,6 +5,62 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+v7 consolidation work. The package version string is unchanged (`6.2.0`). Feature freeze applies until a baseline and public benchmark numbers exist (see `docs/ROADMAP.md`).
+
+### Changed
+
+- **BREAKING-ish: 17 experimental names leave the top-level `mnemocore.__all__` (134 -> 117).** Features that no shipped surface (CLI, stdio MCP server, REST app, `mnemocore.integrations`, `mnemocore.onboarding`) calls at runtime now live in the new `mnemocore.experimental` module (36 names) with an explicit no-semver stability contract. Removed from `__all__`: `ConformalCalibrationSample`, `ConformalThresholdResult`, `ContextualUtilityScore`, `ContradictionCandidate`, `ContradictionConfig`, `CounterfactualObservation`, `ReceiptError`, `RunResult`, `SleepReport`, `SleepTask`, `apply_conformal_gate`, `calibrate_conformal_threshold`, `detect_contradictions`, `find_contradictions`, `run_sleep_cycle`, `verdict_from_checks`, `verdict_from_tests`. **Deprecation shim:** importing any of them from `mnemocore` still works for one release and emits `DeprecationWarning("mnemocore.<name> is experimental; import it from mnemocore.experimental")`; `dir(mnemocore)` still equals `__all__`. Migration: `from mnemocore.experimental import run_sleep_cycle`. The implementations stay in `mnemocore.hybrid` and `mnemocore.agent_memory`, so imports from those modules are unchanged.
+- **Tooling unified on ruff.** `ruff check` (rules `E4`, `E7`, `E9`, `F`, `I`) and `ruff format` at line length 88 replace black, isort and flake8. A one-time reformat was applied and `ruff format --check` is a hard CI gate. `mypy` is configured in `[tool.mypy]` and runs as plain `mypy`. Coverage moved from `.coveragerc` to `[tool.coverage.*]` in `pyproject.toml` (`fail_under = 80`). The `dev` extra now includes `mcp` and `tiktoken` (so `importorskip` tests run in CI) and pins ranges for `ruff`, `mypy` and `bandit`. Python 3.13 classifier added.
+- **`SyncHybridMemoryRuntime` is a thin wrapper.** It now drives the async `HybridMemoryRuntime` on the private event loop of `SyncAgentMemory` instead of maintaining a near-duplicate implementation. Public methods and signatures are unchanged.
+- **One transaction helper.** `agent_memory/tx.py` provides `write_tx(conn, name)` (`BEGIN IMMEDIATE` on an idle connection, a uniquely named `SAVEPOINT` when already in a transaction, rollback and re-raise on any failure including a failed commit) and replaces the duplicated writers in blocks, utility, sqlite_writes, provenance, sqlite_rebuild and schema.
+- **Shared private modules.** `src/mnemocore/_surface.py` holds the one implementation of record, scope, history and block serialization, identifier validation, `list()` paging, stats collection and cache-stable context compilation used by the CLI, MCP server, REST API and runtime. `agent_memory/_util.py` collapses duplicated key coercion, microsecond timestamp formatting and surrogate checks. Provenance SQL operations moved to `agent_memory/sqlite_provenance.py` (`provenance.py` keeps the trust model and its public imports). Names previously importable from `mcp.v3_stdio` stay importable.
+- **Legacy store capability probing removed from `AgentMemory` and `MemorySession`.** `SQLiteMemoryStore` is the only `MemoryStore` implementation, so the client calls store methods directly.
+- **REST memory payload** is produced by the shared serializer (additive fields, see Added).
+- **`mnemocore-v3 compile-context`** now runs the same `compile_context` and `build_context_config` code as the MCP tool; defaults reproduce the previous CLI output.
+
+### Added
+
+- **`mnemocore.experimental`** with a documented stability contract, plus one-line "Experimental:" notes in the docstrings of the affected modules and symbols. Contract tests in `tests/agent_memory/test_top_level_exports.py` pin the stable top-level set (117) and assert that the experimental names warn.
+- **`mnemocore-v3 compile-context` flags**: `--model`, `--max-pinned-bytes`, `--max-pinned-lines`, `--observation-token-budget`, `--tail-token-budget`.
+- **REST memory payload fields** `trust` (`"untrusted-stored-content"`), `scope` (`tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id`), `valid_from` and `valid_to` on every `/v3/memories` response. Existing keys are unchanged.
+- **`scripts/docs/gen_reference.py`** (stdlib only): generates the MCP tool table, CLI command table (including the options `mnemocore-v3 mcp` forwards), user-visible constants, decay half-lives and the SQLite schema (main database and hybrid sidecar) inside Markdown from code. `--check` exits 1 with a diff when a block is stale, rejects malformed markers, flags hard-coded HDV widths that contradict `BinaryHDV.bits`, and requires every MCP tool to be documented in `docs/API.md`. Covered by `tests/deployment/test_docs_generated.py`.
+- **LongMemEval and LoCoMo evaluation harnesses** (`benchmarks/longmemeval_eval.py`, `benchmarks/locomo_eval.py`, shared `benchmarks/_public_eval.py` and a stdlib OpenAI-compatible client in `benchmarks/_llm_eval.py`) with an offline `--dry-run` and a deterministic mock LLM, retry, usage capture, a `--max-usd` and `--max-calls` budget guard and a response cache. Verified offline only (`benchmarks/test_public_eval_harness.py`, 38 tests). No real run exists, so no numbers are published, and the judge and answer prompts must be checked against the official repositories first.
+- **New tests**: `tests/agent_memory/test_tx.py`, `test_util.py`, `test_top_level_exports.py`, `tests/integrations/test_surface_helpers.py`, and extended CLI and API tests. The suite is 1,364 tests (1,360 collected plus 4 Hypothesis property tests), up from 1,260.
+- **`docs/FEATURES.md`** (stable vs experimental feature inventory).
+
+### Removed
+
+- black, isort and flake8 (dev extra, pre-commit, CI).
+- `.coveragerc`, `.dockerignore`, `.github/workflows/docker-publish.yml` (there was no Dockerfile, so the workflow always skipped) and `.github/workflows/packaging-smoke.yml` (folded into `ci.yml`).
+- Dead code: `_get_scope_block_owners`, `_detect_secret`, `_extract_trust_label`, `_scrub_hybrid_sidecar`, the `connect_fn` test seam, `chunks()` and `_validate_url` in the hybrid dream code, the unused `embedder` parameter of the private `sqlite_recall._recall` (`SQLiteMemoryStore.recall` still rejects a non-`None` embedder with `ValidationError`), the duplicated `_is_positive_int` and `_write_tx`, v2-era redis and qdrant plumbing and unused markers in `tests/conftest.py`, and tests that fabricated legacy stores for the removed fallbacks.
+- The 17 names above from the top-level `__all__` (still importable with a warning for one release).
+
+### Fixed
+
+- **`mnemocore-v3 export` on Windows.** It used `erasure._restrict_file_permissions`, which does nothing on Windows. It now calls `portable.restrict_bundle_file_permissions`: `0600` on POSIX, a current-user-only ACL through `icacls` on Windows, and it fails closed with `BundleError` if the ACL cannot be applied.
+- **`mnemocore-v3 mcp` dropped most stdio flags.** The subcommand re-declared only 4 of the stdio server flags, so `--admission`, `--memory-review` and the review budgets could not be passed. It now keeps the shared scope and `--db` options and forwards every other argument to the stdio server's own parser. Other commands still reject unknown flags.
+- **`mnemocore-v3 compile-context`** now honors per-model hiding (`--model`) and the same bounds as the MCP tool.
+- **Dream providers** share one retry loop (`_with_retries`) instead of two copies.
+
+### Docs
+
+- README shortened to what MnemoCore is, who it is for, install, quickstart, honest status and links; the long feature list moved to `docs/FEATURES.md`. Synthetic benchmark tables are labeled as deterministic synthetic tests, public LongMemEval and LoCoMo numbers are stated as pending, and test counts match `pytest --collect-only`.
+- `docs/PERFORMANCE.md` is the single source of latency numbers and was re-measured on 2026-12-15 (CPython 3.12.10, Windows 11, SQLite 3.49.1); the stale 6.0.0 and 6.1.0 latency figures were replaced or marked as not reproduced.
+- `docs/ROADMAP.md` gains a "v7.0 (in progress)" plan and an "After v7" parking list.
+- Updated for the new tooling and surfaces: `CONTRIBUTING.md`, `docs/TEST_LANES.md`, `docs/ONBOARDING.md`, `scripts/README.md`, `docs/CLI.md`, `docs/API.md`, `docs/V3_HYBRID_RUNTIME.md`, `docs/DREAM.md` (model execution is experimental, the CLI is plan-only), `docs/GLOSSARY.md`, `docs/ARCHITECTURE.md`, `docs/CONFIGURATION.md`, and the status snapshot (new v7 evidence rows).
+- Corrected the `calibrate_conformal_threshold` and `apply_conformal_gate` signatures in `docs/V3_HYBRID_RUNTIME.md` to match the code.
+- Earlier in this cycle: documentation aligned with the 6.2.0 code (executed README and quickstart provenance snippets, 256-bit HDV, real `memories` columns, `.env.example` variable names), and completed plans, ADR 0001 and the July baseline moved to `docs/archive/`.
+
+### CI
+
+- `lint` job installs `.[dev]` and runs `ruff check`, `ruff format --check`, plain `mypy`, `scripts/ops/check_links.py` and `scripts/docs/gen_reference.py --check`.
+- `test-v3` matrix adds Python 3.13 and runs the whole `tests/deployment` directory.
+- The packaging smoke job (wheel and sdist build, clean-venv installs, entry points, `py.typed`) lives in `ci.yml` under the same job name and gates `build-status`; the separate `test-minimal-install` job and `packaging-smoke.yml` are gone.
+- The `security` job installs `bandit` through the `dev` extra instead of an unpinned `pip install`.
+- `release-publish.yml` runs `tests/deployment` as a directory and drops the duplicate smoke-script step (covered by `tests/deployment/test_agent_memory_release_smoke.py`).
+
 ## [6.2.0] - 2026-12-14
 
 ### Added

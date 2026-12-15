@@ -1,11 +1,11 @@
 # Dreaming — operational reference (for AI agents and operators)
 
 **Audience:** AI coding agents and operators who may *offer* memory consolidation.
-**Status:** planner + providers implemented; promotion (writing) is not.
+**Status:** the planner, settings and budget types are stable and are what the CLI uses. **Model execution is experimental:** `run_dream`, `build_dreamer`, `DreamLedger`, `validate_proposals`, `render_cluster_prompt`, the providers (`OllamaDreamer`, `OpenAICompatibleDreamer`, `NullDreamer`) and the proposal and report types are imported from `mnemocore.experimental`, have no shipped caller and are not covered by semantic versioning (see [FEATURES.md](FEATURES.md)). Promotion (writing) is not implemented.
 **Default state:** **OFF.** Nothing in MnemoCore schedules, triggers, or pays for a
 dream on its own.
 **Modules:** `mnemocore.hybrid.dream`, `mnemocore.hybrid.dream_providers`
-**CLI:** `mnemocore-v3 dream`
+**CLI:** `mnemocore-v3 dream` is **plan-only**: it makes no model calls and writes nothing. No CLI or MCP command executes a dream.
 **Spec (rationale):** [`docs/specs/2026-12-14-bounded-dreamer.md`](specs/2026-12-14-bounded-dreamer.md)
 
 ---
@@ -223,10 +223,14 @@ Always offline and read-only. JSON output:
 ## 8. Python API
 
 ```python
+# Stable: planning, settings, budgets, errors (used by `mnemocore-v3 dream`)
 from mnemocore.hybrid import (
-    DreamSettings, DreamBudget, DreamLedger, DreamError, DreamDisabledError,
-    plan_dream, run_dream, validate_proposals, render_cluster_prompt,
-    ModelProfile, resolve_model, build_dreamer,
+    DreamSettings, DreamBudget, DreamError, DreamDisabledError,
+    plan_dream, ModelProfile, resolve_model,
+)
+# Experimental: model execution (no shipped caller, no semver promise)
+from mnemocore.experimental import (
+    DreamLedger, run_dream, validate_proposals, render_cluster_prompt, build_dreamer,
 )
 
 settings = DreamSettings.from_env()          # default: disabled

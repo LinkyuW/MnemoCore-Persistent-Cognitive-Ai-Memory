@@ -79,7 +79,7 @@ Async applications use `AgentMemory.open(path, scope=scope)` with identical meth
 
 ## 3. Hybrid Retrieval (`FTS5 BM25 + Cached BinaryHDV`) & Kind-Aware Decay
 
-Combine `ScopedFTSIndex`, `ScopedHDVCache`, `HybridRetriever`, and `DecayConfig.kind_aware()` for fast (<5 ms warm) retrieval with channel-specific abstention:
+Combine `ScopedFTSIndex`, `ScopedHDVCache`, `HybridRetriever`, and `DecayConfig.kind_aware()` for cached retrieval with channel-specific abstention (latencies: [PERFORMANCE.md](PERFORMANCE.md)):
 
 ```python
 from mnemocore import (

@@ -23,8 +23,8 @@ MnemoCore v6.2.0 uses **typed Python dataclasses** and **explicit CLI / MCP flag
 | `max_code_symbol_ratio` | `float` | `0.22` | Symbol density threshold for `reject_code_dumps`. |
 | `min_code_dump_lines` | `int` | `6` | Minimum line count before code-dump heuristics apply. |
 | `dedup_candidate_limit` | `int` | `200` | Maximum recent candidates inspected during near-dup checks. |
-| `detect_contradictions` | `bool` | `False` | In `admit_or_skip()`, run zero-LLM contradiction detection (`detect_contradictions()`) against active same-scope records. The write still happens; candidate IDs are reported in `AdmissionDecision.contradiction_ids` with reason `admitted_with_contradictions`. |
-| `auto_supersede` | `bool` | `False` | In `admit_or_skip()`, when a new `FACT` contradicts an active `FACT` (and no `valid_to` is given), call `supersede()` on it instead of a plain write (reason `admitted_superseded`). Implies the contradiction check even if `detect_contradictions` is `False`. |
+| `detect_contradictions` | `bool` | `False` | Experimental. In `admit_or_skip()`, run zero-LLM contradiction detection (`detect_contradictions()`) against active same-scope records. The write still happens; candidate IDs are reported in `AdmissionDecision.contradiction_ids` with reason `admitted_with_contradictions`. |
+| `auto_supersede` | `bool` | `False` | Experimental. In `admit_or_skip()`, when a new `FACT` contradicts an active `FACT` (and no `valid_to` is given), call `supersede()` on it instead of a plain write (reason `admitted_superseded`). Implies the contradiction check even if `detect_contradictions` is `False`. |
 | `contradiction_candidate_limit` | `int` | `32` | Maximum candidate records fetched (FTS recall plus recent active records) per contradiction check. |
 | `contradiction_min_confidence` | `float` | `0.65` | Minimum detector confidence in `[0.0, 1.0]` for a record to be flagged as contradicted. |
 

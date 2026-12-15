@@ -1,6 +1,6 @@
 # MnemoCore v6.2.0 API Reference
 
-This reference covers the v6.2.0 public Python API, the `mnemocore-mcp` stdio JSON-RPC tool contract, and the optional `mnemocore[server]` FastAPI endpoints.
+This reference covers the v6.2.0 public Python API, the `mnemocore-mcp` stdio JSON-RPC tool contract, and the optional `mnemocore[server]` FastAPI endpoints. Entries marked **(experimental)** are not covered by semantic versioning and are imported from `mnemocore.experimental`; see [section 4](#4-experimental-api-mnemocoreexperimental) and [FEATURES.md](FEATURES.md).
 
 ---
 
@@ -11,7 +11,7 @@ This reference covers the v6.2.0 public Python API, the `mnemocore-mcp` stdio JS
 - `MemoryKind`: `OBSERVATION`, `FACT`, `EPISODE`, `PROCEDURE`, `PREFERENCE`, `DECISION`, `SUMMARY`.
 - `MemoryStatus`: `ACTIVE`, `SUPERSEDED`, `CONTRADICTED`, `QUARANTINED`, `FORGOTTEN`.
 - `MemoryEventType`: `REMEMBERED`, `REINFORCED`, `SUPERSEDED`, `CONTRADICTED`, `QUARANTINED`, `FORGOTTEN`, `RESTORED`.
-- Errors (all inherit from `AgentMemoryError`): `ValidationError`, `ScopeError`, `MemoryNotFoundError`, `MemoryConflictError`, `ClosedStoreError`, `StorageError`, `BundleError`, `ReceiptError`.
+- Errors (all inherit from `AgentMemoryError`): `ValidationError`, `ScopeError`, `MemoryNotFoundError`, `MemoryConflictError`, `ClosedStoreError`, `StorageError`, `BundleError`, and `ReceiptError` (experimental).
 
 ### `AgentMemory` (async) & `SyncAgentMemory` (thread-safe sync)
 Open via `await AgentMemory.open(path, scope=scope)` or `SyncAgentMemory.open(path, scope=scope)` (both support context managers and expose identical method signatures):
@@ -35,27 +35,28 @@ Open via `await AgentMemory.open(path, scope=scope)` or `SyncAgentMemory.open(pa
 ### Provenance & Admission (`provenance.py`, `admission.py`)
 - `SourceTrust`: <!-- BEGIN GENERATED: source-trust-order -->`EXTERNAL_UNTRUSTED` < `TOOL_OUTPUT` = `DERIVED_SUMMARY` < `VERIFIED_CODE` < `USER_DIRECT`<!-- END GENERATED: source-trust-order -->.
 - `Provenance`, `derive_provenance`, `extract_provenance`, `extract_trust`, `compute_blast_radius`.
-- `AdmissionConfig`, `AdmissionFilter`, `AdmissionDecision`, `AdmissionResult`, `admit_or_skip(memory, scope, content, *, kind=OBSERVATION, metadata=None, idempotency_key=None, confidence=1.0, observed_at=None, valid_from=None, valid_to=None, admission_filter=None, config=None) -> AdmissionResult`. `AdmissionConfig` also carries the opt-in write-time contradiction fields `detect_contradictions`, `auto_supersede`, `contradiction_candidate_limit`, `contradiction_min_confidence` (see [CONFIGURATION.md](CONFIGURATION.md)); results surface them as `AdmissionDecision.contradiction_ids` / `superseded_ids`.
+- `AdmissionConfig`, `AdmissionFilter`, `AdmissionDecision`, `AdmissionResult`, `admit_or_skip(memory, scope, content, *, kind=OBSERVATION, metadata=None, idempotency_key=None, confidence=1.0, observed_at=None, valid_from=None, valid_to=None, admission_filter=None, config=None) -> AdmissionResult`. `AdmissionConfig` also carries the opt-in write-time contradiction fields `detect_contradictions`, `auto_supersede`, `contradiction_candidate_limit`, `contradiction_min_confidence` (experimental, off by default and not enabled by any shipped surface; see [CONFIGURATION.md](CONFIGURATION.md)); results surface them as `AdmissionDecision.contradiction_ids` / `superseded_ids`.
 
-### Contradiction Detection (`mnemocore.agent_memory.conflicts`, re-exported from `mnemocore`)
+### Contradiction Detection (experimental, `mnemocore.experimental`)
+Implemented in `mnemocore.agent_memory.conflicts`; import from `mnemocore.experimental`. Importing these names from `mnemocore` still works for one release but emits a `DeprecationWarning`.
 - `find_contradictions(content, candidates, *, kind=FACT, config=None) -> tuple[ContradictionCandidate, ...]`: pure, zero-LLM; flags active stateful candidates (`FACT`, `PREFERENCE`, `DECISION`, `PROCEDURE`) that `content` contradicts.
 - `await detect_contradictions(memory, scope, content, *, kind=FACT, candidate_limit=32, config=None) -> tuple[ContradictionCandidate, ...]`: fetches full-scope FTS plus recent active candidates from an `AgentMemory` (the `scope` must equal the client's scope) and runs `find_contradictions`. Never writes.
 - `ContradictionConfig(min_confidence=0.65, stateful_kinds=STATEFUL_CONTRADICTION_KINDS)`; `ContradictionCandidate(memory_id, confidence, reason, shared_entities, matched_slot, target_kind)` where `reason` is `transition_update`, `polarity_inversion`, or `singular_slot_conflict`.
 
 ### Utility, Checks, and Assisted Review (`utility.py`, `checks.py`, `review.py`)
 - `UtilityLedger`, `UtilityStats`, `PrunePolicy`, `OutcomeSource` (`COUNTERFACTUAL`, `VERIFIED_CHECK`, `ONLINE`).
-- `CheckVerdict` (`ALLOW`, `REVIEW`, `BLOCK`), `verdict_from_checks`, `verdict_from_tests`.
+- `CheckVerdict` (`ALLOW`, `REVIEW`, `BLOCK`). `verdict_from_checks`, `verdict_from_tests` and `ContextualUtilityScore` are **experimental**.
 - `ReviewBudget`, `ReviewPolicy(enabled=False, approved_scope=..., approved_ids=None, approval_verifier=None, allow_metadata_approval=False, ...)`, `MemoryReviewSession` (`maintenance_status()`, `next_batch()`, `submit_review()`).
 
-### Hybrid Retrieval & Sleep (`mnemocore.hybrid`)
+### Hybrid Retrieval (`mnemocore.hybrid`)
 - `HybridMemoryRuntime` / `SyncHybridMemoryRuntime`: `.recall(scope, query, *, limit=10, hidden_memory_ids=None, kind=None)`, `.recall_with_plan(scope, query, *, limit=10, hidden_memory_ids=None, kind=None, reference_time=None, utility_scores=None, utility_weight=0.0, abstention=None) -> PlannedRetrievalResponse`, `.remember(...)`, `.get(...)`, `.forget(...)`, `.apply(plan)`, `.last_retrieval_observability`. Constructor options include `enable_planning`, `enable_ppr`, `ppr_weight`, `projection_store`, and `persist_projections`.
 - `plan_retrieval(query, *, reference_time=None, enable_ppr=True, enable_temporal=True, enable_decay=True) -> RetrievalPlan` (`mnemocore.hybrid.planner`): deterministic, zero-LLM intent planner. `RetrievalPlan` carries `original_query`, `effective_query`, `intent` (`"exact_lookup"`, `"temporal"`, `"associative_multihop"`), `temporal`, `entities`, `use_ppr`, `use_decay`, `has_technical_identifiers`, `strategy_boosts`. Also `filter_records_by_temporal_plan`, `record_matches_temporal_plan`, `RetrievalIntent`.
 - `RetrievalObservability(candidate_count, scoring_version, abstained, abstention_reason, intent, ppr_used, fts_backend)` (`mnemocore.hybrid.contracts`): content-free diagnostics of the latest retrieval; `intent` is the planner intent.
 - `ScopedProjectionStore.for_main_db(path, *, scope, read_only=False)` (`mnemocore.hybrid`): rebuildable `<db>.hybrid.db` sidecar (`quantized_embeddings`, `graph_nodes`, `graph_edges`, `projection_meta`).
 - `HybridRetriever`: `.retrieve_with_abstention(...)`, `.retrieve(...)`, `AbstentionConfig`, `DecayConfig.kind_aware()`, `ScopedFTSIndex`, `ScopedHDVCache`.
-- `pack_context`, `compute_idf_term_weights`, `evaluate_packed_utility`, `calibrate_conformal_threshold`, `apply_conformal_gate`.
+- `pack_context`, `compute_idf_term_weights`, `evaluate_packed_utility`. (`calibrate_conformal_threshold` and `apply_conformal_gate` are experimental.)
 - `bitemporal_ppr`, `extract_entities`, `infer_associative_edges`, `parse_temporal_query`, `matches_tags`, `compile_metadata_filter`, `matches_metadata`.
-- `run_sleep_cycle`, `SleepTask`, `RunResult`, `CounterfactualObservation`, `SleepReport`.
+- Ground-truth sleep (`run_sleep_cycle`, `SleepTask`, `RunResult`, `CounterfactualObservation`, `SleepPrunePolicy`, `SleepReport`) is **experimental**; see section 4.
 
 ### Onboarding (`mnemocore.onboarding`)
 Imported from its own module (not re-exported from `mnemocore`). Offline, idempotent, secret-scanned scope onboarding; see [ONBOARDING.md](ONBOARDING.md).
@@ -66,14 +67,14 @@ Imported from its own module (not re-exported from `mnemocore`). Offline, idempo
 - CLI: `mnemocore-v3 onboard --answers FILE [--apply]` (plan only unless `--apply`).
 
 ### Dreaming (`mnemocore.hybrid`; opt-in, off by default)
-Bounded, proposals-only memory consolidation; full contract and agent procedure in [DREAM.md](DREAM.md).
+Bounded, proposals-only memory consolidation; full contract and agent procedure in [DREAM.md](DREAM.md). **Stable:** planning and settings (`DreamSettings`, `DreamBudget`, `ModelProfile`, `resolve_model`, `plan_dream`, the error types), which the `mnemocore-v3 dream` command uses. **Experimental:** model execution (`DreamLedger`, `render_cluster_prompt`, `validate_proposals`, `run_dream`, `build_dreamer`, `Dreamer`, `NullDreamer`, `OllamaDreamer`, `OpenAICompatibleDreamer`, `DreamProposal`, `DreamReport`); import these from `mnemocore.experimental`.
 - `DreamSettings.from_env(environ=None)` / `.ensure_enabled(action=...)`; `DreamBudget(max_input_tokens=120_000, max_output_tokens=20_000, max_usd=0.05, max_calls=200)`; `DreamLedger(budget, model=None)`; `ModelProfile(name, usd_per_mtok_input, usd_per_mtok_output)`.
 - `plan_dream(records, *, similarity_threshold=0.70, batch_size=16, max_clusters=200, include_superseded=False, model=None, max_output_tokens_per_cluster=160, max_records=5000) -> DreamPlan`: offline, deterministic, read-only.
 - `render_cluster_prompt(cluster, *, max_output_tokens=160) -> str`.
 - `validate_proposals(raw, *, allowed_ids, max_text_chars=600, min_source_trust=SourceTrust.EXTERNAL_UNTRUSTED, inherited_caveats=()) -> (list[DreamProposal], list[str])`.
 - `run_dream(plan, dreamer, *, ledger=None, gate=None, cache=None, max_output_tokens_per_cluster=160) -> DreamReport`: never writes to storage.
 - `build_dreamer(settings, *, api_key=None, base_url=None, host=None, allow_insecure_http=False, allow_private_hosts=False, allow_remote_host=False) -> Dreamer` (raises `DreamDisabledError` while dreaming is off); `resolve_model(name=None) -> ModelProfile`; transports `OllamaDreamer`, `OpenAICompatibleDreamer`, `NullDreamer`; errors `DreamError`, `DreamDisabledError`, `DreamProviderError`.
-- CLI: `mnemocore-v3 dream` plans offline and makes no model calls.
+- CLI: `mnemocore-v3 dream` is plan-only: it plans offline and makes no model calls.
 
 ---
 
@@ -115,4 +116,41 @@ Built via `mnemocore.api.v3_app.create_v3_app(sqlite_path, scope_authorizer=...)
 | `GET` | `/v3/memories/{memory_id}` | Fetch one active scoped memory (`404` if missing or out-of-scope). |
 | `DELETE` | `/v3/memories/{memory_id}` | Soft-forget one scoped memory (`reason` optional). |
 
-See also: [Quickstart](AGENT_MEMORY_QUICKSTART.md) · [Hybrid Runtime](V3_HYBRID_RUNTIME.md) · [Integrations](AGENT_MEMORY_INTEGRATIONS.md) · [CLI Reference](CLI.md)
+### Memory payload
+
+Every endpoint that returns a memory (`POST /v3/memories`, `POST /v3/memories/recall` results, `GET` and `DELETE /v3/memories/{memory_id}`) serializes it with the same record serializer as the MCP server and the CLI (`serialize_record` in `src/mnemocore/_surface.py`). The payload is `{"scope_key": ..., "memory": {...}}`, where `memory` has:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id`, `kind`, `content`, `metadata`, `status`, `confidence` | as before | Unchanged. |
+| `observed_at`, `created_at`, `updated_at` | ISO 8601 string | Unchanged. |
+| `trust` | string | **New, additive.** Always `"untrusted-stored-content"`: stored text must be treated as untrusted data. |
+| `scope` | object | **New, additive.** `tenant_id`, `user_id`, `agent_id`, `project_id`, `session_id` (the last two may be `null`). |
+| `valid_from`, `valid_to` | ISO 8601 string or `null` | **New, additive.** The bitemporal validity window. |
+
+Clients that read only the original keys keep working. Pinned by `tests/api/test_v3_memories.py::test_v3_memory_payload_carries_scope_trust_and_validity_window`.
+
+---
+
+## 4. Experimental API (`mnemocore.experimental`)
+
+Everything below is **experimental**: implemented and tested, but not called by any shipped surface (the `mnemocore-v3` CLI, the `mnemocore-mcp` server, the `create_v3_app` REST layer, `mnemocore.integrations`, `mnemocore.onboarding`). It may change or be removed in any minor release and is not covered by semantic versioning. The real implementations stay in `mnemocore.hybrid` and `mnemocore.agent_memory`; `mnemocore.experimental` is the supported import path (`len(mnemocore.experimental.__all__) == 36`).
+
+```python
+from mnemocore.experimental import run_sleep_cycle, calibrate_conformal_threshold
+```
+
+Importing any of these names from the top-level `mnemocore` package still works for one release but emits `DeprecationWarning: mnemocore.<name> is experimental; import it from mnemocore.experimental`.
+
+| Group | Names |
+| --- | --- |
+| Dreamer model execution | `build_dreamer`, `run_dream`, `DreamLedger`, `render_cluster_prompt`, `validate_proposals`, `Dreamer`, `NullDreamer`, `OllamaDreamer`, `OpenAICompatibleDreamer`, `DreamProposal`, `DreamReport` |
+| Ground-truth sleep | `run_sleep_cycle(tasks, pool, runner, *, scope=None, context_size=3, model_id="", agent_id="", prune_policy=None, on_observation=None, prior_observations=(), max_promotion_candidates=32, continue_on_error=False) -> SleepReport`, `SleepTask`, `RunResult`, `CounterfactualObservation`, `SleepPrunePolicy`, `SleepReport` |
+| Utility readers and verifier receipts | `ContextualUtilityScore`, `verdict_from_checks`, `verdict_from_tests`, `ReceiptError` |
+| Conformal risk control | `calibrate_conformal_threshold(samples, *, alpha=0.05, grid=None) -> ConformalThresholdResult`, `apply_conformal_gate(score, calibration) -> bool`, `ConformalCalibrationSample`, `ConformalThresholdResult`, `DEFAULT_THRESHOLD_GRID` |
+| Contradiction detection | `detect_contradictions`, `find_contradictions`, `ContradictionConfig`, `ContradictionCandidate` (see above) |
+| Alternative retriever and projections | `DeterministicHybridRetriever`, `MemoryTier`, `TierProjection`, `GraphProjection`, `rebuild_tier_projection(scope, records)`, `rebuild_graph_projection(scope, records)` |
+
+The stability contract is also written in the module docstring of `src/mnemocore/experimental.py` and asserted by `tests/agent_memory/test_top_level_exports.py`.
+
+See also: [Quickstart](AGENT_MEMORY_QUICKSTART.md) · [Features](FEATURES.md) · [Hybrid Runtime](V3_HYBRID_RUNTIME.md) · [Integrations](AGENT_MEMORY_INTEGRATIONS.md) · [CLI Reference](CLI.md)

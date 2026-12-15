@@ -24,7 +24,7 @@
 | **`ScopedHDVCache`** | Bounded per-scope LRU cache of precomputed `BinaryHDV` vectors keyed by `(record.id, record.updated_at, content_sha256, encoder_version)`. Used by both `HybridRetriever` and `HybridMemoryRuntime` with strict `ExactScopeError` isolation. |
 | **`ScopedFTSIndex`** | Rebuildable per-scope SQLite FTS5 BM25 lexical index with an automatic pure-Python Okapi BM25 fallback when SQLite is built without `fts5`. |
 | **Abstention Gate (`AbstentionConfig`)** | Channel-specific score-shape abstention that separates raw evidence sufficiency from utility reranking so weak or unanswerable queries abstain cleanly and weak candidates can never outrank valid ones. |
-| **Conformal Risk Control** | Finite-sample distribution-free abstention threshold calibration (`calibrate_conformal_threshold()`, `apply_conformal_gate()`) with small-sample `abstain_all` safety. |
+| **Conformal Risk Control** | Experimental (`mnemocore.experimental`). Finite-sample distribution-free abstention threshold calibration (`calibrate_conformal_threshold()`, `apply_conformal_gate()`) with small-sample `abstain_all` safety. |
 | **Submodular `pack_context()`** | Order-invariant monotone submodular coverage packer with `compute_idf_term_weights()` and `evaluate_packed_utility()` that packs diverse, non-redundant hits into a strict token budget. |
 | **Prompt-Cache-Stable Context Compiler (`CacheStableContextCompiler`)** | Deterministic context builder (`compile_cache_stable_context()`) that places pinned blocks (bounded by `max_pinned_bytes` / `max_pinned_lines`) and canonical active memories into an append-only prefix before a cache breakpoint, keeping dynamic per-turn retrieval hits in the tail to maximize LLM prompt-cache hit rates. |
 | **Bitemporal PPR (`bitemporal_ppr()`)** | Scope-locked, time-bounded Personalized PageRank over memory relation graphs excluding invalidation edges (`supersedes`, `contradicts`) and reconstructing minimum-hop provenance paths. |
@@ -53,7 +53,7 @@
 | Term | Definition |
 | --- | --- |
 | **Counterfactual Utility (`UtilityLedger`)** | Per-scope ledger tracking Beta posteriors across global, situation, and per-`(model, agent)` contexts. Separates verified counterfactual channels from `online` observations (which carry `0.0` ranking/retirement weight). |
-| **Sleep with Ground Truth (`run_sleep_cycle()`)** | Offline deterministic verifier replay engine running leave-one-out, add-one, and promotion probes across tasks. Retires memories only after `>= 2` distinct harmful tasks (posterior `<= 0.3`) and hides model-specific harmful notes per model (`hidden_for()`) without globally retiring notes that help another model. |
+| **Sleep with Ground Truth (`run_sleep_cycle()`)** | Experimental (`mnemocore.experimental`). Offline deterministic verifier replay engine running leave-one-out, add-one, and promotion probes across tasks. Retires memories only after `>= 2` distinct harmful tasks (posterior `<= 0.3`) and hides model-specific harmful notes per model (`hidden_for()`) without globally retiring notes that help another model. |
 | **Assisted Memory Review (`--memory-review assisted`)** | Opt-in, read-only, proposals-only MCP mode exposing only `memory_maintenance_status`, `memory_review_next`, and `memory_review_submit`. Requires an explicit out-of-band approval allowlist (`--review-approved-ids` / `--review-approved-file`), wraps untrusted text in NFKC/zero-width-hardened delimiters, verifies live revisions, and enforces strict token/batch/session budgets. |
 
 ---

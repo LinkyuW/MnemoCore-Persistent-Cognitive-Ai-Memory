@@ -1,12 +1,14 @@
 # MnemoCore v6.2.0 Hybrid Runtime & Retrieval Reference
 
-MnemoCore's hybrid retrieval layer (`mnemocore.hybrid`) runs 100% offline using only the Python standard library over SQLite `AgentMemory`. It combines lexical BM25 (`ScopedFTSIndex`), cached <!-- BEGIN GENERATED: hdv-bits -->256<!-- END GENERATED: hdv-bits -->-bit `BinaryHDV` vectors (`ScopedHDVCache`), bitemporal associative graph traversal (`bitemporal_ppr`), temporal/metadata query parsing, kind-aware decay, and counterfactual ground-truth sleep.
+MnemoCore's hybrid retrieval layer (`mnemocore.hybrid`) runs 100% offline using only the Python standard library over SQLite `AgentMemory`. It combines lexical BM25 (`ScopedFTSIndex`), cached <!-- BEGIN GENERATED: hdv-bits -->256<!-- END GENERATED: hdv-bits -->-bit `BinaryHDV` vectors (`ScopedHDVCache`), bitemporal associative graph traversal (`bitemporal_ppr`), temporal/metadata query parsing, and kind-aware decay. Ground-truth sleep, conformal risk control and contradiction detection also live in this package but are **experimental** (see sections 5 to 7 and [FEATURES.md](FEATURES.md)).
 
 ---
 
 ## 1. `HybridMemoryRuntime` & `SyncHybridMemoryRuntime`
 
 `HybridMemoryRuntime` (async) and `SyncHybridMemoryRuntime` (sync) wrap a single scope-bound `AgentMemory` / `SyncAgentMemory` client with exact-scope fail-closed enforcement (`ExactScopeError`) and a per-scope `ScopedHDVCache`.
+
+`SyncHybridMemoryRuntime` is a thin wrapper, not a second implementation: it constructs one `HybridMemoryRuntime` around the `SyncAgentMemory`'s async client and drives every call on that `SyncAgentMemory`'s private event loop (`src/mnemocore/hybrid/runtime.py`). Its public methods and signatures are unchanged, and the retrieval contract (planning, PPR, abstention, caching, exact-scope checks) is the async runtime's, by construction.
 
 ```python
 from mnemocore import MemoryKind, MemoryScope, SyncHybridMemoryRuntime
@@ -28,14 +30,14 @@ with SyncHybridMemoryRuntime.open("memory.db", scope=scope, candidate_budget=500
 Key runtime guarantees:
 
 - **Pre-truncation visibility & kind filtering**: `hidden_memory_ids` (for per-model utility hiding) and `kind` filters are applied across the full `candidate_budget` **before** ranking and slicing to `limit` — never via a fixed overfetch multiplier.
-- **Per-scope `ScopedHDVCache`**: Records are encoded once per `(id, updated_at, content_sha256, encoder_version)` and cached in a bounded LRU, cutting warm runtime recall latency from ~245 ms to ~12.8 ms (`hybrid`) and ~4.0 ms (`hybrid_fts5`) on the reference corpus.
+- **Per-scope `ScopedHDVCache`**: Records are encoded once per `(id, updated_at, content_sha256, encoder_version)` and cached in a bounded LRU, so repeated recalls skip re-encoding. Latency figures are in [PERFORMANCE.md](PERFORMANCE.md).
 - **Exact-scope isolation**: Requesting any scope other than the bound scope raises `ExactScopeError`.
 
 ---
 
 ## 2. `HybridRetriever`: Fusion, 2-Stage FTS5 Scaling, Optional Semantic Embeddings, and Decay
 
-`HybridRetriever` combines `ScopedFTSIndex` (SQLite FTS5 BM25 with automatic pure-Python Okapi BM25 fallback) and bit-parallel `BinaryHDV` (`0.20 ms/record`) via calibrated `"convex"` (recommended default) or `"rrf"` fusion, followed by channel-specific score-shape abstention (`evaluate_abstention`).
+`HybridRetriever` combines `ScopedFTSIndex` (SQLite FTS5 BM25 with automatic pure-Python Okapi BM25 fallback) and bit-parallel `BinaryHDV` (encoding cost is measured in [PERFORMANCE.md](PERFORMANCE.md)) via calibrated `"convex"` (recommended default) or `"rrf"` fusion, followed by channel-specific score-shape abstention (`evaluate_abstention`).
 
 - **2-Stage FTS5 Candidate Prefiltering (1k–10k+ scale)**: Controlled via `prefilter_threshold=1_000` (the `HybridRetriever` default; `HybridMemoryRuntime` uses `DEFAULT_RUNTIME_PREFILTER_THRESHOLD = 1_500`), `prefilter_max_candidates=300`, and `prefilter_recent_fallback=64`. Corpora at or below `1,000` records evaluate every scoped candidate identically to v6.0.0; larger scopes narrow scoring to top FTS5 matches plus the most recently updated records while reporting exact `candidate_count`.
 - **Optional Pluggable Semantic Embeddings (`mnemocore.hybrid.semantic`)**: Pass any `SemanticEmbedder` (or `CallableEmbedder` / lazy `FastEmbedAdapter` via `pip install "mnemocore[semantic]"`) and optional `ScopedEmbeddingCache` with `semantic_weight in (0.0, 1.0]` on `HybridRetriever` or per-call `retrieve_with_abstention(...)` / `retrieve(...)`. When `embedder is None` or `semantic_weight == 0.0`, behavior is 100% stdlib and zero-overhead. Semantic cosine similarity blends strictly **before** abstention and utility reranking.
@@ -118,14 +120,16 @@ Discover multi-hop supporting facts with zero LLM calls:
 
 ---
 
-## 5. Submodular Context Packing & Conformal Risk Control
+## 5. Submodular Context Packing & Conformal Risk Control (experimental)
 
 - **`pack_context(hits, *, token_budget, term_weights=None, ...)`** (`mnemocore.hybrid.context_packer`): Maximizes the order-invariant monotone submodular objective `F(S) = sum(r_i) + lambda * sum(w_t * sqrt(c_t(S)))` under a strict token budget with best-singleton fallback. Pair with `compute_idf_term_weights(response.results, query=...)`.
-- **`calibrate_conformal_threshold(samples, *, alpha=0.1)` & `apply_conformal_gate(results, calibration)`** (`mnemocore.hybrid.conformal`): Split-conformal risk control over a fixed threshold grid providing finite-sample false-acceptance guarantees.
+- **Experimental: `calibrate_conformal_threshold(samples, *, alpha=0.05, grid=None)` & `apply_conformal_gate(score, calibration)`** (`mnemocore.hybrid.conformal`, import from `mnemocore.experimental`): Split-conformal risk control over a fixed threshold grid providing finite-sample false-acceptance guarantees.
 
 ---
 
-## 6. Counterfactual Sleep with Ground Truth (`sleep.py`)
+## 6. Counterfactual Sleep with Ground Truth (`sleep.py`, experimental)
+
+Experimental: no shipped surface calls this. Import it from `mnemocore.experimental`; it is not covered by semantic versioning (see [FEATURES.md](FEATURES.md)).
 
 `run_sleep_cycle(tasks, pool, runner, *, context_size=3, model_id="", agent_id="", prune_policy=None, on_observation=None, prior_observations=(), max_promotion_candidates=32, continue_on_error=False)` evaluates memories offline using a pluggable deterministic `Runner = Callable[[SleepTask, Sequence[MemoryRecord]], RunResult]` (never LLM-as-judge):
 
@@ -150,8 +154,8 @@ Discover multi-hop supporting facts with zero LLM calls:
 ### Hybrid Sidecar & 1-Bit Quantization
 With `persist_projections=True` (or an explicit `ScopedProjectionStore`), the runtime persists derived state to the co-located `<db>.hybrid.db` instead of the authoritative `memory.db`: `quantized_embeddings` (1-bit sign-quantized vectors plus unit-norm `float32` vectors, used for the optional semantic lane), `graph_nodes`, `graph_edges`, and `projection_meta` (monotonic watermark). When an embedder is configured over a larger corpus, retrieval first screens candidates by Hamming similarity on the binary vectors, then reranks the survivors with exact cosine similarity. `mnemocore-mcp` opens the sidecar automatically (read-only unless `--allow-write`). The sidecar is rebuildable and is scrubbed by `erase()`; see [DEPLOYMENT.md](DEPLOYMENT.md).
 
-### Contradiction Detection
-`find_contradictions(content, candidates, *, kind=FACT, config=None)` (pure) and `await detect_contradictions(memory, scope, content, *, kind=FACT, candidate_limit=32, config=None)` (`mnemocore.agent_memory.conflicts`, also exported from `mnemocore`) flag active `FACT` / `PREFERENCE` / `DECISION` / `PROCEDURE` records that a candidate write contradicts, using three explicit signals: `transition_update`, `polarity_inversion`, and `singular_slot_conflict`. Detection never writes. Opt in at write time with `AdmissionConfig(detect_contradictions=True, auto_supersede=True)` in `admit_or_skip()`; see [CONFIGURATION.md](CONFIGURATION.md) and [API.md](API.md).
+### Contradiction Detection (experimental)
+`find_contradictions(content, candidates, *, kind=FACT, config=None)` (pure) and `await detect_contradictions(memory, scope, content, *, kind=FACT, candidate_limit=32, config=None)` (`mnemocore.agent_memory.conflicts`, import from `mnemocore.experimental`) flag active `FACT` / `PREFERENCE` / `DECISION` / `PROCEDURE` records that a candidate write contradicts, using three explicit signals: `transition_update`, `polarity_inversion`, and `singular_slot_conflict`. Detection never writes. Opt in at write time with `AdmissionConfig(detect_contradictions=True, auto_supersede=True)` in `admit_or_skip()`; see [CONFIGURATION.md](CONFIGURATION.md) and [API.md](API.md).
 
 ---
 
