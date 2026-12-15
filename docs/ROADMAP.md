@@ -113,6 +113,8 @@ v7 is a consolidation and evidence release, not a feature release. The package v
 
 **Rule: feature freeze** until a baseline and public benchmark numbers exist. New capabilities wait; the existing ones become measurable, smaller and independently tested. Everything not listed here is in the "After v7" parking list below.
 
+**Exception (2026-12-15):** once an offline retrieval baseline existed (LongMemEval-S at turn granularity, LoCoMo, and a zero-overlap paraphrase set), three retrieval-quality changes were admitted because each closes a measured gap and was measured before and after: agent-assisted multi-query search, write-time recall keywords and calibrated BM25 fusion, plus batch event time for faithful imports. None adds a dependency or a schema version. End-to-end QA numbers (phase 2) are still open.
+
 | Phase | Goal | Status |
 | --- | --- | --- |
 | 1. Baseline | Measured numbers for tests, latency, scale and size, recorded with date, Python and OS | Done for one machine (Windows, CPython 3.12.10): [PERFORMANCE.md](PERFORMANCE.md) and the v7 rows of the [status snapshot](status/2026-12-15-v6.2.0-status.md). Open: a Linux and CI-runner baseline |

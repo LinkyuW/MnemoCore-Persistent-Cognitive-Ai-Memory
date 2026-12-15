@@ -57,6 +57,7 @@ from .retrieval import (
     DecayConfig,
     FusionMode,
     HybridRetriever,
+    coverage_evidence,
     evaluate_abstention,
     informative_query_coverage,
     lexical_similarity,
@@ -557,9 +558,9 @@ def _execute_planned_retrieval(
                     final_abstained = True
                 else:
                     combined_evidence = (
-                        " ".join(r.memory.content for r in final_results)
+                        " ".join(coverage_evidence(r.memory) for r in final_results)
                         if bool(ppr_hits)
-                        else top.memory.content
+                        else coverage_evidence(top.memory)
                     )
                     matched, total, coverage = informative_query_coverage(
                         effective_query, combined_evidence

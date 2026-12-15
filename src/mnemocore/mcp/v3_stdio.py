@@ -45,6 +45,12 @@ from mnemocore.agent_memory import (
 )
 from mnemocore.agent_memory.admission import AdmissionFilter, admit_or_skip
 from mnemocore.agent_memory.metadata_validation import validate_bounded_metadata
+from mnemocore.agent_memory.recall_keywords import (
+    MAX_KEYWORD_CHARS,
+    MAX_RECALL_KEYWORDS,
+    RECALL_KEYWORDS_KEY,
+    normalize_recall_keywords,
+)
 from mnemocore.agent_memory.review import (
     ALLOWED_FINDING_TYPES,
     MemoryReviewSession,
@@ -672,7 +678,15 @@ def _tool_definitions(
             [
                 {
                     "name": "memory_remember",
-                    "description": "Persist a new memory record in the bound scope.",
+                    "description": (
+                        "Persist a new memory record in the bound scope. Pass "
+                        "'keywords': 3-8 short words or phrases a future question "
+                        "about this memory might use but the text does not contain "
+                        "(categories, synonyms, implications; e.g. 'food allergy', "
+                        "'seafood' for 'I'm allergic to shellfish'). They are used to "
+                        "find the memory and returned in its metadata, never "
+                        "as part of its content or packed context."
+                    ),
                     "inputSchema": {
                         "type": "object",
                         "properties": {
@@ -699,6 +713,18 @@ def _tool_definitions(
                             "idempotency_key": {
                                 "type": "string",
                                 "description": "Optional idempotency key.",
+                            },
+                            "keywords": {
+                                "type": "array",
+                                "maxItems": MAX_RECALL_KEYWORDS,
+                                "items": {
+                                    "type": "string",
+                                    "maxLength": MAX_KEYWORD_CHARS,
+                                },
+                                "description": (
+                                    "Optional recall keywords (letters, digits, "
+                                    "spaces, hyphens, apostrophes)."
+                                ),
                             },
                         },
                         "required": ["content"],
@@ -1276,6 +1302,19 @@ class V3StdioMCPServer:
             metadata = arguments.get("metadata")
             if metadata is not None:
                 metadata = _validate_metadata(metadata)
+            keywords = arguments.get("keywords")
+            if keywords is not None:
+                if metadata is not None and RECALL_KEYWORDS_KEY in metadata:
+                    raise ValueError(
+                        "pass recall keywords either as 'keywords' or in "
+                        "metadata, not both"
+                    )
+                normalized_keywords = normalize_recall_keywords(keywords)
+                if normalized_keywords:
+                    metadata = {
+                        **(metadata or {}),
+                        RECALL_KEYWORDS_KEY: list(normalized_keywords),
+                    }
             confidence = arguments.get("confidence", 1.0)
             if isinstance(confidence, bool) or not isinstance(confidence, (int, float)):
                 raise ValueError("'confidence' must be a number between 0 and 1")

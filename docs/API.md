@@ -91,7 +91,7 @@ Bounded, proposals-only memory consolidation; full contract and agent procedure 
 | **Read-only** | `memory_trace_downstream` | Trace transitive `derived_from` blast radius for a memory ID. |
 | **Read-only** | `memory_verify` | Verify per-scope `audit_journal` hash chain integrity. |
 | **Read-only** | `memory_manifest` | Return content-free self-hashing `StoreManifest` (`mnemocore-manifest-1`). |
-| **`--allow-write`** | `memory_remember` | Persist a new memory (screened when `--admission content\|strict`). |
+| **`--allow-write`** | `memory_remember` | Persist a new memory (screened when `--admission content\|strict`). Optional `keywords` (up to 8) are indexed for search only; see [Recall keywords](#recall-keywords). |
 | **`--allow-write`** | `memory_forget` | Soft-forget an active memory record. |
 | **`--allow-write`** | `memory_quarantine` | Quarantine an active memory record (removes from search/list/export/review). |
 | **`--allow-write`** | `memory_restore` | Restore a quarantined memory back to active status. |
@@ -104,6 +104,24 @@ Bounded, proposals-only memory consolidation; full contract and agent procedure 
 | **`--memory-review assisted`** *(isolated)* | `memory_review_submit` | Validate proposals-only findings with live revision re-checks and zero DB mutations. |
 
 ---
+
+### Recall keywords
+
+A calling agent can attach up to 8 keywords when it saves a memory: words a
+later question may use that the text itself lacks (categories, synonyms,
+implications). Pass them as `keywords` to the MCP tool `memory_remember`, or
+as `metadata={"recall_keywords": [...]}` to `remember`, `remember_many` and
+`supersede`.
+
+- Each keyword is letters, digits, single spaces, hyphens or apostrophes, at
+  most 40 characters; 240 characters in total. Keywords are casefolded and
+  deduplicated. Anything else, or a keyword that looks like a secret, rejects
+  the write.
+- Keywords are only used to find the memory: the hybrid FTS index searches
+  them at half the weight of the content. They never appear in returned
+  content, HDV vectors or packed context.
+- `supersede` does not copy keywords to the replacement; pass new ones.
+- Erasure removes them with the record.
 
 ## 3. Optional FastAPI HTTP Endpoints (`mnemocore[server]`)
 

@@ -18,6 +18,7 @@ from typing import Literal
 
 from mnemocore.agent_memory import MemoryKind, MemoryRecord
 from mnemocore.agent_memory.models import utc_now
+from mnemocore.agent_memory.recall_keywords import recall_keywords_of
 
 from .contracts import ExactScopeError, HybridRecallResult, RetrievalRequest
 from .eligibility import dedupe_latest_revisions, is_retrievable
@@ -91,6 +92,19 @@ def _lexical_similarity_cached(
         else _token_set(memory.content)
     )
     return len(query_tokens.intersection(content_tokens)) / len(query_tokens)
+
+
+def coverage_evidence(memory: MemoryRecord) -> str:
+    """Text the abstention coverage check may match: content plus recall keywords.
+
+    Recall keywords are written so a question can find the memory without
+    sharing its wording, so the coverage gate must see them too; otherwise a
+    memory found only through its keywords would always be abstained on.
+    """
+    keywords = recall_keywords_of(memory.metadata)
+    if not keywords:
+        return memory.content
+    return memory.content + "\n" + " ".join(keywords)
 
 
 def informative_query_coverage(
@@ -458,7 +472,9 @@ def evaluate_abstention(
         )
 
     if query is not None and not strong_semantic:
-        matched, total, coverage = informative_query_coverage(query, top.memory.content)
+        matched, total, coverage = informative_query_coverage(
+            query, coverage_evidence(top.memory)
+        )
         if total >= 2 and cfg.require_multi_term_match and matched < 2:
             return AbstentionDecision(
                 abstained=True,
