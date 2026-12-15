@@ -732,7 +732,7 @@ def _rebuild(path: Path, scope: MemoryScope) -> int:
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 rows = connection.execute(
                     """
                     SELECT * FROM memory_events

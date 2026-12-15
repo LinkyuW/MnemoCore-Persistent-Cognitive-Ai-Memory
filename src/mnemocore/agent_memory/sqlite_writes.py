@@ -692,7 +692,7 @@ def _remember(
 ) -> MemoryRecord:
     try:
         with _connection_scope(path) as connection:
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 record = _remember_on_conn(
                     connection,
                     path,
@@ -740,7 +740,7 @@ def _remember_many(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 for source_id in source_ids:
                     source = connection.execute(
                         "SELECT status FROM memories WHERE scope_key = ? AND id = ?",
@@ -933,7 +933,7 @@ def _forget(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 existing = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
                     (scope.scope_key, memory_id),
@@ -1149,7 +1149,7 @@ def _supersede(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 # A well-formed retry key is deliberately consulted before any
                 # validation of the new payload or source id.
                 if isinstance(idempotency_key, str):

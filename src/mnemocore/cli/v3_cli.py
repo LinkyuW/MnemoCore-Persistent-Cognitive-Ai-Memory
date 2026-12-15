@@ -532,7 +532,11 @@ def _write_restricted_text(path: Path, content: str) -> None:
     encoded = content.encode("utf-8")
     flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
     try:
-        fd = os.open(tmp_path, flags, 0o600)
+        # Create the file empty and restrict it before any content is written,
+        # so bundle bytes never sit under inherited (broader) Windows ACEs.
+        os.close(os.open(tmp_path, flags, 0o600))
+        restrict_bundle_file_permissions(tmp_path)
+        fd = os.open(tmp_path, os.O_WRONLY | getattr(os, "O_BINARY", 0))
         try:
             view = memoryview(encoded)
             written = 0
@@ -541,9 +545,8 @@ def _write_restricted_text(path: Path, content: str) -> None:
             os.fsync(fd)
         finally:
             os.close(fd)
-        restrict_bundle_file_permissions(tmp_path)
+        # The ACL / mode travels with the file on rename within a directory.
         os.replace(tmp_path, path)
-        restrict_bundle_file_permissions(path)
     except BaseException:
         try:
             tmp_path.unlink(missing_ok=True)

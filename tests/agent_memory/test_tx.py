@@ -200,3 +200,27 @@ def test_invalid_savepoint_name_is_rejected_before_any_sql(
             pytest.fail("body must not run")  # pragma: no cover
 
     assert not conn.in_transaction
+
+
+def test_allow_nested_false_refuses_to_join_an_open_transaction(
+    conn: sqlite3.Connection,
+) -> None:
+    with write_tx(conn):
+        conn.execute("INSERT INTO items VALUES ('outer')")
+        with pytest.raises(sqlite3.OperationalError, match="within a transaction"):
+            with write_tx(conn, allow_nested=False):
+                conn.execute("INSERT INTO items VALUES ('inner')")
+    assert _names(_path(conn)) == ["outer"]
+
+
+def test_nested_failure_after_sqlite_aborted_outer_keeps_original_error(
+    conn: sqlite3.Connection,
+) -> None:
+    conn.execute("INSERT INTO items VALUES ('dup')")
+    if conn.in_transaction:
+        conn.commit()
+    with pytest.raises(sqlite3.IntegrityError):
+        with write_tx(conn):
+            with write_tx(conn):
+                conn.execute("INSERT OR ROLLBACK INTO items VALUES ('dup')")
+    assert not conn.in_transaction

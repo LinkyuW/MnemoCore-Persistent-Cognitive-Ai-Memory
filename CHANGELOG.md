@@ -39,6 +39,9 @@ v7 consolidation work. The package version string is unchanged (`6.2.0`). Featur
 
 ### Fixed
 
+- `write_tx`: top-level store writes use `allow_nested=False`, so a write can no longer silently join a caller's open transaction that is later rolled back (matches the previous raw `BEGIN IMMEDIATE` behavior); a nested rollback no longer masks the original SQLite error when SQLite already aborted the outer transaction.
+- CLI export on Windows: the staged bundle file is restricted to the current user before any bytes are written.
+
 - **`mnemocore-v3 export` on Windows.** It used `erasure._restrict_file_permissions`, which does nothing on Windows. It now calls `portable.restrict_bundle_file_permissions`: `0600` on POSIX, a current-user-only ACL through `icacls` on Windows, and it fails closed with `BundleError` if the ACL cannot be applied.
 - **`mnemocore-v3 mcp` dropped most stdio flags.** The subcommand re-declared only 4 of the stdio server flags, so `--admission`, `--memory-review` and the review budgets could not be passed. It now keeps the shared scope and `--db` options and forwards every other argument to the stdio server's own parser. Other commands still reject unknown flags.
 - **`mnemocore-v3 compile-context`** now honors per-model hiding (`--model`) and the same bounds as the MCP tool.

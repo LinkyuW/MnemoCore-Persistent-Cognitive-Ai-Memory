@@ -13,7 +13,12 @@ _SAVEPOINT_PREFIX_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 
 
 @contextmanager
-def write_tx(conn: sqlite3.Connection, name: str | None = None) -> Iterator[None]:
+def write_tx(
+    conn: sqlite3.Connection,
+    name: str | None = None,
+    *,
+    allow_nested: bool = True,
+) -> Iterator[None]:
     """Run an atomic write on *conn*, nesting safely inside an open transaction.
 
     On an idle connection this issues ``BEGIN IMMEDIATE`` (taking the write lock
@@ -25,10 +30,20 @@ def write_tx(conn: sqlite3.Connection, name: str | None = None) -> Iterator[None
 
     *name* is a savepoint-name prefix (an SQL identifier) used only in the nested
     case; it is validated because it is interpolated into SQL.
+
+    With ``allow_nested=False`` an already-open transaction is an error, exactly
+    like a raw ``BEGIN IMMEDIATE``: top-level store writes must own their
+    transaction, so a write can never silently join an outer transaction that a
+    caller later rolls back.
     """
     prefix = _DEFAULT_SAVEPOINT_PREFIX if name is None else name
     if not _SAVEPOINT_PREFIX_RE.fullmatch(prefix):
         raise ValueError(f"invalid savepoint name: {prefix!r}")
+
+    if not allow_nested and conn.in_transaction:
+        raise sqlite3.OperationalError(
+            "cannot start a transaction within a transaction"
+        )
 
     if not conn.in_transaction:
         conn.execute("BEGIN IMMEDIATE")
@@ -45,7 +60,14 @@ def write_tx(conn: sqlite3.Connection, name: str | None = None) -> Iterator[None
     try:
         yield
     except BaseException:
-        conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
-        conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+        # SQLite may already have aborted the whole transaction (e.g. INSERT OR
+        # ROLLBACK, SQLITE_FULL); then the savepoint is gone. Never let cleanup
+        # mask the original error.
+        if conn.in_transaction:
+            try:
+                conn.execute(f"ROLLBACK TO SAVEPOINT {savepoint}")
+                conn.execute(f"RELEASE SAVEPOINT {savepoint}")
+            except sqlite3.Error:
+                pass
         raise
     conn.execute(f"RELEASE SAVEPOINT {savepoint}")

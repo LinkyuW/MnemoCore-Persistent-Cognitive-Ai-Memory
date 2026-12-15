@@ -1502,7 +1502,7 @@ def _migrate_v2_to_v3(connection: sqlite3.Connection) -> None:
 def initialize_or_migrate(connection: sqlite3.Connection, path: Path) -> None:
     """Initialize or migrate *connection* atomically, validating exact fingerprints."""
     try:
-        with write_tx(connection):
+        with write_tx(connection, allow_nested=False):
             version = connection.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
                 _execute_statements(connection, _TABLE_SCHEMA_V3)

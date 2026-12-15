@@ -1035,10 +1035,12 @@ def test_cli_export_restricts_bundle_with_portable_helper(
     )
 
     calls: list[Path] = []
+    sizes_at_restrict: list[int] = []
     real_restrict = v3_cli.restrict_bundle_file_permissions
 
     def _recording_restrict(path: Path) -> None:
         calls.append(path)
+        sizes_at_restrict.append(path.stat().st_size)
         real_restrict(path)
 
     monkeypatch.setattr(v3_cli, "restrict_bundle_file_permissions", _recording_restrict)
@@ -1058,9 +1060,11 @@ def test_cli_export_restricts_bundle_with_portable_helper(
     )
     assert rc == 0
     assert bundle_file.exists()
-    # Both the staged temp file and the final path go through the portable helper.
-    assert calls[-1] == bundle_file
-    assert len(calls) == 2 and calls[0].parent == bundle_file.parent
+    # The staged temp file is restricted once, while still empty, before any
+    # bundle bytes are written; the ACL / mode travels with it on rename.
+    assert len(calls) == 1 and calls[0].parent == bundle_file.parent
+    assert calls[0] != bundle_file
+    assert sizes_at_restrict == [0]
     assert not list(tmp_path.glob(".bundle.json.*.tmp"))
 
     if os.name == "nt":

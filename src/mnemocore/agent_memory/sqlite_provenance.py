@@ -72,7 +72,7 @@ def _quarantine(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 existing = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
                     (scope.scope_key, memory_id),
@@ -263,7 +263,7 @@ def _restore(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 existing = connection.execute(
                     "SELECT * FROM memories WHERE scope_key = ? AND id = ?",
                     (scope.scope_key, memory_id),
@@ -505,7 +505,7 @@ def _remember_derived_sqlite(
     try:
         with _connection_scope(path) as connection:
             connection.row_factory = sqlite3.Row
-            with write_tx(connection):
+            with write_tx(connection, allow_nested=False):
                 # An idempotency-key replay must map to a remembered event with
                 # the same source set (order-independent) and compatible kind.
                 if clean_idempotency_key is not None:
