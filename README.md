@@ -5,6 +5,7 @@
 <p align="left">
   <a href="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml"><img src="https://github.com/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI/CD Pipeline" /></a>
   <a href="https://pypi.org/project/mnemocore/"><img src="https://img.shields.io/badge/PyPI-mnemocore%207.0.2-0969DA?style=flat-square&logo=pypi&logoColor=white" alt="PyPI 7.0.2" /></a>
+  <a href="https://registry.modelcontextprotocol.io/v0/servers?search=mnemocore"><img src="https://img.shields.io/badge/MCP%20Registry-io.github.RobinALG87%2Fmnemocore--mcp-111827?style=flat-square" alt="Official MCP Registry" /></a>
   <a href="https://glama.ai/mcp/servers/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory"><img src="https://glama.ai/mcp/servers/RobinALG87/MnemoCore-Persistent-Cognitive-Ai-Memory/badges/score.svg" alt="Glama MCP" /></a>
   <a href="https://huggingface.co/spaces/Granis87/MnemoCore-Demo"><img src="https://img.shields.io/badge/%F0%9F%A7%A0%20Live%20Demo-Hugging%20Face%20Space-FFD21E?style=flat-square" alt="Interactive Hugging Face Demo" /></a>
   <img src="https://img.shields.io/badge/Python-3.10%2B-3776AB?style=flat-square&logo=python&logoColor=white" alt="Python 3.10+" />
@@ -21,7 +22,7 @@ MnemoCore gives an AI agent durable memory in a single SQLite file. There is no 
 
 - **Exact-scope memory.** Every record belongs to one `MemoryScope` (tenant, user, agent, project, session). Scoping fails closed.
 - **Bitemporal history.** Updates supersede instead of overwrite, so you can ask what was true at a time and what was known at a time.
-- **Hybrid retrieval without an LLM.** SQLite FTS5 BM25 plus 256-bit binary vectors, with abstention when nothing matches well. Local embeddings are an optional extra.
+- **Hybrid retrieval without an LLM — boosted by your running agent (v7.0).** SQLite FTS5 BM25 plus 256-bit binary vectors, with optional agent-supplied search `queries` and write-time `keywords` fused locally via RRF (LongMemEval-S session R@1 `88.6%` / `90.4%` with reformulations; zero-word-overlap R@5 `0% → 95.8%`, **retrieval-only, not QA accuracy**). Local ONNX embeddings are an optional extra.
 - **Auditable.** Hash-chained audit journal, content commitments, physical `erase()`, provenance tracking with quarantine, and portable hash-verified bundles.
 - **Three ways in.** A Python API, the `mnemocore-v3` CLI, and a stdio MCP server (`mnemocore-mcp`, read-only tools by default). An optional FastAPI app is available. "Read-only" gates the *tool surface*: the store file is still opened for reading, so point `--db` at an existing database if you need a read-only mount.
 
@@ -37,6 +38,7 @@ It is not a hosted service, not a multi-node store and not a general vector data
 
 ```bash
 pip install mnemocore
+uvx --from mnemocore mnemocore-mcp   # stdio MCP server (read-only by default; Claude Code, Codex, Cursor, Gemini)
 ```
 
 Optional extras: `mnemocore[semantic]` (local ONNX embeddings), `mnemocore[server]` (FastAPI and Uvicorn), `mnemocore[mcp]` (official MCP SDK), `mnemocore[all]` (server and mcp), `mnemocore[dev]` (tests and tooling). From a source checkout use `pip install -e ".[dev]"`.
