@@ -159,6 +159,10 @@ Reproduce with `PYTHONPATH=src python benchmarks/retrieval_eval.py`. Scores near
 - [Full-system review, 2026-12-15](docs/reviews/2026-12-15-full-system-review.md): what was audited, every finding with its evidence, what was fixed and what was deliberately left as documented behaviour — 40 findings in pass 1 (§1-§12) plus 20 in the follow-up pass over the fixed state (§13)
 - [Security policy](SECURITY.md) · [Beta policy](docs/BETA_POLICY.md) · [Contributing](CONTRIBUTING.md)
 
+## Related Tools
+
+- **[agent-evidence](https://github.com/RobinALG87/agent-evidence)** — Deterministic, zero-dependency trace verification, claim grounding, and fail-closed release gate for AI agents (CLI, Python, MCP, GitHub Action, in-toto DSSE). Pairs naturally with MnemoCore for end-to-end auditable agent workflows.
+
 ## License
 
 MIT, see [LICENSE](LICENSE).
